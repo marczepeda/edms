@@ -2250,8 +2250,8 @@ def scat(graph: str, df: pd.DataFrame | str, x: str, y: str,
             order=cols_order,
             shift=palette_shift
         )
-    else:
-        palette = resolve_palette(palette_or_cmap, shift=palette_shift)
+    else: # Nothing is mapped onto hue, so there is nothing for a palette to color
+        palette = None
 
     # Set global autoscale limits if not provided (lists hold 1 entry per facet column/row/panel)
     x_axis_dims, y_axis_dims = _norm_axis_dims(x_axis_dims), _norm_axis_dims(y_axis_dims)
@@ -2346,32 +2346,35 @@ def scat(graph: str, df: pd.DataFrame | str, x: str, y: str,
             else:
                 raise ValueError("Invalid graph! scat, line, line_scat, or scat_line")
 
+        # No cols, so nothing is mapped onto hue & seaborn has no use for a palette: passing
+        # one anyway is dropped with a warning on every panel. The color comes from a color
+        # in **kwargs where the caller gave one, & from the matplotlib cycle where they did not.
         elif stys is not None:
             if graph in ('scat', 'scat_line'):
                 sns.scatterplot(data=df_sub, x=x, y=y, style=stys, style_order=stys_order,
-                                markers=mark_order, edgecolor=edgecol, palette=palette,
+                                markers=mark_order, edgecolor=edgecol,
                                 alpha=alpha, ax=ax, **scat_size_kwargs, **kwargs)
             elif graph == 'line':
                 sns.lineplot(data=df_sub, x=x, y=y, style=stys, style_order=stys_order,
-                             markers=mark_order, palette=palette, ax=ax, **line_size_kwargs, **kwargs)
+                             markers=mark_order, ax=ax, **line_size_kwargs, **kwargs)
             elif graph == 'line_scat':
                 sns.lineplot(data=df_sub, x=x, y=y, style=stys, style_order=stys_order,
-                             markers=mark_order, palette=palette, ax=ax, **line_size_kwargs, **kwargs)
+                             markers=mark_order, ax=ax, **line_size_kwargs, **kwargs)
                 sns.scatterplot(data=df_sub, x=x, y=y, style=stys, style_order=stys_order,
-                                markers=mark_order, edgecolor=edgecol, palette=palette,
+                                markers=mark_order, edgecolor=edgecol,
                                 alpha=alpha, ax=ax, **scat_size_kwargs, **kwargs)
             else:
                 raise ValueError("Invalid graph! scat, line, line_scat, or scat_line")
 
         else:
             if graph in ('scat', 'scat_line'):
-                sns.scatterplot(data=df_sub, x=x, y=y, edgecolor=edgecol, palette=palette,
+                sns.scatterplot(data=df_sub, x=x, y=y, edgecolor=edgecol,
                                 alpha=alpha, ax=ax, **scat_size_kwargs, **kwargs)
             elif graph == 'line':
-                sns.lineplot(data=df_sub, x=x, y=y, palette=palette, ax=ax, **line_size_kwargs, **kwargs)
+                sns.lineplot(data=df_sub, x=x, y=y, ax=ax, **line_size_kwargs, **kwargs)
             elif graph == 'line_scat':
-                sns.lineplot(data=df_sub, x=x, y=y, palette=palette, ax=ax, **line_size_kwargs, **kwargs)
-                sns.scatterplot(data=df_sub, x=x, y=y, edgecolor=edgecol, palette=palette,
+                sns.lineplot(data=df_sub, x=x, y=y, ax=ax, **line_size_kwargs, **kwargs)
+                sns.scatterplot(data=df_sub, x=x, y=y, edgecolor=edgecol,
                                 alpha=alpha, ax=ax, **scat_size_kwargs, **kwargs)
             else:
                 raise ValueError("Invalid graph! scat, line, line_scat, or scat_line")
