@@ -1336,9 +1336,27 @@ def test_offset_stats_relative_puts_the_reference_at_zero():
 def test_offset_stats_relative_pairs_each_replicate_with_its_own_reference():
     # A reference that moves replicate to replicate cancels out, so every % difference is the same.
     stats = _hand_stats(a={"r1": 200.0, "r2": 400.0}, ref={"r1": 100.0, "r2": 200.0})
-    relative = p._offset_stats_relative(stats, ["ref"], stat="mean")
+    relative = p._offset_stats_relative(stats, ["ref"], stat="mean", paired=True)
     assert relative["a"]["reps"] == pytest.approx({"r1": 100.0, "r2": 100.0})
     assert relative["a"]["lower"] == pytest.approx(relative["a"]["upper"]) # No spread left
+
+
+def test_offset_stats_relative_shares_1_reference_across_replicates_by_default():
+    # The same numbers, unpaired: every replicate reads against the reference's mean of 150.
+    stats = _hand_stats(a={"r1": 200.0, "r2": 400.0}, ref={"r1": 100.0, "r2": 200.0})
+    relative = p._offset_stats_relative(stats, ["ref"], stat="mean")
+    assert relative["a"]["reps"] == pytest.approx({"r1": 100 * (200 / 150 - 1),
+                                                   "r2": 100 * (400 / 150 - 1)})
+
+
+def test_offset_stats_relative_keeps_the_reference_spread_when_unpaired():
+    # Pairing divides each reference replicate by itself & flattens it; the shared reference does not.
+    stats = _hand_stats(a={"r1": 120.0, "r2": 180.0}, ref={"r1": 90.0, "r2": 110.0})
+    paired = p._offset_stats_relative(stats, ["ref"], stat="mean", paired=True)
+    shared = p._offset_stats_relative(stats, ["ref"], stat="mean")
+    assert paired["ref"]["reps"] == pytest.approx({"r1": 0.0, "r2": 0.0})
+    assert shared["ref"]["reps"] == pytest.approx({"r1": -10.0, "r2": 10.0})
+    assert shared["ref"]["center"] == pytest.approx(0.0) # Still centered on the reference
 
 
 def test_offset_stats_relative_spread_is_the_sd_of_the_percent_differences():
@@ -1373,7 +1391,7 @@ def test_offset_stats_relative_combines_several_references_arithmetically():
 def test_offset_stats_relative_falls_back_to_the_pooled_reference():
     # 'a' has a replicate the reference never saw, so that replicate reads against the whole reference.
     stats = _hand_stats(a={"r1": 200.0, "r2": 300.0}, ref={"r1": 100.0})
-    relative = p._offset_stats_relative(stats, ["ref"], stat="mean")
+    relative = p._offset_stats_relative(stats, ["ref"], stat="mean", paired=True)
     assert relative["a"]["reps"] == pytest.approx({"r1": 100.0, "r2": 200.0})
 
 
@@ -1528,11 +1546,25 @@ def test_dist_offset_stat_ref_puts_the_reference_at_zero(offset_ref_df):
                        offset_stat="mean", offset_stat_reps="rep", offset_stat_ref="ref",
                        show=False)
     ref_ax = fig.axes[2]
+    reps = offset_ref_df.groupby(["grp", "rep"])["val"].mean()
+    reference = reps["ref"].mean() # 1 reference, so the reference's own replicates keep their spread
     bottom = [x for x, y in _points(ref_ax) if y < 0.375] # 'ref' is the lower baseline
-    assert bottom == pytest.approx([0, 0, 0])
-    expected = (offset_ref_df[offset_ref_df["grp"] == "a"].groupby("rep")["val"].mean()
-                / offset_ref_df[offset_ref_df["grp"] == "ref"].groupby("rep")["val"].mean() - 1) * 100
-    assert sorted(x for x, y in _points(ref_ax) if y > 0.375) == pytest.approx(sorted(expected))
+    assert sorted(bottom) == pytest.approx(sorted((reps["ref"] / reference - 1) * 100))
+    assert np.mean(bottom) == pytest.approx(0, abs=1e-9) # Centered on 0 even so
+    assert sorted(x for x, y in _points(ref_ax) if y > 0.375) == \
+        pytest.approx(sorted((reps["a"] / reference - 1) * 100))
+    plt.close(fig)
+
+
+def test_dist_offset_stat_ref_paired_flattens_the_reference(offset_ref_df):
+    fig, axes = p.dist("half_offset", offset_ref_df, x="val", cols="grp", cols_order=["a", "ref"],
+                       offset_stat="mean", offset_stat_reps="rep", offset_stat_ref="ref",
+                       offset_stat_ref_paired=True, show=False)
+    ref_ax = fig.axes[2]
+    assert [x for x, y in _points(ref_ax) if y < 0.375] == pytest.approx([0, 0, 0])
+    reps = offset_ref_df.groupby(["grp", "rep"])["val"].mean()
+    assert sorted(x for x, y in _points(ref_ax) if y > 0.375) == \
+        pytest.approx(sorted((reps["a"] / reps["ref"] - 1) * 100))
     plt.close(fig)
 
 
