@@ -1123,7 +1123,8 @@ def _offset_stats(df: pd.DataFrame, x: str, cols: str = None, cats: list = None,
                       'reps': rep_values}
     return stats
 
-def _offset_stats_relative(stats: dict, ref: list, stat: str = 'mean', errorbar: str = 'sd') -> dict:
+def _offset_stats_relative(stats: dict, ref: list, stat: str = 'mean', errorbar: str = 'sd',
+                           paired: bool = False) -> dict:
     """
     _offset_stats_relative(): Express every offset graph baseline's statistic as a % difference from a reference
 
@@ -1132,13 +1133,26 @@ def _offset_stats_relative(stats: dict, ref: list, stat: str = 'mean', errorbar:
     ref (list): cols values whose statistic is the reference (several are combined into 1 reference)
     stat (str, optional): the statistic _offset_stats() computed, 'mean' or 'gmean' (Default: 'mean')
     errorbar (str, optional): spread across replicates, 'sd' or 'sem' (Default: 'sd'; None leaves it out)
+    paired (bool, optional): divide each replicate by that same replicate's reference rather than by
+                             1 reference shared by them all (Default: False)
 
     Returns a stats dictionary in the same shape, holding 100 * (value / reference - 1) instead of the
-    statistic itself, so the reference sits at 0%. Several reference values are combined in the
-    statistic's own space, arithmetically for 'mean' & geometrically for 'gmean'. With replicates each
-    replicate is divided by that same replicate's reference, which pairs them & leaves the spread as
-    the replicate to replicate spread of the % difference rather than of the statistic. A baseline is
-    None when its reference is missing or non-positive, since the ratio is undefined there.
+    statistic itself, so the reference sits at 0%. Several reference baselines are combined into 1
+    reference in the statistic's own space, arithmetically for 'mean' & geometrically for 'gmean'.
+
+    By default every replicate is divided by 1 reference, the reference baseline's statistic over all
+    of its replicates, so the spread shown is the baseline's own replicate to replicate spread & the
+    reference baseline shows the spread of its replicates about their own center: the noise floor the
+    other baselines are read against.
+
+    paired instead divides each replicate by its own replicate's reference, which cancels anything
+    shared by a replicate across baselines (a plate, a day, a cytometer setting) & is the better
+    reference when replicates are batches rather than repeats of one measurement. It costs the
+    reference baseline its spread, since each of its replicates is then divided by itself & sits at
+    exactly 0%, & it adds the reference's measurement noise to every other baseline. A replicate with
+    no reference of its own falls back to the shared reference.
+
+    A baseline is None when its reference is missing or non-positive, since the ratio is undefined there.
 
     Dependencies: numpy & math
     """
@@ -1154,16 +1168,17 @@ def _offset_stats_relative(stats: dict, ref: list, stat: str = 'mean', errorbar:
             return None
         return float(np.exp(np.log(values).mean())) if stat == 'gmean' else float(values.mean())
 
-    # 1 reference per replicate, so that a baseline is divided by its own replicate's reference
     summaries = [stats.get(cat) for cat in ref]
     summaries = [summary for summary in summaries if summary is not None]
     if not summaries:
         return {cat: None for cat in stats}
 
-    rep_labels = list(dict.fromkeys(label for summary in summaries for label in summary['reps']))
-    references = {label: _combine([summary['reps'].get(label) for summary in summaries])
-                  for label in rep_labels}
-    pooled = _combine([summary['center'] for summary in summaries]) # Fallback for an unpaired baseline
+    pooled = _combine([summary['center'] for summary in summaries]) # The 1 reference they all share
+    references = {}
+    if paired: # 1 reference per replicate, so that a baseline is divided by its own replicate's reference
+        rep_labels = list(dict.fromkeys(label for summary in summaries for label in summary['reps']))
+        references = {label: _combine([summary['reps'].get(label) for summary in summaries])
+                      for label in rep_labels}
 
     relative = {}
     for cat, summary in stats.items():
@@ -1173,9 +1188,9 @@ def _offset_stats_relative(stats: dict, ref: list, stat: str = 'mean', errorbar:
 
         percents = []
         for label, value in summary['reps'].items():
-            reference = references.get(label)
+            reference = references.get(label) # Empty unless paired, so this is pooled by default
             if reference is None or not np.isfinite(reference) or reference == 0:
-                reference = pooled # This baseline's replicate has no reference of its own
+                reference = pooled # Not paired, or this replicate has no reference of its own
             if reference is None or not np.isfinite(reference) or reference == 0:
                 continue
             percents.append(100 * (value / reference - 1))
@@ -2250,8 +2265,8 @@ def scat(graph: str, df: pd.DataFrame | str, x: str, y: str,
             order=cols_order,
             shift=palette_shift
         )
-    else:
-        palette = resolve_palette(palette_or_cmap, shift=palette_shift)
+    else: # Nothing is mapped onto hue, so there is nothing for a palette to color
+        palette = None
 
     # Set global autoscale limits if not provided (lists hold 1 entry per facet column/row/panel)
     x_axis_dims, y_axis_dims = _norm_axis_dims(x_axis_dims), _norm_axis_dims(y_axis_dims)
@@ -2346,32 +2361,35 @@ def scat(graph: str, df: pd.DataFrame | str, x: str, y: str,
             else:
                 raise ValueError("Invalid graph! scat, line, line_scat, or scat_line")
 
+        # No cols, so nothing is mapped onto hue & seaborn has no use for a palette: passing
+        # one anyway is dropped with a warning on every panel. The color comes from a color
+        # in **kwargs where the caller gave one, & from the matplotlib cycle where they did not.
         elif stys is not None:
             if graph in ('scat', 'scat_line'):
                 sns.scatterplot(data=df_sub, x=x, y=y, style=stys, style_order=stys_order,
-                                markers=mark_order, edgecolor=edgecol, palette=palette,
+                                markers=mark_order, edgecolor=edgecol,
                                 alpha=alpha, ax=ax, **scat_size_kwargs, **kwargs)
             elif graph == 'line':
                 sns.lineplot(data=df_sub, x=x, y=y, style=stys, style_order=stys_order,
-                             markers=mark_order, palette=palette, ax=ax, **line_size_kwargs, **kwargs)
+                             markers=mark_order, ax=ax, **line_size_kwargs, **kwargs)
             elif graph == 'line_scat':
                 sns.lineplot(data=df_sub, x=x, y=y, style=stys, style_order=stys_order,
-                             markers=mark_order, palette=palette, ax=ax, **line_size_kwargs, **kwargs)
+                             markers=mark_order, ax=ax, **line_size_kwargs, **kwargs)
                 sns.scatterplot(data=df_sub, x=x, y=y, style=stys, style_order=stys_order,
-                                markers=mark_order, edgecolor=edgecol, palette=palette,
+                                markers=mark_order, edgecolor=edgecol,
                                 alpha=alpha, ax=ax, **scat_size_kwargs, **kwargs)
             else:
                 raise ValueError("Invalid graph! scat, line, line_scat, or scat_line")
 
         else:
             if graph in ('scat', 'scat_line'):
-                sns.scatterplot(data=df_sub, x=x, y=y, edgecolor=edgecol, palette=palette,
+                sns.scatterplot(data=df_sub, x=x, y=y, edgecolor=edgecol,
                                 alpha=alpha, ax=ax, **scat_size_kwargs, **kwargs)
             elif graph == 'line':
-                sns.lineplot(data=df_sub, x=x, y=y, palette=palette, ax=ax, **line_size_kwargs, **kwargs)
+                sns.lineplot(data=df_sub, x=x, y=y, ax=ax, **line_size_kwargs, **kwargs)
             elif graph == 'line_scat':
-                sns.lineplot(data=df_sub, x=x, y=y, palette=palette, ax=ax, **line_size_kwargs, **kwargs)
-                sns.scatterplot(data=df_sub, x=x, y=y, edgecolor=edgecol, palette=palette,
+                sns.lineplot(data=df_sub, x=x, y=y, ax=ax, **line_size_kwargs, **kwargs)
+                sns.scatterplot(data=df_sub, x=x, y=y, edgecolor=edgecol,
                                 alpha=alpha, ax=ax, **scat_size_kwargs, **kwargs)
             else:
                 raise ValueError("Invalid graph! scat, line, line_scat, or scat_line")
@@ -3044,6 +3062,7 @@ def dist(graph: str, df: pd.DataFrame | str, x: str, cols: str = None, cols_orde
         offset_stat_axis: str = '', offset_stat_dims: str | tuple = (0, 0),
         offset_stat_reps: str = None, offset_stat_errorbar: str = 'sd', offset_stat_errwid: int = 1, offset_stat_errcap: float = 3,
         offset_stat_ref: str | list = None, offset_stat_ref_axis: str = '', offset_stat_ref_dims: str | tuple = (0, 0),
+        offset_stat_ref_paired: bool = False,
         file: str = None, palette_or_cmap: str | list | dict | mcolors.Colormap = 'colorblind', palette_shift: int = 0, edgecol: str = 'black', lw: int = 1,
         line: float | list[float] = None, facetx: str = None, facety: str = None, facetx_order: list = None, facety_order: list = None, subplot_titles: str | list = 'facet_values',
         figsize: tuple=(6,6), title: str = '', title_size: int = 12, title_weight: str = 'bold', title_font: str = 'Arial',
@@ -3105,10 +3124,14 @@ def dist(graph: str, df: pd.DataFrame | str, x: str, cols: str = None, cols_orde
     offset_stat_errcap (float, optional): offset_stat error bar cap size in points (Default: 3)
     offset_stat_ref (str | list, optional): cols value(s) whose statistic is the reference for a further panel holding every
                                            baseline's % difference from it, 100 * (value / reference - 1), so the reference
-                                           sits at 0 (Default: None; several values are combined into 1 reference, & given
-                                           offset_stat_reps each replicate is divided by its own replicate's reference).
+                                           sits at 0 (Default: None; several values are combined into 1 reference).
                                            Setting it turns offset_stat on as 'auto' when it is not set already.
     offset_stat_ref_axis (str, optional): offset_stat_ref panel axis name (Default: ''; '% difference')
+    offset_stat_ref_paired (bool, optional): divide each offset_stat_reps replicate by its own replicate's reference rather
+                                            than by 1 reference shared by them all (Default: False). Pairing cancels what a
+                                            replicate shares across baselines, so it suits replicates that are batches, but
+                                            it puts every reference replicate at exactly 0% & so hides the noise floor the
+                                            other baselines are read against.
     offset_stat_ref_dims (tuple, optional): offset_stat_ref panel axis dimensions (Default: (0,0), which autoscales over every
                                            panel's % differences; (start, end) sets them outright. 'match' is not available,
                                            since a % difference is not in x units.)
@@ -3303,7 +3326,8 @@ def dist(graph: str, df: pd.DataFrame | str, x: str, cols: str = None, cols_orde
             if missing:
                 raise ValueError(f"offset_stat_ref is not among the traces! {missing}")
             ref_values = {key: _offset_stats_relative(panel, offset_stat_ref, stat=offset_stat,
-                                                      errorbar=offset_stat_errorbar)
+                                                      errorbar=offset_stat_errorbar,
+                                                      paired=offset_stat_ref_paired)
                           for key, panel in stat_values.items()}
             # 0 is the reference itself, so it belongs in view whatever the marks are
             ref_dims_auto = _stat_autoscale(ref_values, 'linear', zero=True) or ref_dims_auto

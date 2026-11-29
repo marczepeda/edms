@@ -519,7 +519,7 @@ def offset_summary(df: pd.DataFrame | str, x: str, cols: str, cols_order: list=N
                    reps: str=None, ref: str | list=None,
                    facetx: str=None, facety: str=None, facetx_order: list=None, facety_order: list=None,
                    stat: str | bool='auto', stat_graph: str='swarm', stat_width: float=0.5,
-                   stat_errorbar: str='sd', stat_axis: str=None, ref_axis: str=None,
+                   stat_errorbar: str='sd', stat_axis: str=None, ref_axis: str=None, ref_paired: bool=False,
                    metrics: list=None, metrics_df: pd.DataFrame | str=None,
                    margins: tuple=(2.2,0.13,0.95,1.05), gaps: tuple=(0.29,0.75),
                    x_axis: str=None, x_axis_scale: str='log', x_axis_dims: tuple | list=(0,0),
@@ -539,7 +539,7 @@ def offset_summary(df: pd.DataFrame | str, x: str, cols: str, cols_order: list=N
     reps (str, optional): replicate column name; the statistic panel then holds 1 mark per replicate
                           rather than 1 over the pooled events (Default: None)
     ref (str | list, optional): cols value(s) the % difference panel reads every baseline against;
-                                several are combined into 1 reference per panel & replicate
+                                several are combined into 1 reference per panel
                                 (Default: None; no % difference panel)
     facetx (str, optional): column name for facet columns (Default: None)
     facety (str, optional): column name for facet rows (Default: None)
@@ -555,6 +555,11 @@ def offset_summary(df: pd.DataFrame | str, x: str, cols: str, cols_order: list=N
     stat_axis (str, optional): statistic panel axis name (Default: None; 'gMFI' for a geometric mean
                                of a log scaled channel, otherwise the statistic's name)
     ref_axis (str, optional): % difference panel axis name (Default: None; '% diff. vs <ref>')
+    ref_paired (bool, optional): divide each reps replicate by its own replicate's reference rather than
+                                 by 1 reference shared by them all (Default: False). Pairing cancels what
+                                 a replicate shares across samples, so it suits replicates that are
+                                 batches, but it puts every reference replicate at exactly 0% & so hides
+                                 the noise floor the other samples are read against
     metrics (list, optional): further panels hung off each facet, 1 per per-sample metric measured on
                               the same samples (i.e., the NGS editing behind each flow sample), each
                               given as a column name, a (column, axis name) pair, or a dictionary of
@@ -666,6 +671,7 @@ def offset_summary(df: pd.DataFrame | str, x: str, cols: str, cols_order: list=N
         offset_stat=stat, offset_stat_graph=stat_graph, offset_stat_width=stat_width,
         offset_stat_reps=reps, offset_stat_errorbar=stat_errorbar, offset_stat_axis=stat_axis,
         offset_stat_ref=ref, offset_stat_ref_axis='' if ref_axis is None else ref_axis,
+        offset_stat_ref_paired=ref_paired,
         title=title, title_size=title_size,
         fig=target, **dist_kwargs
     )
