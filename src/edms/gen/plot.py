@@ -905,6 +905,72 @@ def _category_color_map(values, palette_or_cmap='colorblind', order=None, shift:
         lut[str(cat)] = color
     return lut
 
+def _cats_axis(df: pd.DataFrame, x: str = '', y: str = '') -> str | None:
+    '''
+    _cats_axis(): returns the axis column name that seaborn colors a categorical plot by
+    when it is given a palette but no hue (i.e., seaborn's own "orient" axis)
+
+    Parameters:
+    df (dataframe): pandas dataframe
+    x (str, optional): x-axis column name ('' when not specified)
+    y (str, optional): y-axis column name ('' when not specified)
+
+    Dependencies: pandas
+
+    Note: mirrors seaborn's infer_orient() so that passing hue=_cats_axis() & legend=False
+          reproduces the colors seaborn assigned on its own (see cat()), which is what
+          seaborn's `palette` without `hue` deprecation asks callers to do.
+    '''
+    if not x: return y or None # Only 1 axis given (i.e., countplot), so it is the categorical 1
+    if not y: return x
+
+    def _kinds(col):
+        '''Returns whether a column is numeric & whether seaborn would read it as categorical'''
+        numeric = pd.api.types.is_numeric_dtype(df[col])
+        other = numeric or pd.api.types.is_datetime64_any_dtype(df[col])
+        return numeric, not other
+    x_numeric, x_cats = _kinds(x)
+    y_numeric, y_cats = _kinds(y)
+
+    if not x_cats and y_cats: return y
+    if not x_numeric and y_numeric: return x
+    if x_numeric and not y_numeric: return y
+    return x # Both categorical or both numeric; seaborn defaults to the x-axis
+
+def _cats_hue(df: pd.DataFrame, cats_axis: str | None, cats_order: list = None) -> dict:
+    '''
+    _cats_hue(): returns the hue keyword arguments that reproduce seaborn's deprecated
+    coloring of a categorical plot by its category axis when given a palette but no hue
+
+    Parameters:
+    df (dataframe): pandas dataframe for the panel being drawn
+    cats_axis (str | None): category axis column name (see _cats_axis())
+    cats_order (list, optional): category column values order
+
+    Dependencies: numpy, pandas, & _cats_axis()
+
+    Note: seaborn assigned the category axis to hue itself, but only after casting that
+          axis to strings, so cast it the same way here. Handing seaborn the column name
+          instead would let a numeric or datetime axis be read as a continuous hue, which
+          samples a color map rather than cycling through a palette. Null categories stay
+          null so that seaborn keeps dropping them instead of coloring a 'nan' category.
+    '''
+    if cats_axis is None: return dict() # No category axis for the palette to color
+
+    cats = df[cats_axis]
+    if cats_order: # Caller's order, which seaborn also applies to the axis itself
+        levels = list(cats_order)
+    elif isinstance(cats.dtype, pd.CategoricalDtype):
+        levels = list(cats.cat.categories)
+    elif pd.api.types.is_numeric_dtype(cats): # seaborn sorts a numeric axis before casting it
+        levels = list(np.sort(cats.dropna().unique()))
+    else:
+        levels = cats.dropna().drop_duplicates().tolist()
+
+    return dict(hue=cats.astype(str).where(cats.notna()),
+                hue_order=pd.Index(levels).astype(str).tolist(),
+                legend=False)
+
 def _is_blank_label(v: str | list | tuple) -> bool:
     """
     _is_blank_label(): True when user did not explicitly set the axis label.
@@ -2725,6 +2791,9 @@ def cat(graph: str, df: pd.DataFrame | str, x: str = '', y: str = '',
         df = df[df[cols] != cols_exclude]
 
     # Set up color palette
+    # (without cols, the categorical axis is handed to hue so that seaborn keeps coloring
+    #  by it now that a palette without a hue is deprecated; see _draw_panel() & _cats_axis())
+    cats_axis = _cats_axis(df, x=x, y=y)
     if cols is not None:
         palette = _category_color_map(
             df[cols],
@@ -2738,12 +2807,10 @@ def cat(graph: str, df: pd.DataFrame | str, x: str = '', y: str = '',
         # consistent across facets (numeric axes fall back to seaborn's own cycling).
         if cats_order:
             cats_palette = list(cats_order)
+        elif cats_axis is not None and not pd.api.types.is_numeric_dtype(df[cats_axis]):
+            cats_palette = df[cats_axis].dropna().drop_duplicates().tolist()
         else:
             cats_palette = None
-            for axis_col in (x, y):
-                if axis_col != '' and not pd.api.types.is_numeric_dtype(df[axis_col]):
-                    cats_palette = df[axis_col].dropna().drop_duplicates().tolist()
-                    break
         palette = resolve_palette(palette_or_cmap, cats=cats_palette, shift=palette_shift)
 
     # Set global autoscale limits if not provided
@@ -2874,65 +2941,87 @@ def cat(graph: str, df: pd.DataFrame | str, x: str = '', y: str = '',
             else:
                 raise ValueError("Invalid graph! bar, box, violin, swarm, strip, point, count, bar_strip, box_strip, violin_strip, bar_swarm, box_swarm, violin_swarm")
         else:
+            # seaborn used to color the category axis from the palette on its own; it now
+            # asks for that axis as hue, which _cats_hue() hands it (see _cats_axis())
+            hue_kws = dict() if 'hue' in kwargs else _cats_hue(df_sub, cats_axis, cats_order)
+            hue_kws = {kw: arg for kw, arg in hue_kws.items() if kw not in kwargs} # Caller's own wins
             if graph == 'bar':
                 sns.barplot(data=df_sub, x=x, y=y, order=cats_order, errorbar=errorbar,
                             err_kws={'color': edgecol, 'linewidth': errwid}, capsize=errcap,
+                            **hue_kws,
                             edgecolor=edgecol, linewidth=lw, palette=palette, ax=ax, **kwargs)
             elif graph == 'box':
                 sns.boxplot(data=df_sub, x=x, y=y, order=cats_order, 
+                            **hue_kws,
                             linewidth=lw, ax=ax, palette=palette, **kwargs)
             elif graph == 'violin':
                 sns.violinplot(data=df_sub, x=x, y=y, order=cats_order, edgecolor=edgecol, 
+                            **hue_kws,
                             linewidth=lw, palette=palette, ax=ax, **kwargs)
             elif graph == 'swarm':
                 sns.swarmplot(data=df_sub, x=x, y=y, order=cats_order, color=edgecol, edgecolor=edgecol,
+                              **hue_kws,
                               alpha=alpha, linewidth=lw, dodge=dodge, size=size, palette=palette, ax=ax, **kwargs)
             elif graph == 'strip':
                 sns.stripplot(data=df_sub, x=x, y=y, order=cats_order, color=edgecol, edgecolor=edgecol,
+                              **hue_kws,
                               alpha=alpha, linewidth=lw, dodge=dodge, jitter=jitter, size=size, palette=palette, ax=ax, **kwargs)
             elif graph == 'point':
                 sns.pointplot(data=df_sub, x=x, y=y, order=cats_order, errorbar=errorbar,
-                              err_kws={'linewidth': errwid}, capsize=errcap, palette=palette, ax=ax, **kwargs)
+                              err_kws={'linewidth': errwid}, capsize=errcap,
+                              **hue_kws, palette=palette, ax=ax, **kwargs)
             elif graph == 'count':
                 if (x != '') and (y != ''):
                     raise ValueError("Cannot make countplot with both x and y specified.")
                 elif x != '':
-                    sns.countplot(data=df_sub, x=x, order=cats_order, ax=ax, palette=palette, **kwargs)
+                    sns.countplot(data=df_sub, x=x, order=cats_order, **hue_kws,
+                                  ax=ax, palette=palette, **kwargs)
                 elif y != '':
-                    sns.countplot(data=df_sub, y=y, order=cats_order, ax=ax, palette=palette, **kwargs)
+                    sns.countplot(data=df_sub, y=y, order=cats_order, **hue_kws,
+                                  ax=ax, palette=palette, **kwargs)
                 else:
                     raise ValueError("Cannot make countplot without x or y specified.")
             elif graph=='bar_strip':
                 sns.barplot(data=df_sub, x=x, y=y, order=cats_order, errorbar=errorbar, 
                         err_kws={'color':edgecol, 'linewidth':errwid}, capsize=errcap, 
+                        **hue_kws,
                         edgecolor=edgecol, linewidth=lw, palette=palette, ax=ax, **kwargs)
                 sns.stripplot(data=df_sub, x=x, y=y, order=cats_order, color=edgecol, edgecolor=edgecol, 
+                        **hue_kws,
                         alpha=alpha, linewidth=lw, dodge=dodge, jitter=jitter, size=size, palette=palette, ax=ax, **kwargs)
             elif graph=='box_strip':
                 sns.boxplot(data=df_sub, x=x, y=y, order=cats_order, linewidth=lw, ax=ax, 
                         fill=False, fliersize=0, color=edgecol, **kwargs)
                 sns.stripplot(data=df_sub, x=x, y=y, order=cats_order, color=edgecol, edgecolor=edgecol, 
+                        **hue_kws,
                         alpha=alpha, linewidth=lw, dodge=dodge, jitter=jitter, size=size, palette=palette, ax=ax, **kwargs)
             elif graph=='violin_strip':
                 sns.violinplot(data=df_sub, x=x, y=y, order=cats_order, edgecolor=edgecol, 
+                        **hue_kws,
                         linewidth=lw, ax=ax, palette=palette, **kwargs)
                 sns.stripplot(data=df_sub, x=x, y=y, order=cats_order, color=edgecol, edgecolor=edgecol, 
+                        **hue_kws,
                         alpha=alpha, linewidth=lw, dodge=dodge, jitter=jitter, size=size, palette=palette, ax=ax, **kwargs)
             elif graph=='bar_swarm':
                 sns.barplot(data=df_sub, x=x, y=y, order=cats_order, errorbar=errorbar, 
                         err_kws={'color':edgecol, 'linewidth':errwid}, capsize=errcap, 
+                        **hue_kws,
                         edgecolor=edgecol, linewidth=lw, palette=palette, ax=ax, **kwargs)
                 sns.swarmplot(data=df_sub, x=x, y=y, order=cats_order, color=edgecol, edgecolor=edgecol, 
+                        **hue_kws,
                         alpha=alpha, linewidth=lw, dodge=dodge, size=size, palette=palette, ax=ax, **kwargs)
             elif graph=='box_swarm': # figure out
                 sns.boxplot(data=df_sub, x=x, y=y, order=cats_order, linewidth=lw, ax=ax, 
                         fill=False, fliersize=0, color=edgecol, **kwargs)
                 sns.swarmplot(data=df_sub, x=x, y=y, order=cats_order, color=edgecol, edgecolor=edgecol, 
+                        **hue_kws,
                         alpha=alpha, linewidth=lw, dodge=dodge, size=size, palette=palette, ax=ax, **kwargs)
             elif graph=='violin_swarm':
                 sns.violinplot(data=df_sub, x=x, y=y, order=cats_order, edgecolor=edgecol, 
+                        **hue_kws,
                         linewidth=lw, palette=palette, ax=ax, **kwargs)
                 sns.swarmplot(data=df_sub, x=x, y=y, order=cats_order, color=edgecol, edgecolor=edgecol, 
+                        **hue_kws,
                         alpha=alpha, linewidth=lw, dodge=dodge, size=size, palette=palette, ax=ax, **kwargs)
             else:
                 raise ValueError("Invalid graph! bar, box, violin, swarm, strip, point, count, bar_strip, box_strip, violin_strip, bar_swarm, box_swarm, violin_swarm")

@@ -8,6 +8,7 @@ run without error on valid input, return the documented (fig, axes) types,
 and write files to disk when a `file`/`dir` is given.
 """
 import math
+import warnings
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -664,6 +665,61 @@ def test_cat_color_list_maps_onto_cats_order(cat_df):
     faces = [matplotlib.colors.to_hex(patch.get_facecolor())
              for patch in axes[0, 0].patches][:2]
     assert faces == [matplotlib.colors.to_hex(sns.desaturate(c, 0.75)) for c in colors]
+    plt.close(fig)
+
+
+CAT_GRAPHS = ["bar", "box", "violin", "swarm", "strip", "point", "count",
+              "bar_strip", "box_strip", "violin_strip",
+              "bar_swarm", "box_swarm", "violin_swarm"]
+
+
+@pytest.mark.parametrize("graph", CAT_GRAPHS)
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_cat_without_cols_emits_no_future_warning(cat_df, graph, axis):
+    # seaborn deprecated a palette passed without a hue, so cat() assigns the
+    # category axis to hue itself & keeps the colors it used to draw.
+    if graph == "count":
+        kwargs = {axis: "grp"}
+    else:
+        kwargs = {"x": "grp", "y": "val"} if axis == "x" else {"x": "val", "y": "grp"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        fig, axes = p.cat(graph, cat_df, show=False, **kwargs)
+    plt.close(fig)
+
+
+def test_cat_without_cols_keeps_a_hue_passed_through_kwargs(cat_df):
+    # cat() only assigns the category axis to hue when the caller left hue alone.
+    df = cat_df.assign(other=["x", "y"] * 3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        fig, axes = p.cat("bar", df, x="grp", y="val", hue="other", show=False)
+    bars = [patch for patch in axes[0, 0].patches if patch.get_width()] # Skip legend proxies
+    assert len(bars) == 4 # 1 bar per category per hue level, so the caller's hue was mapped
+    plt.close(fig)
+
+
+def test_cat_color_list_maps_onto_cats_order_on_y_axis(cat_df):
+    # The category axis is whichever of x/y seaborn reads as categorical, so the
+    # colors follow the categories rather than the axis (see _cats_axis()).
+    colors = ["#4EC569", "#FA5757"]
+    fig, axes = p.cat("bar", cat_df, x="val", y="grp", cats_order=["a", "b"],
+                      palette_or_cmap=colors, show=False)
+    faces = [matplotlib.colors.to_hex(patch.get_facecolor())
+             for patch in axes[0, 0].patches][:2]
+    assert faces == [matplotlib.colors.to_hex(sns.desaturate(c, 0.75)) for c in colors]
+    plt.close(fig)
+
+
+def test_cat_numeric_category_axis_cycles_cmap_per_category(cat_df):
+    # A numeric category axis gets 1 color per category rather than a gradient
+    # sampled from the values, which is what seaborn drew before hue was assigned.
+    df = cat_df.assign(grp=[0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    fig, axes = p.cat("bar", df, x="grp", y="val", palette_or_cmap="viridis", show=False)
+    faces = [matplotlib.colors.to_hex(patch.get_facecolor())
+             for patch in axes[0, 0].patches][:2]
+    assert faces == [matplotlib.colors.to_hex(sns.desaturate(c, 0.75))
+                     for c in sns.color_palette("viridis", 2)]
     plt.close(fig)
 
 
