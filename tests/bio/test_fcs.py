@@ -341,3 +341,100 @@ def test_metric_dims_round_out_to_a_readable_tick():
     assert fcs._metric_dims(stats(-12.0, 4.0)) == (-15, 5)
     assert fcs._metric_dims(stats(0.0)) == (0, 1)        # nothing to scale over
     assert fcs._metric_dims(stats(240.0, 3e4), scale='log') == (100, 1e5)  # whole decades
+
+
+# --------------------------------------------------------------------------- #
+# spillover() & compensate()
+# --------------------------------------------------------------------------- #
+
+def _spillover_keyword(detectors, matrix):
+    """Build a $SPILLOVER value the way FCS3.1 3.3.3 writes it: n, names, then row-major values."""
+    flat = [f'{value:g}' for row in matrix for value in row]
+    return ','.join([str(len(detectors))] + list(detectors) + flat)
+
+
+@pytest.fixture
+def spill_events():
+    """2 detectors that spill into each other, plus columns compensation must not touch."""
+    matrix = [[1.0, 0.2], [0.1, 1.0]]
+    true = np.array([[100.0, 0.0], [0.0, 100.0], [50.0, 50.0]])
+    observed = true @ np.array(matrix)      # Detectors read S x the true signal
+    df = pd.DataFrame({'B530-A': observed[:, 0], 'Y586-A': observed[:, 1],
+                       'FSC-A': [1.0, 2.0, 3.0], 'Time': [10, 20, 30]})
+    df.attrs['fcs'] = {'$SPILLOVER': _spillover_keyword(['B530-A', 'Y586-A'], matrix),
+                       '$TOT': '3'}
+    return df, true
+
+
+def test_spillover_parses_matrix(spill_events):
+    df, _ = spill_events
+    matrix = fcs.spillover(df)
+    assert list(matrix.columns) == ['B530-A', 'Y586-A']
+    assert list(matrix.index) == ['B530-A', 'Y586-A']
+    assert np.allclose(matrix.to_numpy(), [[1.0, 0.2], [0.1, 1.0]])
+
+
+def test_compensate_recovers_the_true_signal(spill_events):
+    df, true = spill_events
+    out = fcs.compensate(df)
+    assert np.allclose(out[['B530-A', 'Y586-A']].to_numpy(), true)
+    # Columns the matrix does not name pass through untouched, as do the keywords.
+    assert out['FSC-A'].tolist() == [1.0, 2.0, 3.0]
+    assert out['Time'].tolist() == [10, 20, 30]
+    assert out.attrs['fcs']['$TOT'] == '3'
+    assert out.attrs['fcs_compensated'] == ['B530-A', 'Y586-A']
+    # The input is left alone.
+    assert not np.allclose(df['B530-A'].to_numpy(), true[:, 0])
+
+
+def test_compensate_identity_matrix_warns_and_changes_nothing(capsys):
+    """NovoExpress writes $SPILLOVER even when it compensated nothing."""
+    df = pd.DataFrame({'B530-A': [1.0, 2.0], 'Y586-A': [3.0, 4.0]})
+    df.attrs['fcs'] = {'$SPILLOVER': _spillover_keyword(['B530-A', 'Y586-A'],
+                                                        [[1.0, 0.0], [0.0, 1.0]])}
+    out = fcs.compensate(df)
+    assert 'identity' in capsys.readouterr().out
+    assert out['B530-A'].tolist() == [1.0, 2.0]
+    assert out['Y586-A'].tolist() == [3.0, 4.0]
+
+
+def test_compensate_accepts_an_explicit_matrix(spill_events):
+    """A matrix passed in wins over the file's own, so a shared control can compensate a run."""
+    df, true = spill_events
+    matrix = pd.DataFrame([[1.0, 0.2], [0.1, 1.0]],
+                          index=['B530-A', 'Y586-A'], columns=['B530-A', 'Y586-A'])
+    out = fcs.compensate(df.drop(columns=[]), matrix=matrix)
+    assert np.allclose(out[['B530-A', 'Y586-A']].to_numpy(), true)
+
+
+def test_spillover_missing_keyword_raises():
+    df = pd.DataFrame({'B530-A': [1.0]})
+    df.attrs['fcs'] = {'$TOT': '1'}
+    with pytest.raises(ValueError, match='No spillover matrix'):
+        fcs.spillover(df)
+
+
+@pytest.mark.parametrize('raw, match', [
+    ('2,B530-A,Y586-A,1,0,0', 'needs'),            # Too few coefficients
+    ('B530-A,Y586-A,1,0,0,1', 'detector count'),   # No leading count
+    ('2,B530-A,Y586-A,1,0,oops,1', 'non numeric'),
+])
+def test_spillover_malformed_raises(raw, match):
+    df = pd.DataFrame({'B530-A': [1.0], 'Y586-A': [1.0]})
+    df.attrs['fcs'] = {'$SPILLOVER': raw}
+    with pytest.raises(ValueError, match=match):
+        fcs.spillover(df)
+
+
+def test_compensate_unknown_detector_raises(spill_events):
+    df, _ = spill_events
+    df = df.drop(columns=['Y586-A'])
+    with pytest.raises(KeyError, match='Y586-A'):
+        fcs.compensate(df)
+
+
+def test_compensate_singular_matrix_raises():
+    df = pd.DataFrame({'A': [1.0], 'B': [1.0]})
+    df.attrs['fcs'] = {'$SPILLOVER': _spillover_keyword(['A', 'B'], [[1.0, 1.0], [1.0, 1.0]])}
+    with pytest.raises(ValueError, match='singular'):
+        fcs.compensate(df)
