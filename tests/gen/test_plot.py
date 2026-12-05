@@ -597,6 +597,46 @@ def test_stack_save(tmp_path, stack_df):
     plt.close(fig)
 
 
+def test_stack_emits_no_future_warning(stack_df):
+    # pandas deprecated the np.mean / np.std callables stack() used to pivot with.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        fig, axes = p.stack(stack_df, x="x", y="y", cols="cols", show=False)
+    plt.close(fig)
+
+
+def test_heat_emits_no_future_warning():
+    # heat() pivots the same way on its tidy input path.
+    df = pd.DataFrame({
+        "x": ["c1", "c1", "c2", "c2"],
+        "y": ["r1", "r2", "r1", "r2"],
+        "vals": [1.0, 2.0, 3.0, 4.0],
+    })
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        fig, axes = p.heat(df, x="x", y="y", vals="vals", show=False)
+    plt.close(fig)
+
+
+def test_stack_error_bar_stays_the_sample_sd():
+    # The reason the aggregations are named rather than passed as np.mean & np.std: pandas maps
+    # those callables onto its own groupby methods today, so the bar is a sample sd (ddof=1),
+    # but it warns that a later version will call them directly, where np.std is a population
+    # sd (ddof=0). This pins the arithmetic so that change cannot shrink every bar in silence.
+    values = [1.0, 2.0, 4.0]
+    df = pd.DataFrame({"x": ["g1"] * 3, "y": values, "cols": ["c1"] * 3})
+    fig, axes = p.stack(df, x="x", y="y", cols="cols", show=False)
+
+    (segment,) = axes[0, 0].collections[0].get_segments() # 1 bar, so 1 error bar
+    half = (segment[1][1] - segment[0][1]) / 2
+
+    sample = pd.Series(values).std() # ddof=1, what pandas gives today
+    population = float(np.std(values)) # ddof=0, what np.std would give if called directly
+    assert half == pytest.approx(sample)
+    assert half != pytest.approx(population) # The 2 are far enough apart to tell them apart
+    plt.close(fig)
+
+
 @pytest.fixture
 def vol_df():
     rng = np.random.default_rng(2)
