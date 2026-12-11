@@ -7,6 +7,7 @@ src/edms/bio/                   EDMS Biology module
 ├── fastq.py                    FASTQ module
 ├── fcs.py                      Flow Cytometry Standard module
 ├── genbank.py                  GenBank module
+├── nanopore.py                 Nanopore plasmid QC module
 ├── ngs.py                      Next-generation Sequencing module
 ├── pe.py                       Prime Editing module
 ├── pegLIT.py                   pegRNA Linker module

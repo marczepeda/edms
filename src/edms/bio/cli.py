@@ -6,6 +6,7 @@
 ├── fastq.py                    FASTQ module
 ├── fcs.py                      Flow Cytometry Standard module
 ├── genbank.py                  GenBank module
+├── nanopore.py                 Nanopore plasmid QC module
 ├── ngs.py                      Next-generation Sequencing module
 ├── pe.py                       Prime Editing module
 ├── dms.py                      Deep Mutational Scan module
@@ -23,9 +24,20 @@ import sys
 from rich import print as rprint
 import json
 
-from . import ngs, pe, sanger, clone as cl, fastq as fq, qPCR, transfect as tf, plate as pt, pwes, dms, fcs
+from . import ngs, pe, sanger, clone as cl, fastq as fq, qPCR, transfect as tf, plate as pt, pwes, dms, fcs, nanopore
 from ..utils import parse_tuple_int, parse_tuple_float
 from ..gen.cli import add_common_plot_cat_args, add_common_plot_heat_args, add_common_plot_scat_args, add_common_plot_stack_args, add_common_plot_vol_args
+
+def _stage(fn):
+    """
+    _stage(): adapt a nanopore pipeline stage to the CLI, which passes a config path
+
+    Parameters:
+    fn (callable): a stage taking a loaded nanopore.Config
+    """
+    def call(config: str):
+        return fn(nanopore.load_config(config))
+    return call
 
 def add_subparser(subparsers, formatter_class=None):
     """
@@ -1401,3 +1413,48 @@ Examples:[/red]
     parser_pwes_heatmap.set_defaults(func=pwes.heatmap)
     parser_pwes_heatmap_cbar.set_defaults(func=pwes.heatmap_cbar)
     parser_pwes_clustermap.set_defaults(func=pwes.clustermap)
+    '''
+    edms.bio.nanopore:
+    - run(): every stage of the whole-plasmid nanopore QC, in order
+    - qc(): per-plasmid read counts, insert comparison, verdict
+    - cassette_qc(): the cassette scored element by element against background
+    - artifacts(): is a flagged difference real, or consensus smoothing
+    - empty_backbone(): consensuses that are backbone with no insert
+    - rescue(): every design found in every pool's raw reads
+    - master(): one row per well, every analysis joined
+    - worklist(): one disposition per well
+    - plots(): plate map, by-pool and cassette figures
+    - report(): one self-contained HTML page
+    '''
+    parser_nanopore = subparsers.add_parser("nanopore", help="Whole-plasmid nanopore QC (SAVEMONEY)",
+                                            description="Whole-plasmid nanopore QC of a cloned plasmid library (SAVEMONEY)",
+                                            formatter_class=formatter_class)
+    subparsers_nanopore = parser_nanopore.add_subparsers()
+
+    # run(): every stage in order
+    parser_nanopore_run = subparsers_nanopore.add_parser("run", help="Run every stage in order",
+                                                         description="Run every stage of the nanopore plasmid QC in order",
+                                                         formatter_class=formatter_class)
+    parser_nanopore_run.add_argument("-c", "--config", type=str, required=True,
+                                     help="Run configuration (.json): paths, cassette layout, plate map, thresholds and report")
+    parser_nanopore_run.add_argument("-s", "--stages", type=str, nargs="+", default=argparse.SUPPRESS,
+                                     help="Only these stages, in pipeline order (qc cassette artifacts empty rescue master worklist plots report)")
+    parser_nanopore_run.set_defaults(func=nanopore.run)
+
+    # one subcommand per stage, so a single step can be re-run on its own
+    for _name, _fn, _help in (
+        ("qc", nanopore.qc, "Per-plasmid read counts, insert comparison and verdict"),
+        ("cassette", nanopore.cassette_qc, "Score the cassette element by element against background"),
+        ("artifacts", nanopore.artifacts, "Is a flagged difference real, or consensus smoothing"),
+        ("empty", nanopore.empty_backbone, "Flag consensuses that are backbone with no insert"),
+        ("rescue", nanopore.rescue, "Find every design in every pool's raw reads"),
+        ("master", nanopore.master, "Join every analysis onto the plate map"),
+        ("worklist", nanopore.worklist, "One bench disposition per well"),
+        ("plots", nanopore.plots, "Plate map, by-pool and cassette figures (png + pdf + svg)"),
+        ("report", nanopore.report, "One self-contained HTML page"),
+    ):
+        _p = subparsers_nanopore.add_parser(_name, help=_help, description=_help,
+                                            formatter_class=formatter_class)
+        _p.add_argument("-c", "--config", type=str, required=True,
+                        help="Run configuration (.json)")
+        _p.set_defaults(func=_stage(_fn))
