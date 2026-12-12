@@ -18,6 +18,13 @@ Usage:
 - fcs_summary(): summarize a set of FCS files into 1 row per file
 - fcs_glitch(): flag the wells of a run whose FSC/SSC trigger glitched
 
+[Flow cytometry viewer]
+- viewer(): open the gating viewer on a sample, a plate, or a whole run
+- viewer_manifest(): list the FCS files of a run as 1 row per sample
+- viewer_gates(): read gate file(s) into the list of gates the viewer applies
+- viewer_assign(): pick the gate every sample of a run opens with
+- viewer_html(): path to the gating viewer page bundled with edms
+
 [Flow cytometry plots]
 - offset_summary(): draw a half-offset distribution of a flow channel beside its summary statistic,
                     that statistic as a % difference from reference sample(s), and any further
@@ -37,17 +44,25 @@ Operator's Guide (Table 20); the original name is kept in $PnS.
 # Import packages
 import array
 import glob
+import http.server as server
+import json
 import math
 import os
 import re
+import socketserver
 import sqlite3
 import sys
+import threading
+import urllib.parse
+import webbrowser
+from importlib import resources
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
 from ..gen import io
 from ..gen import plot as p
+from ..gen import tidy
 
 # Detector renaming: BL1 -> B530 (488 nm, 530/30; FITC/GFP),
 #                    YL2 -> Y615 (561 nm, 615/20; PE-Texas Red/mCherry)
@@ -570,6 +585,282 @@ def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str=
             for _, row in unjudged.iterrows():
                 print(f"  {name(row)}: {int(row[events])} event(s)")
     return df
+
+# Flow cytometry viewer
+# How a list of gates is spread over the samples of a run
+GATE_MAPPINGS = ('normal_bubble', 'per_specimen', 'per_sample')
+
+def viewer_manifest(pt: str | list, show: bool=True) -> pd.DataFrame:
+    '''
+    viewer_manifest(): list the FCS files of a run as 1 row per sample
+
+    Parameters:
+    pt (str | list): .fcs file, directory holding .fcs files (searched recursively),
+                     glob pattern, or list of any of those
+    show (bool, optional): print the specimens found (Default: True)
+
+    Dependencies: glob, os, pandas, & tidy
+
+    Note: a specimen is the folder a sample sits in, relative to the directory handed in, which
+          is how NovoExpress writes a plate out ('.../Plate 1/Sample3.fcs'). Files handed in
+          one by one, or sitting loose in the directory, take that directory's name instead.
+    '''
+    items = [pt] if isinstance(pt, str) else list(pt or [])
+    rows = []
+    for item in items:
+        if os.path.isdir(item):
+            root = os.path.abspath(item)
+            paths = sorted(glob.glob(os.path.join(root, '**', '*.fcs'), recursive=True))
+            if not paths:
+                raise ValueError(f'No FCS files found in {item!r}')
+            for path in paths:
+                folder = os.path.dirname(os.path.relpath(path, root))
+                rows.append({'Specimen': folder or os.path.basename(root),
+                             'Sample': os.path.splitext(os.path.basename(path))[0],
+                             'File': os.path.basename(path), 'Path': path})
+        else:
+            paths = sorted(glob.glob(item)) if any(c in item for c in '*?[') else [item]
+            if not paths:
+                raise ValueError(f'No FCS files found in {item!r}')
+            for path in paths:
+                if not os.path.isfile(path):
+                    raise FileNotFoundError(f'No such FCS file: {path}')
+                rows.append({'Specimen': os.path.basename(os.path.dirname(os.path.abspath(path))),
+                             'Sample': os.path.splitext(os.path.basename(path))[0],
+                             'File': os.path.basename(path), 'Path': os.path.abspath(path)})
+
+    out = pd.DataFrame(rows, columns=['Specimen', 'Sample', 'File', 'Path'])
+    if len(out):
+        out = out.drop_duplicates(subset='Path')
+        order = sorted(range(len(out)), key=lambda i: (tidy.natural_key(out['Specimen'].iloc[i]),
+                                                       tidy.natural_key(out['Sample'].iloc[i])))
+        out = out.iloc[order].reset_index(drop=True)
+    if show:
+        print(f'{len(out)} sample(s) in {out["Specimen"].nunique() if len(out) else 0} specimen(s)')
+        for specimen, part in out.groupby('Specimen', sort=False):
+            print(f'  {specimen}: {len(part)} sample(s)')
+    return out
+
+def viewer_gates(gates: str | list=None) -> list:
+    '''
+    viewer_gates(): read gate file(s) into the list of gates the viewer applies
+
+    Parameters:
+    gates (str | list, optional): gate .json file(s), as the viewer saves them (Default: None)
+
+    Dependencies: json, os
+
+    Note: a gate file holding a list contributes every gate in it, so 1 file can carry the pair
+          that 'normal_bubble' needs. A gate without a 'name' is named for its position.
+    '''
+    files = [gates] if isinstance(gates, str) else list(gates or [])
+    out = []
+    for file in files:
+        if not os.path.isfile(file):
+            raise FileNotFoundError(f'No such gate file: {file}')
+        with open(file) as handle:
+            loaded = json.load(handle)
+        for gate in (loaded if isinstance(loaded, list) else [loaded]):
+            if not isinstance(gate, dict):
+                raise ValueError(f'{os.path.basename(file)} holds {type(gate).__name__}, '
+                                 f'not a gate object')
+            gate = dict(gate)
+            stem = os.path.splitext(os.path.basename(file))[0]
+            gate.setdefault('name', stem if not isinstance(loaded, list)
+                            else f'{stem} {len(out) + 1}')
+            gate['file'] = os.path.abspath(file)
+            out.append(gate)
+    return out
+
+def viewer_assign(manifest: pd.DataFrame, gates: list, mapping: str='normal_bubble',
+                  verdicts: dict=None, show: bool=True) -> pd.DataFrame:
+    '''
+    viewer_assign(): pick the gate every sample of a run opens with
+
+    Parameters:
+    manifest (dataframe): 1 row per sample, as viewer_manifest() returns
+    gates (list): gates to spread over the samples, as viewer_gates() returns
+    mapping (str, optional): how to spread them (Default: 'normal_bubble')
+                             'normal_bubble': gate 1 to the clean wells & gate 2 to the wells
+                                              fcs_glitch() flagged (i.e., the bubbles)
+                             'per_specimen': 1 gate per specimen, in order, starting over at the
+                                             end of the list
+                             'per_sample': 1 gate per sample, in order within each specimen,
+                                           starting over at the end of the list
+    verdicts (dict, optional): {file path: fcs_glitch() verdict}, needed by 'normal_bubble'
+                               (Default: None)
+    show (bool, optional): print how many samples each gate took (Default: True)
+
+    Dependencies: pandas & fcs_glitch()
+
+    Note: 1 gate (or none) goes to every sample whatever the mapping says. The viewer opens on
+          these and the user may still re-gate a sample, or every sample, by hand.
+    '''
+    if mapping not in GATE_MAPPINGS:
+        raise ValueError(f'Unknown gate mapping {mapping!r}; pick one of {list(GATE_MAPPINGS)}')
+    out = manifest.copy()
+    if not len(out):
+        out['Gate'] = pd.Series(dtype='int64')
+        return out
+    if len(gates) < 2:
+        out['Gate'] = 0 if gates else -1
+        return out
+
+    if mapping == 'normal_bubble':
+        verdicts = verdicts or {}
+        missing = [path for path in out['Path'] if path not in verdicts]
+        if missing:
+            raise ValueError(f"'normal_bubble' needs an fcs_glitch() verdict per sample; "
+                             f'{len(missing)} are missing, starting with '
+                             f'{os.path.basename(missing[0])}')
+        out['Verdict'] = [verdicts[path] for path in out['Path']]
+        out['Gate'] = (out['Verdict'] != 'clean').astype(int)
+    elif mapping == 'per_specimen':
+        ordinal = {name: i for i, name in enumerate(out['Specimen'].drop_duplicates())}
+        out['Gate'] = [ordinal[name] % len(gates) for name in out['Specimen']]
+    else: # per_sample, counted again within every specimen
+        out['Gate'] = out.groupby('Specimen', sort=False).cumcount() % len(gates)
+
+    if show:
+        for i, gate in enumerate(gates):
+            print(f"  {gate.get('name', f'gate {i + 1}')}: {int((out['Gate'] == i).sum())} sample(s)")
+    return out
+
+def viewer_html() -> str:
+    '''
+    viewer_html(): path to the gating viewer page bundled with edms
+
+    Dependencies: importlib.resources
+    '''
+    path = resources.files('edms.resources').joinpath('viewer/fcs_viewer.html')
+    with resources.as_file(path) as real:
+        return str(real)
+
+def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: bool):
+    '''
+    _viewer_handler(): build the request handler viewer() serves the page & the run with
+
+    Parameters:
+    session (dict): what the page reads on load (specimens, samples, gates & their assignment)
+    paths (list): every sample's file path, indexed as session names them
+    page (bytes): the viewer page
+    out (str): directory the page's Save buttons write into
+    show (bool): print a line per request
+    '''
+    class Handler(server.BaseHTTPRequestHandler):
+
+        def _send(self, code: int, body: bytes, kind: str):
+            self.send_response(code)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            route = urllib.parse.urlparse(self.path).path
+            if route in ('/', '/index.html'):
+                return self._send(200, page, 'text/html; charset=utf-8')
+            if route == '/session.json':
+                return self._send(200, json.dumps(session).encode(), 'application/json')
+            if route.startswith('/fcs/'):
+                try:
+                    i = int(route[len('/fcs/'):])
+                    path = paths[i]
+                except (ValueError, IndexError):
+                    return self._send(404, b'no such sample', 'text/plain')
+                with open(path, 'rb') as handle:
+                    return self._send(200, handle.read(), 'application/octet-stream')
+            return self._send(404, b'not found', 'text/plain')
+
+        def do_POST(self):
+            route = urllib.parse.urlparse(self.path).path
+            if route not in ('/gates', '/results'):
+                return self._send(404, b'not found', 'text/plain')
+            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            name = os.path.basename(urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query).get('name', [''])[0])
+            name = name or ('gates.json' if route == '/gates' else 'gating_results.csv')
+            path = os.path.join(out, name)
+            if route == '/gates': # refuse anything that is not the gate file it claims to be
+                try:
+                    json.loads(body.decode())
+                except ValueError:
+                    return self._send(400, b'not valid JSON', 'text/plain')
+            with open(path, 'wb') as handle:
+                handle.write(body)
+            print(f'Wrote {path}')
+            return self._send(200, json.dumps({'path': path}).encode(), 'application/json')
+
+        def log_message(self, fmt, *args):
+            if show:
+                sys.stderr.write(f'  {fmt % args}\n')
+
+    return Handler
+
+def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='normal_bubble',
+           out: str=None, port: int=0, browser: bool=True, show: bool=True):
+    '''
+    viewer(): open the gating viewer on a sample, a plate, or a whole run
+
+    Parameters:
+    pt (str | list, optional): .fcs file, directory holding .fcs files (searched recursively),
+                               glob pattern, or list of any of those (Default: None; the page
+                               opens empty & the files are chosen in the browser)
+    gates (str | list, optional): gate .json file(s) the samples open with (Default: None)
+    gate_mapping (str, optional): how a list of gates is spread over the samples
+                                  (Default: 'normal_bubble'; see viewer_assign())
+    out (str, optional): directory the page's Save buttons write into (Default: None; the
+                         directory handed in, else the working directory)
+    port (int, optional): port to serve on (Default: 0; a free one the operating system picks)
+    browser (bool, optional): open the page in a browser (Default: True)
+    show (bool, optional): print the run & the requests the page makes (Default: True)
+
+    Dependencies: http.server, json, os, socketserver, sys, threading, urllib, webbrowser,
+                  pandas, viewer_manifest(), viewer_gates(), viewer_assign(), fcs_summary(),
+                  fcs_glitch(), & viewer_html()
+
+    Note: the page runs in the browser & the server only hands it the files, so nothing leaves
+          this machine. It serves on 127.0.0.1 until Ctrl-C.
+    '''
+    manifest = viewer_manifest(pt, show=show) if pt else pd.DataFrame(
+        columns=['Specimen', 'Sample', 'File', 'Path'])
+    loaded = viewer_gates(gates)
+
+    verdicts = None
+    if gate_mapping == 'normal_bubble' and len(loaded) > 1 and len(manifest):
+        if show:
+            print(f'Reading {len(manifest)} file(s) to tell the bubbles from the clean wells...')
+        summary = fcs_summary(list(manifest['Path']), channels=['FSC-A'], stats=['median'],
+                              show=False)
+        summary = summary.merge(manifest[['Path', 'Specimen']], left_on='File', right_on='Path')
+        summary = fcs_glitch(summary, group='Specimen', show=show)
+        verdicts = dict(zip(summary['File'], summary['Verdict']))
+    manifest = viewer_assign(manifest, loaded, mapping=gate_mapping, verdicts=verdicts, show=show)
+
+    first = pt[0] if isinstance(pt, (list, tuple)) and pt else pt
+    out = out or (first if isinstance(first, str) and os.path.isdir(first) else os.getcwd())
+    os.makedirs(out, exist_ok=True)
+
+    session = {'gates': loaded, 'mapping': gate_mapping, 'out': os.path.abspath(out),
+               'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
+                            'file': row['File'], 'gate': int(row['Gate']),
+                            'verdict': row.get('Verdict')}
+                           for i, (_, row) in enumerate(manifest.iterrows())]}
+    with open(viewer_html(), 'rb') as handle:
+        page = handle.read()
+
+    handler = _viewer_handler(session, list(manifest['Path']), page, os.path.abspath(out), show)
+    with socketserver.ThreadingTCPServer(('127.0.0.1', port), handler) as httpd:
+        httpd.daemon_threads = True
+        url = f'http://127.0.0.1:{httpd.server_address[1]}/'
+        print(f'Gating viewer on {url} (Ctrl-C to stop)')
+        if browser:
+            threading.Timer(0.3, webbrowser.open, args=(url,)).start()
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print('\nGating viewer stopped')
 
 # Flow cytometry plots
 # 1 extra metric panel's settings; a spec overrides what it names & the rest fall back here

@@ -10,6 +10,12 @@ reduces to, and the FSC/SSC trigger glitch it flags there -- inflated scatter to
 collapsed event count, judged against the other wells of the same group rather than against
 a threshold in instrument units.
 
+Covers the gating viewer's Python half: the manifest a run reduces to (a specimen per
+folder, a sample per file, in human order), the gate files it reads, the rule that spreads
+a list of gates over the samples ('normal_bubble' off fcs_glitch(), or round-robin per
+specimen or per sample), and the local server that hands the page its files and takes back
+what it saves -- including what it refuses to serve or write.
+
 Covers offset_summary(), the half-offset distribution + statistic + % difference figure:
 - the panel arithmetic it owns (how many statistic panels a stat/ref combination asks for,
   and the figure size that keeps every distribution panel the same width as the grid grows)
@@ -22,6 +28,14 @@ The expected figure sizes are the hand-tuned sizes from the figures this functio
 factored out of: a 2 facet column figure is 13 x 7 inches with no statistic panel,
 19.5 x 7 with one and 26 x 7 with two.
 """
+import json
+import os
+import socketserver
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -594,3 +608,241 @@ def test_glitch_leaves_a_group_alone_when_its_scatter_does_not_vary():
 def test_glitch_names_the_columns_it_cannot_find():
     with pytest.raises(ValueError, match="No 'FSC-A median' column"):
         fcs.fcs_glitch(pd.DataFrame({'Events': [1, 2]}), show=False)
+
+
+# --------------------------------------------------------------------------- #
+# viewer_manifest()
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def run(tmp_path):
+    """2 specimens of 12 wells, written the way NovoExpress lays a run out."""
+    rng = np.random.default_rng(3)
+    for specimen in ('Plate 1', 'Plate 2'):
+        (tmp_path / specimen).mkdir()
+        for i in range(1, 13):
+            df = pd.DataFrame({'FSC-A': rng.normal(2.6e6, 1e5, 120).astype('float32'),
+                               'B530-A': (10 ** rng.normal(4.7, 0.2, 120)).astype('float32')})
+            fcs.fcs_write(df, str(tmp_path / specimen / f'Sample{i}.fcs'),
+                          keywords={'$SRC': specimen, '$SMNO': f'Sample{i}'})
+    return tmp_path
+
+
+def test_manifest_takes_a_subfolder_for_the_specimen(run):
+    out = fcs.viewer_manifest(str(run), show=False)
+    assert len(out) == 24
+    assert list(out.columns) == ['Specimen', 'Sample', 'File', 'Path']
+    assert set(out['Specimen']) == {'Plate 1', 'Plate 2'}
+    assert out.loc[0, 'Sample'] == 'Sample1'
+
+
+def test_manifest_sorts_samples_in_human_order(run):
+    out = fcs.viewer_manifest(str(run), show=False)
+    plate1 = list(out.loc[out['Specimen'] == 'Plate 1', 'Sample'])
+    assert plate1 == [f'Sample{i}' for i in range(1, 13)]  # not Sample1, Sample10, Sample11
+
+
+def test_manifest_names_the_directory_when_the_files_sit_loose_in_it(run):
+    out = fcs.viewer_manifest(str(run / 'Plate 1'), show=False)
+    assert set(out['Specimen']) == {'Plate 1'}
+    assert len(out) == 12
+
+
+def test_manifest_takes_files_a_glob_and_a_list(run):
+    one = fcs.viewer_manifest(str(run / 'Plate 1' / 'Sample3.fcs'), show=False)
+    assert list(one['Sample']) == ['Sample3'] and list(one['Specimen']) == ['Plate 1']
+    globbed = fcs.viewer_manifest(str(run / 'Plate 2' / 'Sample1*.fcs'), show=False)
+    assert list(globbed['Sample']) == ['Sample1', 'Sample10', 'Sample11', 'Sample12']
+    listed = fcs.viewer_manifest([str(run / 'Plate 1'), str(run / 'Plate 2')], show=False)
+    assert len(listed) == 24
+
+
+def test_manifest_lists_a_file_handed_in_twice_only_once(run):
+    path = str(run / 'Plate 1' / 'Sample3.fcs')
+    assert len(fcs.viewer_manifest([path, path], show=False)) == 1
+
+
+@pytest.mark.parametrize('bad, error', [
+    ('{tmp}/empty', ValueError),            # a directory holding no .fcs file
+    ('{tmp}/Plate 1/Sample99.fcs', FileNotFoundError),
+    ('{tmp}/Plate 1/*.nope', ValueError),
+])
+def test_manifest_says_so_when_it_finds_nothing(run, bad, error):
+    (run / 'empty').mkdir()
+    with pytest.raises(error):
+        fcs.viewer_manifest(bad.format(tmp=run), show=False)
+
+
+# --------------------------------------------------------------------------- #
+# viewer_gates()
+# --------------------------------------------------------------------------- #
+def _gate_file(path, payload):
+    path.write_text(json.dumps(payload))
+    return str(path)
+
+
+def test_gates_read_one_object_and_a_list_from_the_same_file(tmp_path):
+    one = _gate_file(tmp_path / 'solo.json', {'P1': {'pts': [[0, 0]]}})
+    assert [g['name'] for g in fcs.viewer_gates(one)] == ['solo']
+    pair = _gate_file(tmp_path / 'pair.json', [{'name': 'normal'}, {'name': 'bubble'}])
+    assert [g['name'] for g in fcs.viewer_gates(pair)] == ['normal', 'bubble']
+
+
+def test_gates_read_several_files_in_the_order_given(tmp_path):
+    a = _gate_file(tmp_path / 'a.json', {'name': 'first'})
+    b = _gate_file(tmp_path / 'b.json', {'name': 'second'})
+    assert [g['name'] for g in fcs.viewer_gates([a, b])] == ['first', 'second']
+    assert fcs.viewer_gates([a, b])[0]['file'] == os.path.abspath(a)
+
+
+def test_gates_name_an_unnamed_gate_for_its_file_and_position(tmp_path):
+    pair = _gate_file(tmp_path / 'run.json', [{}, {}])
+    assert [g['name'] for g in fcs.viewer_gates(pair)] == ['run 1', 'run 2']
+
+
+def test_gates_without_a_file_are_no_gates():
+    assert fcs.viewer_gates() == [] and fcs.viewer_gates([]) == []
+
+
+def test_gates_refuse_what_is_not_a_gate(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fcs.viewer_gates(str(tmp_path / 'missing.json'))
+    bad = _gate_file(tmp_path / 'bad.json', ['not a gate'])
+    with pytest.raises(ValueError, match='not a gate object'):
+        fcs.viewer_gates(bad)
+
+
+# --------------------------------------------------------------------------- #
+# viewer_assign()
+# --------------------------------------------------------------------------- #
+def _manifest(specimens=2, samples=3):
+    return pd.DataFrame([{'Specimen': f'Plate {s + 1}', 'Sample': f'Sample{i + 1}',
+                          'File': f'Sample{i + 1}.fcs', 'Path': f'/run/Plate {s + 1}/Sample{i + 1}.fcs'}
+                         for s in range(specimens) for i in range(samples)])
+
+
+@pytest.mark.parametrize('gates', [[], [{'name': 'only'}]])
+def test_assign_gives_one_gate_to_everything_whatever_the_mapping_says(gates):
+    out = fcs.viewer_assign(_manifest(), gates, mapping='per_sample', show=False)
+    assert set(out['Gate']) == {0 if gates else -1}
+
+
+def test_assign_sends_the_flagged_wells_to_the_second_gate():
+    manifest = _manifest(specimens=1, samples=4)
+    verdicts = dict(zip(manifest['Path'], ['clean', 'glitch', 'clean', 'too few events']))
+    out = fcs.viewer_assign(manifest, [{'name': 'normal'}, {'name': 'bubble'}],
+                            mapping='normal_bubble', verdicts=verdicts, show=False)
+    assert list(out['Gate']) == [0, 1, 0, 1]  # anything but 'clean' is gated as a bubble
+    assert list(out['Verdict']) == ['clean', 'glitch', 'clean', 'too few events']
+
+
+def test_assign_asks_for_a_verdict_per_sample():
+    with pytest.raises(ValueError, match='fcs_glitch'):
+        fcs.viewer_assign(_manifest(), [{'name': 'a'}, {'name': 'b'}],
+                          mapping='normal_bubble', verdicts={}, show=False)
+
+
+def test_assign_walks_the_list_over_the_specimens_and_starts_over():
+    out = fcs.viewer_assign(_manifest(specimens=3, samples=2), [{'name': 'a'}, {'name': 'b'}],
+                            mapping='per_specimen', show=False)
+    assert list(out['Gate']) == [0, 0, 1, 1, 0, 0]
+
+
+def test_assign_walks_the_list_over_the_samples_within_each_specimen():
+    out = fcs.viewer_assign(_manifest(specimens=2, samples=3), [{'name': 'a'}, {'name': 'b'}],
+                            mapping='per_sample', show=False)
+    assert list(out['Gate']) == [0, 1, 0, 0, 1, 0]  # the count starts over at the next specimen
+
+
+def test_assign_refuses_a_mapping_it_does_not_know():
+    with pytest.raises(ValueError, match='Unknown gate mapping'):
+        fcs.viewer_assign(_manifest(), [{'name': 'a'}, {'name': 'b'}], mapping='per_plate')
+
+
+def test_assign_takes_an_empty_run():
+    out = fcs.viewer_assign(fcs.viewer_manifest([], show=False), [{'name': 'a'}], show=False)
+    assert len(out) == 0 and 'Gate' in out.columns
+
+
+# --------------------------------------------------------------------------- #
+# viewer_html() and the server it is served by
+# --------------------------------------------------------------------------- #
+def test_viewer_page_is_bundled_and_draws_the_seven_panels():
+    page = open(fcs.viewer_html()).read()
+    assert page.startswith('<!DOCTYPE html>')
+    for key in ("key: 'time'", "key: 'p1'", "key: 'p2'", "key: 'p3'",
+                "key: 'quad'", "key: 'hb'", "key: 'hy'"):
+        assert key in page
+
+
+@pytest.fixture
+def served(tmp_path, run):
+    """the viewer's server, on a port the operating system picks, in its own thread."""
+    manifest = fcs.viewer_assign(fcs.viewer_manifest(str(run), show=False),
+                                 [{'name': 'only'}], show=False)
+    session = {'gates': [{'name': 'only'}], 'mapping': 'per_specimen', 'out': str(tmp_path),
+               'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
+                            'file': row['File'], 'gate': 0, 'verdict': None}
+                           for i, (_, row) in enumerate(manifest.iterrows())]}
+    handler = fcs._viewer_handler(session, list(manifest['Path']), b'<!DOCTYPE html>page',
+                                  str(tmp_path), show=False)
+    httpd = socketserver.ThreadingTCPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f'http://127.0.0.1:{httpd.server_address[1]}', tmp_path, manifest
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def _get(url):
+    with urllib.request.urlopen(url) as res:
+        return res.status, res.read()
+
+
+def test_server_hands_out_the_page_the_run_and_the_files(served):
+    url, _, manifest = served
+    assert _get(url + '/')[1] == b'<!DOCTYPE html>page'
+    session = json.loads(_get(url + '/session.json')[1])
+    assert len(session['samples']) == len(manifest)
+    assert session['samples'][0]['specimen'] == 'Plate 1'
+    sample = _get(url + '/fcs/0')[1]
+    assert sample[:6] == b'FCS3.1'
+    assert len(sample) == os.path.getsize(manifest.loc[0, 'Path'])
+
+
+@pytest.mark.parametrize('route', ['/fcs/9999', '/fcs/../secret', '/anything-else'])
+def test_server_serves_nothing_but_the_run_it_was_given(served, route):
+    url, _, _ = served
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _get(url + route)
+    assert err.value.code == 404
+
+
+def _post(url, body, kind='application/json'):
+    request = urllib.request.Request(url, data=body, headers={'Content-Type': kind},
+                                     method='POST')
+    with urllib.request.urlopen(request) as res:
+        return res.status, json.loads(res.read())
+
+
+def test_server_writes_the_gates_and_the_results_the_page_saves(served):
+    url, out, _ = served
+    status, body = _post(url + '/gates?name=gates.json', b'{"name": "only"}')
+    assert status == 200 and body['path'] == str(out / 'gates.json')
+    assert json.loads((out / 'gates.json').read_text())['name'] == 'only'
+    _post(url + '/results?name=results.csv', b'Sample,Events\nSample1,120\n', 'text/csv')
+    assert (out / 'results.csv').read_text().startswith('Sample,Events')
+
+
+def test_server_keeps_a_saved_file_inside_the_folder_it_was_given(served):
+    url, out, _ = served
+    _, body = _post(url + '/gates?name=' + urllib.parse.quote('../../escaped.json'), b'{}')
+    assert body['path'] == str(out / 'escaped.json')
+    assert (out / 'escaped.json').is_file()
+
+
+def test_server_refuses_a_gates_file_that_is_not_json(served):
+    url, out, _ = served
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(url + '/gates?name=bad.json', b'not json at all')
+    assert err.value.code == 400
+    assert not (out / 'bad.json').exists()
