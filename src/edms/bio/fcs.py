@@ -10,8 +10,13 @@ Usage:
 - ncf_events(): retrieve one sample's event matrix from a NovoCyte .ncf file as a dataframe
 
 [FCS file generation]
+- fcs_read(): read an FCS 3.0/3.1 list-mode file into an event dataframe
 - fcs_write(): write an event dataframe to an FCS 3.1 file
 - ncf_to_fcs(): convert every sample holding data in a NovoCyte .ncf file to FCS 3.1 files
+
+[Flow cytometry QC]
+- fcs_summary(): summarize a set of FCS files into 1 row per file
+- fcs_glitch(): flag the wells of a run whose FSC/SSC trigger glitched
 
 [Flow cytometry plots]
 - offset_summary(): draw a half-offset distribution of a flow channel beside its summary statistic,
@@ -31,6 +36,7 @@ Operator's Guide (Table 20); the original name is kept in $PnS.
 '''
 # Import packages
 import array
+import glob
 import math
 import os
 import re
@@ -146,6 +152,95 @@ def _rename_channel(name: str, mapping: dict) -> str:
     return name
 
 # FCS file generation
+def fcs_read(file: str, channels: list=None) -> pd.DataFrame:
+    ''' 
+    fcs_read(): read an FCS 3.0/3.1 list-mode file into an event dataframe
+
+    Parameters:
+    file (str): input file path (.fcs)
+    channels (list, optional): channel names to keep, in the order given (Default: None; all of them)
+
+    Dependencies: array, os, sys, numpy, & pandas
+
+    Note: the TEXT keywords land in df.attrs['keywords'] and the $PnS detector names, where the
+          file carries them, in df.attrs['originals'] as fcs_write() expects them back.
+    '''
+    with open(file, 'rb') as handle:
+        header = handle.read(58)
+        if not header.startswith(b'FCS3'):
+            raise ValueError(f'{os.path.basename(file)} is not an FCS 3.x file')
+        text_start, text_end, data_start, data_end = (int(header[i:i + 8]) for i in (10, 18, 26, 34))
+        handle.seek(text_start)
+        text = handle.read(text_end - text_start + 1).decode('latin1')
+
+        delim = text[0]
+        fields = text[1:].split(delim)
+        kv = dict(zip(fields[0::2], fields[1::2]))
+
+        if data_start == 0: # Offsets past 8 digits are reported as 0 in HEADER & read from TEXT
+            data_start, data_end = int(kv['$BEGINDATA']), int(kv['$ENDDATA'])
+        if kv.get('$MODE', 'L') != 'L':
+            raise ValueError(f"{os.path.basename(file)}: $MODE {kv.get('$MODE')!r} is not list mode")
+
+        par, tot = int(kv['$PAR']), int(kv['$TOT'])
+        names = [kv.get(f'$P{i}N', f'P{i}') for i in range(1, par + 1)]
+        dtype = _fcs_dtype(kv, par, os.path.basename(file))
+
+        handle.seek(data_start)
+        raw = handle.read(data_end - data_start + 1)
+
+    want = tot * par * dtype.itemsize
+    if len(raw) < want:
+        raise ValueError(f'{os.path.basename(file)}: DATA holds {len(raw)} bytes, '
+                         f'expected {want} for {tot} events x {par} parameters')
+    events = np.frombuffer(raw[:want], dtype=dtype).reshape(tot, par)
+
+    df = pd.DataFrame(events, columns=names, copy=True)
+    df.attrs['keywords'] = kv
+    df.attrs['originals'] = {names[i - 1]: kv[f'$P{i}S'] for i in range(1, par + 1)
+                             if kv.get(f'$P{i}S') and kv[f'$P{i}S'] != names[i - 1]}
+    if channels is not None:
+        missing = [c for c in channels if c not in df.columns]
+        if missing:
+            raise ValueError(f'{os.path.basename(file)} has no channel(s) {missing}; '
+                             f'it holds {list(df.columns)}')
+        attrs = df.attrs
+        df = df[list(channels)]
+        df.attrs = attrs
+    return df
+
+def _fcs_dtype(kv: dict, par: int, name: str) -> np.dtype:
+    ''' 
+    _fcs_dtype(): resolve the numpy dtype one FCS file's DATA segment is stored in
+
+    Parameters:
+    kv (dict): the file's TEXT keywords
+    par (int): # of parameters
+    name (str): file name, for error messages
+
+    Dependencies: numpy
+
+    Note: FCS allows a different $PnB per parameter, which numpy cannot read as one matrix;
+          a file that uses it is refused rather than read wrongly.
+    '''
+    order = '<' if kv.get('$BYTEORD', '1,2,3,4').startswith('1') else '>'
+    widths = {kv.get(f'$P{i}B') for i in range(1, par + 1)}
+    if len(widths) != 1:
+        raise ValueError(f'{name}: mixed $PnB widths {sorted(widths)} are not supported')
+    bits = widths.pop()
+
+    datatype = kv.get('$DATATYPE', 'F').upper()
+    if datatype in ('F', 'D'):
+        expected = {'F': '32', 'D': '64'}[datatype]
+        if bits not in (expected, None):
+            raise ValueError(f'{name}: $DATATYPE {datatype} with $PnB {bits}, expected {expected}')
+        return np.dtype(order + ('f4' if datatype == 'F' else 'f8'))
+    if datatype == 'I':
+        if bits not in ('8', '16', '32', '64'):
+            raise ValueError(f'{name}: $DATATYPE I with $PnB {bits} is not a whole number of bytes')
+        return np.dtype(order + 'u' + str(int(bits) // 8))
+    raise ValueError(f'{name}: $DATATYPE {datatype!r} is not supported (F, D & I are)')
+
 def fcs_write(df: pd.DataFrame, file: str, keywords: dict=None, originals: dict=None):
     ''' 
     fcs_write(): write an event dataframe to an FCS 3.1 file
@@ -323,6 +418,158 @@ def _slug(text) -> str:
     Dependencies: re
     '''
     return re.sub(r'[^A-Za-z0-9._-]+', '_', str(text or '').strip()).strip('_') or 'sample'
+
+# Flow cytometry QC
+# Channel statistics fcs_summary() measures, as {suffix: function over 1 channel's events}
+def _chan_gmfi(v: np.ndarray) -> float:
+    pos = v[v > 0]
+    return float(10 ** np.log10(pos).mean()) if pos.size else np.nan
+
+def _chan_log_sd(v: np.ndarray) -> float:
+    pos = v[v > 0]
+    return float(np.log10(pos).std(ddof=1)) if pos.size > 1 else np.nan
+
+CHAN_STATS = {'gMFI': _chan_gmfi,
+              'median': lambda v: float(np.median(v)) if v.size else np.nan,
+              'log SD': _chan_log_sd,
+              '% nonpositive': lambda v: float(100 * (v <= 0).mean()) if v.size else np.nan}
+
+# TEXT keywords fcs_summary() lifts into columns, as {column: keyword}
+SUMMARY_KEYWORDS = {'WellID': '$WELLID', 'SampleName': '$SMNO', 'Source': '$SRC',
+                    'Date': '$DATE', 'BTIM': '$BTIM', 'ETIM': '$ETIM', 'Volume': '$VOL'}
+
+def fcs_summary(files, channels: list=None, stats: list=None, keywords: dict=None,
+                show: bool=True) -> pd.DataFrame:
+    ''' 
+    fcs_summary(): summarize a set of FCS files into 1 row per file
+
+    Parameters:
+    files (str | list): directory holding .fcs files (searched recursively), glob pattern,
+                        or list of file paths
+    channels (list, optional): channels to measure (Default: None; every channel but Time)
+    stats (list, optional): CHAN_STATS keys to measure per channel
+                            (Default: None; all of them, i.e., gMFI, median, log SD & % nonpositive)
+    keywords (dict, optional): further {column: TEXT keyword} to lift into columns, added to
+                               SUMMARY_KEYWORDS (Default: None)
+    show (bool, optional): print a line per file read (Default: True)
+
+    Dependencies: glob, os, numpy, pandas, & fcs_read()
+
+    Note: an FCS file exported from a gating program holds only the events inside the gate, so
+          'Events' counts the gated population rather than everything the cytometer recorded.
+    '''
+    if isinstance(files, str):
+        paths = (sorted(glob.glob(os.path.join(files, '**', '*.fcs'), recursive=True))
+                 if os.path.isdir(files) else sorted(glob.glob(files)))
+    else:
+        paths = list(files)
+    if not paths:
+        raise ValueError(f'No FCS files found in {files!r}')
+
+    stats = list(CHAN_STATS) if stats is None else list(stats)
+    unknown = [s for s in stats if s not in CHAN_STATS]
+    if unknown:
+        raise ValueError(f'Unknown stat(s) {unknown}; CHAN_STATS holds {list(CHAN_STATS)}')
+    lift = {**SUMMARY_KEYWORDS, **(keywords or {})}
+
+    rows = []
+    for path in paths:
+        df = fcs_read(path)
+        kv = df.attrs['keywords']
+        cols = [c for c in df.columns if c != 'Time'] if channels is None else list(channels)
+        missing = [c for c in cols if c not in df.columns]
+        if missing:
+            raise ValueError(f'{os.path.basename(path)} has no channel(s) {missing}')
+
+        row = {'File': path, **{col: kv.get(key) for col, key in lift.items()},
+               'Events': len(df)}
+        for chan in cols:
+            values = df[chan].to_numpy(dtype='float64')
+            for stat in stats:
+                row[f'{chan} {stat}'] = CHAN_STATS[stat](values)
+        rows.append(row)
+        if show:
+            print(f'  read {os.path.basename(path)}  {len(df)} events x {len(cols)} channel(s)')
+
+    out = pd.DataFrame(rows)
+    if show:
+        print(f'{len(out)} file(s) summarized')
+    return out
+
+def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str='Events',
+               group: str | list=None, mad_k: float=5, events_frac: float=0.5,
+               min_events: int=10, show: bool=True) -> pd.DataFrame:
+    ''' 
+    fcs_glitch(): flag the wells of a run whose FSC/SSC trigger glitched
+
+    Parameters:
+    df (dataframe | str): 1 row per well (or file path), as fcs_summary() returns
+    scatter (str, optional): scatter channel statistic column (Default: 'FSC-A median')
+    events (str, optional): event count column (Default: 'Events')
+    group (str | list, optional): column(s) whose wells are judged against each other
+                                  (Default: None; the whole table is 1 group)
+    mad_k (float, optional): how many robust SDs above its group's scatter a well sits before it
+                             counts as inflated (Default: 5)
+    events_frac (float, optional): the fraction of its group's median event count a well must fall
+                                   under to count as emptied (Default: 0.5)
+    min_events (int, optional): fewest events a well needs before its scatter statistic means
+                                anything; under it the well is judged pd.NA (Default: 10)
+    show (bool, optional): print the flagged & unjudged wells (Default: True)
+
+    Dependencies: numpy, pandas, & io
+
+    Note: when the trigger glitches, every event records a huge scatter pulse, so a scatter gate
+          still admits some of them while a doublet gate throws out nearly everything, and the few
+          events that survive are coincidences that read about twice as bright. The two halves of
+          that signature are what this flags, and it asks for both: a well of genuinely larger
+          cells keeps its event count, and a well that was simply seeded thin keeps its scatter.
+          A well that is empty for any other reason is therefore not flagged; check 'Events' for
+          those. The thresholds are read off each group rather than set in instrument units, so
+          every group needs enough good wells to speak for it.
+
+          'Verdict' reads 'glitch', 'clean', or 'too few events' for a well under min_events,
+          whose scatter statistic rests on too few events to read either way. Only the first is
+          a diagnosis, but neither of the other two is usable, so keep what the run can stand
+          behind: df[df['Verdict'] == 'clean'].
+    '''
+    df = io.get(pt=df) if isinstance(df, str) else df.copy()
+    for col in (scatter, events):
+        if col not in df.columns:
+            raise ValueError(f'No {col!r} column; the table holds {list(df.columns)}')
+
+    keys = [group] if isinstance(group, str) else list(group or [])
+    parts = ([part for _, part in df.groupby(keys, observed=True, dropna=False)] if keys
+             else [df])
+
+    df['Scatter z'] = np.nan
+    df['Events ratio'] = np.nan
+    for part in parts:
+        logs = np.log10(part[scatter].where(part[scatter] > 0))
+        centre = logs.median()
+        scale = 1.4826 * (logs - centre).abs().median() # MAD, to a normal SD
+        df.loc[part.index, 'Scatter z'] = (logs - centre) / scale if scale > 0 else 0.0
+        median_events = part[events].median()
+        df.loc[part.index, 'Events ratio'] = (part[events] / median_events
+                                              if median_events > 0 else np.nan)
+
+    glitched = (df['Scatter z'] > mad_k) & (df['Events ratio'] < events_frac)
+    df['Verdict'] = np.where(df[events] < min_events, 'too few events',
+                             np.where(glitched, 'glitch', 'clean'))
+
+    if show:
+        def name(row):
+            return row.get('WellID') or row.get('SampleName') or row.get('File')
+        flagged = df[df['Verdict'] == 'glitch']
+        print(f'{len(flagged)} of {len(df)} well(s) flagged as an FSC/SSC trigger glitch')
+        for _, row in flagged.iterrows():
+            print(f"  {name(row)}: scatter z = {row['Scatter z']:.1f}, "
+                  f"{100 * row['Events ratio']:.1f}% of its group's events")
+        unjudged = df[df['Verdict'] == 'too few events']
+        if len(unjudged):
+            print(f'{len(unjudged)} well(s) under {min_events} events, too few to judge either way')
+            for _, row in unjudged.iterrows():
+                print(f"  {name(row)}: {int(row[events])} event(s)")
+    return df
 
 # Flow cytometry plots
 # 1 extra metric panel's settings; a spec overrides what it names & the rest fall back here
