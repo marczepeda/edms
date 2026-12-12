@@ -28,6 +28,9 @@ Usage:
 - Config: a whole run - paths, cassette, thresholds, plate map, report
 - load_config(): read a run configuration from .json
 
+[Staging]
+- stage(): build a SAVEMONEY cluster_src/ - fasta/, fastq/ and samples.csv
+
 [Pipeline stages]
 - qc(): per-plasmid read counts, insert comparison, verdict
 - cassette_qc(): the cassette scored element by element against background
@@ -39,7 +42,7 @@ Usage:
 - worklist(): one disposition per well
 - plots(): plate map, by-pool and cassette figures
 - report(): one self-contained HTML page
-- run(): every stage in order
+- run(): every scoring stage in order (not stage(), which runs before sequencing)
 '''
 # Import packages
 from __future__ import annotations
@@ -435,12 +438,16 @@ class Config:
     results_dir (str): directory holding the per-pool SAVEMONEY output folders
     fasta_dir (str): directory holding the reference .fasta files
     backbone (str): backbone .fasta; insert length = reference length - backbone length
-    vector (str): reference stem treated as the parental vector
+    vector (str | list): reference stems that are not designed plasmids - the
+                         parental vector and, where it was staged, the bare
+                         backbone.  A comma-separated string or a list.
     fastq_dir (str): directory holding the raw per-pool .fastq[.gz], for rescue()
     gif (str): relative path template for the alignment GIF, with {pool} and {design}
     cassette (Cassette): the element layout
     designs (dict): the oligo sheet and how a design name is read off it
     plate (dict): the plate sheet, pool naming and the never-picked list
+    stage (dict): the nanopore sheet, plasmid directory and extra references
+                  stage() builds cluster_src/ from, before the run
     rescue_cfg (dict): what the raw-read scan anchors on and probes with
     thresholds (dict): read-count, ambiguity, artifact and rescue cut-offs
     report (dict): page title, narrative notes and the bench protocol
@@ -451,12 +458,13 @@ class Config:
     results_dir: str = '.'
     fasta_dir: str = ''
     backbone: str = ''
-    vector: str = ''
+    vector: str | list = ''
     fastq_dir: str = ''
     gif: str = ''
     cassette: Cassette = field(default_factory=Cassette)
     designs: dict = field(default_factory=dict)
     plate: dict = field(default_factory=dict)
+    stage: dict = field(default_factory=dict)
     rescue_cfg: dict = field(default_factory=dict)
     thresholds: dict = field(default_factory=dict)
     report: dict = field(default_factory=dict)
@@ -469,6 +477,24 @@ class Config:
 
     def __post_init__(self):
         self.thresholds = {**self._THRESHOLDS, **(self.thresholds or {})}
+        raw = self.vector if isinstance(self.vector, (list, tuple, set)) else \
+            str(self.vector or '').split(',')
+        self.vector = [str(v).strip() for v in raw if str(v).strip()]
+
+    @property
+    def vectors(self) -> set:
+        '''
+        vectors(): the reference stems that are not designed plasmids
+
+        The parental vector is one; the bare backbone is the other, wherever a
+        run staged it.  Staging the backbone matters because self-ligated
+        backbone is the failure that survives picking - an uncut parental
+        carries the stuffer and makes a red colony, so the bench skips it,
+        while bare backbone makes a white one.  With no reference of its own
+        those reads attach to whichever designed plasmid is nearest.  Neither
+        stem is scored as a design: each is reported present or absent.
+        '''
+        return set(self.vector)
 
     def path(self, value: str) -> str:
         '''
@@ -600,17 +626,17 @@ def _runs(results_dir: str):
         yield os.path.basename(os.path.dirname(run_dir)), run_dir, log_path
 
 
-def _consensuses(run_dir: str, vector: str):
+def _consensuses(run_dir: str, vectors: set):
     '''
-    _consensuses(): (design, consensus path) for every non-vector reference of one run
+    _consensuses(): (design, consensus path) for every designed reference of one run
 
     Parameters:
     run_dir (str, required): one SAVEMONEY run directory
-    vector (str, required): reference stem treated as the parental vector
+    vectors (set, required): reference stems that are not designed plasmids
     '''
     for cons in sorted(glob.glob(os.path.join(run_dir, '*.consensus_with_prior.fastq'))):
         stem = os.path.basename(cons).split('.fasta.')[0]
-        if vector and stem == vector:
+        if stem in vectors:
             continue
         yield stem, cons
 
@@ -753,7 +779,7 @@ def qc(cfg: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
                 lines = open(con_path).read().split('\n')
                 con = lines[1].strip().upper() if len(lines) >= 4 else None
 
-            is_vector = bool(cfg.vector) and stem == cfg.vector
+            is_vector = stem in cfg.vectors
             insert_len = (len(ref) - backbone_len) if (backbone_len and ref and not is_vector) else 0
 
             cmp = (_compare(ref, con, insert_len, cfg.cassette.anchor)
@@ -828,7 +854,7 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
     out = []
 
     for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
-        for stem, cons in _consensuses(run_dir, cfg.vector):
+        for stem, cons in _consensuses(run_dir, cfg.vectors):
             fa = os.path.join(fasta_dir, stem + '.fasta')
             if not os.path.exists(fa):
                 continue
@@ -950,7 +976,7 @@ def artifacts(cfg: Config) -> pd.DataFrame:
     out = []
 
     for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
-        for stem, cons in _consensuses(run_dir, cfg.vector):
+        for stem, cons in _consensuses(run_dir, cfg.vectors):
             j = jr.get((group, stem))
             if not j or j['status'] != 'scored' or j['junction_verdict'] == 'clean':
                 continue
@@ -1035,7 +1061,7 @@ def empty_backbone(cfg: Config) -> pd.DataFrame:
     fasta_dir = cfg.path(cfg.fasta_dir)
     rows = []
     for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
-        for stem, cons in _consensuses(run_dir, cfg.vector):
+        for stem, cons in _consensuses(run_dir, cfg.vectors):
             fa = os.path.join(fasta_dir, stem + '.fasta')
             if not os.path.exists(fa):
                 continue
@@ -1181,13 +1207,13 @@ def _pool_refs(cfg: Config) -> dict[str, list[str]]:
         with open(samples, newline='') as f:
             for r in csv.DictReader(f):
                 stem = os.path.basename(r['ref_fname']).replace('.fasta', '')
-                if stem != cfg.vector:
+                if stem not in cfg.vectors:
                     out[r['group_name'].strip()].append(stem)
         return dict(out)
     for group, run_dir, log_path in _runs(cfg.path(cfg.results_dir)):
         for ref_name in parse_log(log_path)[1]:
             stem = ref_name[:-6] if ref_name.endswith('.fasta') else ref_name
-            if stem != cfg.vector:
+            if stem not in cfg.vectors:
                 out[group].append(stem)
     return dict(out)
 
@@ -1962,7 +1988,7 @@ def report(cfg: Config) -> str:
              'background_median': f'{statistics.median(bgv):.2f}' if bgv else '',
              'background_max': f'{max(bgv):.2f}' if bgv else '',
              'empty': sum(1 for r in empty.values() if r['empty_backbone'] == 'yes'),
-             'foreign': len(foreign), 'vector': cfg.vector, 'prefix': cfg.prefix}
+             'foreign': len(foreign), 'vector': ', '.join(cfg.vector), 'prefix': cfg.prefix}
     for name, n in exact.items():
         stats[f'{name}_exact'] = n
 
@@ -2188,3 +2214,94 @@ def run(config: str | Path, stages: list[str] | None = None) -> None:
             continue
         print(f'\n=== {name} ===')
         fn(cfg)
+
+
+# Staging
+def stage(cfg: Config, copy_fastq: bool = True) -> pd.DataFrame:
+    '''
+    stage(): build a SAVEMONEY cluster_src/ - fasta/, fastq/ and samples.csv
+
+    This runs before sequencing, not as part of run(), and it is here rather
+    than in a bench-side script because it is what decides which references a
+    pool gets, and that decision is what the rest of the pipeline can only
+    report on afterwards.
+
+    Every pool gets the designs its row of the nanopore sheet names, plus each
+    .fasta in stage.extra.  Those extras should be both the parental vector and
+    the bare backbone.  An uncut or re-closed parental carries the stuffer and
+    makes a red colony, so the bench skips it; self-ligated bare backbone makes
+    a white one and gets picked, which makes it the failure that actually
+    survives into the plate.  Giving it no reference of its own does not make
+    it go away - its reads attach to whichever designed plasmid is nearest, and
+    a well that was never inoculated can come back with hundreds of them.
+
+    Parameters:
+    cfg (Config, required): run configuration, using its `stage` block
+    copy_fastq (bool, optional): copy the per-pool reads in as well (Default: True)
+
+    Dependencies: shutil, Config.path(), Config.design_name()
+    '''
+    import shutil
+
+    st = cfg.stage
+    if not st:
+        raise ValueError('stage requires a `stage` block in the configuration')
+    pool_col = st.get('pool_col', 'nanopore_name')
+    mix_col = st.get('mix_col', 'plasmid_mix')
+    name_format = cfg.designs.get('name_format', '{n}')
+
+    pools = {}
+    with open(cfg.path(st['sheet']), encoding='utf-8-sig', newline='') as f:
+        for r in csv.DictReader(f):
+            pools[r[pool_col].strip()] = re.findall(r'\d+', r[mix_col])
+
+    extras = [cfg.path(x) for x in st.get('extra', [])]
+    extra_stems = [os.path.basename(x)[:-len('.fasta')] for x in extras]
+    out_dir = cfg.path(st['out'])
+    fa_dir = os.path.join(out_dir, 'fasta')
+    os.makedirs(fa_dir, exist_ok=True)
+    prefix = str(st['prefix']).rstrip('/')
+
+    rows, staged, missing = [], set(), []
+    for pool, nums in pools.items():
+        for ref in [name_format.format(n=n) for n in nums] + extra_stems:
+            rows.append({'group_name': pool,
+                         'ref_fname': f'{prefix}/fasta/{ref}.fasta',
+                         'fastq_fname': f'{prefix}/fastq/{pool}.fastq.gz'})
+            staged.add(ref)
+
+    plasmids = cfg.path(st.get('plasmids', ''))
+    for ref in sorted(staged):
+        src = next((x for x in extras if os.path.basename(x) == f'{ref}.fasta'),
+                   os.path.join(plasmids, f'{ref}.fasta'))
+        if not os.path.exists(src):
+            missing.append(ref)
+            continue
+        shutil.copy2(src, os.path.join(fa_dir, f'{ref}.fasta'))
+
+    if copy_fastq and st.get('fastq'):
+        fq_dir = os.path.join(out_dir, 'fastq')
+        os.makedirs(fq_dir, exist_ok=True)
+        for pool in pools:
+            src = os.path.join(cfg.path(st['fastq']), f'{pool}.fastq.gz')
+            if os.path.exists(src):
+                shutil.copy2(src, os.path.join(fq_dir, f'{pool}.fastq.gz'))
+            else:
+                missing.append(f'{pool}.fastq.gz')
+
+    df = _write(rows, os.path.join(out_dir, 'samples.csv'),
+                ['group_name', 'ref_fname', 'fastq_fname'])
+    per = sorted({len(v) + len(extra_stems) for v in pools.values()})
+    print(f'{len(pools)} pools x {per} refs = {len(rows)} rows')
+    print(f'{len(staged)} fastas staged to {fa_dir}')
+    for stem in extra_stems:
+        flag = '' if stem in cfg.vectors else '  (not in `vector`: it will be scored as a design)'
+        print(f'  every pool also references {stem}{flag}')
+    bb_stem = os.path.basename(cfg.path(cfg.backbone))[:-len('.fasta')] if cfg.backbone else ''
+    if bb_stem and bb_stem not in extra_stems:
+        print(f'  note: {bb_stem}, the bare backbone, is not staged. Self-ligated backbone is '
+              'the failure that survives picking, and with no reference of its own its reads '
+              'attach to the nearest designed plasmid. Add it to stage.extra and to vector.')
+    if missing:
+        print(f'MISSING ({len(missing)}): ' + ', '.join(missing[:10]))
+    return df

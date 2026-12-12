@@ -621,3 +621,159 @@ def test_report_emits_the_table_when_the_narrative_does_not(run_dir):
     n.run(_config(run_dir))
     page = Path(n.load_config(_config(run_dir)).out("_report.html")).read_text()
     assert page.count("identity to backbone") == 1
+
+
+# --------------------------------------------------------------------------- #
+# Reference stems that are not designed plasmids
+# --------------------------------------------------------------------------- #
+def test_vectors_parses_a_comma_separated_string():
+    assert n.Config(vector="pMUZ358_8,bMUZ358_8").vectors == {"pMUZ358_8", "bMUZ358_8"}
+
+
+def test_vectors_accepts_a_list():
+    assert n.Config(vector=["pMUZ358_8", "bMUZ358_8"]).vectors == {"pMUZ358_8", "bMUZ358_8"}
+
+
+def test_vectors_accepts_a_single_stem():
+    assert n.Config(vector="pMUZ358_8").vectors == {"pMUZ358_8"}
+
+
+def test_vectors_strips_whitespace_and_empty_entries():
+    assert n.Config(vector=" a , , b ").vectors == {"a", "b"}
+
+
+def test_vectors_is_empty_when_unset():
+    assert n.Config().vectors == set()
+
+
+def _add_reference(run_dir, pool, stem, seq, reads):
+    """Add one more reference to a pool of the synthetic run, as staging it would."""
+    root = run_dir / "run"
+    (root / "fasta" / f"{stem}.fasta").write_text(f">{stem}\n{seq}\n")
+    out = root / pool / pool
+    refs = sorted(p.name.split(".fasta.")[0]
+                  for p in out.glob("*.consensus_with_prior.fastq"))
+    counts = {r: 100 for r in refs}
+    counts[stem] = reads
+    _log(out / f"{pool}.log", refs + [stem], counts)
+    for which in ("with_prior", "without_prior"):
+        _fastq(out / f"{stem}.fasta.consensus_{which}.fastq", seq)
+
+
+def test_qc_scores_neither_stem_as_a_design(run_dir):
+    """Both the parental vector and the bare backbone are reported, not scored."""
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector=["vector", "backbone_only"]))
+    df, _ = n.qc(cfg)
+    rows = {r["reference"]: r for _, r in df.iterrows()}
+    assert bool(rows["backbone_only"]["is_vector"])
+    assert rows["backbone_only"]["verdict"] == "VECTOR_PRESENT"
+    assert bool(rows["vector"]["is_vector"])
+    # the designs are untouched
+    assert not bool(rows["d1"]["is_vector"]) and rows["d1"]["verdict"] == "PASS"
+
+
+def test_a_staged_backbone_is_scored_as_a_design_when_it_is_not_declared(run_dir):
+    """The regression the list exists to prevent: one stem declared, the other scored."""
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector="vector"))
+    df, _ = n.qc(cfg)
+    row = df[df["reference"] == "backbone_only"].iloc[0]
+    assert not bool(row["is_vector"])
+    assert not row["verdict"].startswith("VECTOR_")
+
+
+def test_cassette_qc_skips_every_declared_stem(run_dir):
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector=["vector", "backbone_only"]))
+    n.qc(cfg)
+    df = n.cassette_qc(cfg)
+    assert set(df["reference"]) & {"vector", "backbone_only"} == set()
+
+
+def test_empty_backbone_skips_every_declared_stem(run_dir):
+    """A staged backbone reference is not itself a self-ligation candidate."""
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector=["vector", "backbone_only"]))
+    df = n.empty_backbone(cfg)
+    assert "backbone_only" not in set(df["reference"])
+    # and the real self-ligation is still caught, which is what this test guards
+    assert set(df[df["empty_backbone"] == "yes"]["reference"]) == {"d3"}
+
+
+def test_rescue_does_not_treat_a_declared_stem_as_a_design_in_play(run_dir):
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector=["vector", "backbone_only"]))
+    df = n.rescue(cfg)
+    assert "backbone_only" not in set(df["design"])
+
+
+# --------------------------------------------------------------------------- #
+# Staging
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def staged(run_dir, tmp_path):
+    """A nanopore sheet and a plasmid directory for stage() to build from."""
+    (run_dir / "nanopore.csv").write_text(
+        "nanopore_name,plasmid_mix\np1-1,\"[1,2,]\"\np1-2,\"[3,4,]\"\n")
+    plasmids = run_dir / "plasmids"
+    plasmids.mkdir()
+    for i in SPACERS:
+        (plasmids / f"d{i}.fasta").write_text(f">d{i}\n{_insert(i) + BACKBONE}\n")
+    (run_dir / "template" / "parental.fasta").write_text(">parental\n" + BACKBONE * 2 + "\n")
+    return run_dir
+
+
+def _stage_config(staged, extra, out):
+    return _config(staged, stage={
+        "sheet": "nanopore.csv", "pool_col": "nanopore_name", "mix_col": "plasmid_mix",
+        "plasmids": "plasmids", "extra": extra,
+        "prefix": "/n/data/lib/", "out": str(out)})
+
+
+def test_stage_writes_one_row_per_reference_per_pool(staged, tmp_path):
+    out = tmp_path / "src1"
+    cfg = n.load_config(_stage_config(staged, ["template/backbone.fasta"], out))
+    df = n.stage(cfg, copy_fastq=False)
+    assert len(df) == 2 * (2 + 1)
+    assert sorted(df["group_name"].unique()) == ["p1-1", "p1-2"]
+
+
+def test_stage_gives_every_pool_each_extra_reference(staged, tmp_path):
+    out = tmp_path / "src2"
+    cfg = n.load_config(_stage_config(
+        staged, ["template/backbone.fasta", "template/parental.fasta"], out))
+    df = n.stage(cfg, copy_fastq=False)
+    for pool in ("p1-1", "p1-2"):
+        refs = {Path(r).stem for r in df[df["group_name"] == pool]["ref_fname"]}
+        assert {"backbone", "parental"} <= refs
+
+
+def test_stage_bakes_the_cluster_prefix_into_the_paths(staged, tmp_path):
+    out = tmp_path / "src3"
+    cfg = n.load_config(_stage_config(staged, [], out))
+    df = n.stage(cfg, copy_fastq=False)
+    assert df["ref_fname"].iloc[0] == "/n/data/lib/fasta/d1.fasta"
+    assert df["fastq_fname"].iloc[0] == "/n/data/lib/fastq/p1-1.fastq.gz"
+
+
+def test_stage_copies_each_referenced_fasta(staged, tmp_path):
+    out = tmp_path / "src4"
+    cfg = n.load_config(_stage_config(staged, ["template/backbone.fasta"], out))
+    n.stage(cfg, copy_fastq=False)
+    staged_fastas = {p.name for p in (out / "fasta").glob("*.fasta")}
+    assert staged_fastas == {"d1.fasta", "d2.fasta", "d3.fasta", "d4.fasta", "backbone.fasta"}
+
+
+def test_stage_requires_a_stage_block(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    with pytest.raises(ValueError, match="stage"):
+        n.stage(cfg)
+
+
+def test_stage_is_not_part_of_run(staged, tmp_path):
+    """Staging happens before sequencing, so run() must not perform it."""
+    out = tmp_path / "src5"
+    cfg_path = _stage_config(staged, ["template/backbone.fasta"], out)
+    n.run(cfg_path)
+    assert not out.exists()

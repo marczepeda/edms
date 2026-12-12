@@ -1415,7 +1415,8 @@ Examples:[/red]
     parser_pwes_clustermap.set_defaults(func=pwes.clustermap)
     '''
     edms.bio.nanopore:
-    - run(): every stage of the whole-plasmid nanopore QC, in order
+    - stage(): build a SAVEMONEY cluster_src/ before the run
+    - run(): every scoring stage of the whole-plasmid nanopore QC, in order
     - qc(): per-plasmid read counts, insert comparison, verdict
     - cassette_qc(): the cassette scored element by element against background
     - artifacts(): is a flagged difference real, or consensus smoothing
@@ -1443,6 +1444,7 @@ Examples:[/red]
 
     # one subcommand per stage, so a single step can be re-run on its own
     for _name, _fn, _help in (
+        ("stage", nanopore.stage, "Build a SAVEMONEY cluster_src/ (fasta, fastq, samples.csv) before the run"),
         ("qc", nanopore.qc, "Per-plasmid read counts, insert comparison and verdict"),
         ("cassette", nanopore.cassette_qc, "Score the cassette element by element against background"),
         ("artifacts", nanopore.artifacts, "Is a flagged difference real, or consensus smoothing"),

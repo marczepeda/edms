@@ -50,11 +50,16 @@ is the functional cassette clean, and what should the bench do about it — and 
 clickable HTML page, two worklists and a set of figures.
 
 ```shell
-edms nanopore run -c MYLIB.json          # every stage, in order
+edms nanopore stage -c MYLIB.json        # before sequencing: build cluster_src/
+edms nanopore run -c MYLIB.json          # after it: every scoring stage, in order
 edms nanopore worklist -c MYLIB.json     # or re-run one stage on its own
 ```
 
-The stages, in pipeline order:
+`stage` builds the SAVEMONEY input tree — `fasta/`, `fastq/` and `samples.csv`, with the
+cluster path prefix baked in — from the nanopore sheet. It is not part of `run`, which
+scores a run that already exists.
+
+The scoring stages, in pipeline order:
 
 | stage | what it does |
 |---|---|
@@ -112,6 +117,33 @@ Start from the annotated template, which documents every key:
 ```shell
 python -c "import edms.resources, shutil, importlib.resources as r; shutil.copy(r.files(edms.resources)/'nanopore_qc.json', 'MYLIB.json')"
 ```
+
+### Stage the bare backbone, not just the parental
+
+`vector` lists the reference stems that are **not** designed plasmids; each is reported
+present or absent rather than scored. List both the parental vector and the bare backbone,
+and stage both:
+
+```json
+"vector": ["pMUZ358_8", "bMUZ358_8"],
+"stage": {"extra": ["template/pMUZ358_8.fasta", "template/bMUZ358_8.fasta"], ...}
+```
+
+The two fail differently at the bench. The parental carries a stuffer that codes for a red
+fluorescent protein, so an uncut or re-closed parental makes a red colony and is skipped
+when picking. Self-ligated **bare backbone** makes a white colony and gets picked, which
+makes it the failure mode that actually survives into the plate — and it is the one that is
+easy to leave out of the reference set, because it is not a plasmid anyone ordered.
+
+Run `30-1415026868` gave each pool 12 designs plus the parental only. With no reference of
+its own, backbone reads attached to whichever designed plasmid was nearest: `eMUZ380_274`
+drew 426 reads in a well that was never inoculated, while the parental reference drew 148
+across all 32 pools combined. Staging the backbone makes SAVEMONEY report self-ligation
+directly instead.
+
+The `empty` stage still exists and still matters: it matches consensuses against the bare
+backbone, which is the only way to catch self-ligation in a run already sequenced without
+that reference — including this one.
 
 ### What it is checked against
 

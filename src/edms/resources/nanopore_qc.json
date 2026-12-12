@@ -6,10 +6,11 @@
   "prefix": "MYLIB",
 
   "_paths": "The SAVEMONEY output tree, the references it was given, and the backbone the designed insert was cloned into. Every reference must be insert + backbone, so insert length = reference length - backbone length.",
+  "_vector": "Reference stems that are not designed plasmids: each is reported present or absent rather than scored. List BOTH the parental vector and the bare backbone, and stage both (see `stage`). An uncut parental carries the stuffer and makes a red colony, so the bench skips it; self-ligated bare backbone makes a white colony and gets picked, which makes it the failure that survives into the plate. Give it no reference of its own and its reads attach to whichever designed plasmid is nearest.",
   "results_dir": "RUN/cluster_out",
   "fasta_dir": "RUN/cluster_out/fasta",
   "backbone": "template/backbone.fasta",
-  "vector": "pPARENTAL",
+  "vector": ["pPARENTAL", "bBACKBONE"],
   "fastq_dir": "",
   "gif": "RUN/cluster_out/{pool}/{pool}/{design}.fasta.gif",
 
@@ -47,6 +48,18 @@
     "block_regex": "96-well\\s+(\\d+)",
     "pool_format": "m{plate}-{row_index}",
     "not_picked": "not_picked.csv"
+  },
+
+  "_stage": "Run `edms nanopore stage -c <config>` BEFORE sequencing: it builds cluster_src/ (fasta/, fastq/, samples.csv) from the nanopore sheet, with the cluster path prefix baked into samples.csv. `extra` is added to every pool and should hold both the parental vector and the bare backbone. It is not part of `run`, which scores a run that already exists.",
+  "stage": {
+    "sheet": "MYLIB_nanopore.csv",
+    "pool_col": "nanopore_name",
+    "mix_col": "plasmid_mix",
+    "plasmids": "plasmids",
+    "fastq": "RUN/raw_fastq",
+    "extra": ["template/pPARENTAL.fasta", "template/bBACKBONE.fasta"],
+    "prefix": "/n/home01/you/data/MYLIB/DATE",
+    "out": "RUN/cluster_src"
   },
 
   "_rescue": "The raw-read scan. `probe` is the element that identifies a design; `anchor` is a constant element beside it, which lets one pass over the reads name every design instead of one pass per design. Set anchor to \"\" to search each probe directly. `samples` is the SAVEMONEY samples sheet; without it the pools are read from the run itself.",
