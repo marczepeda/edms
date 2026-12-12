@@ -1,0 +1,779 @@
+"""
+Tests for edms.bio.nanopore
+
+Covers:
+- Sequence helpers: read_fasta, read_consensus, revcom, edit_distance, frame, cut
+- parse_log(): the SAVEMONEY assignment_summary block
+- Cassette: element resolution, the verdict ladder, worklist labels
+- Config: path resolution, pool sort keys, design naming
+- An end-to-end run over a synthetic two-pool SAVEMONEY tree, checking the
+  verdicts, the empty-backbone call, the raw-read rescue scan and the
+  dispositions the worklist hands the bench.
+
+The synthetic library is deliberately shaped like an epegRNA cassette - two
+variable elements either side of a constant one - because that is the layout
+the single-variable-region case is a special case of; a one-element cassette is
+tested alongside it to keep that path honest.
+"""
+import csv
+import json
+import os
+import re
+from pathlib import Path
+
+import pytest
+
+from edms.bio import nanopore as n
+
+
+# --------------------------------------------------------------------------- #
+# Fixtures: a synthetic SAVEMONEY run
+# --------------------------------------------------------------------------- #
+CORE = "GTTTAAGAGCTATGCTGGAAACAGCATAGCAAGTTTAAATAAGG"  # a short stand-in scaffold
+BACKBONE = ("CGTTCCGTGTGCCCTTCCATAAGGATGATCAGAGCCCTCAGCCTGGTAAACCTTATGAACTGGCATCTGTCCCAAAGACG"
+            "TGGCGATCGCACACCCCGCTACTAATTGTGCCTCTAGTCAGGCAACCAAGTTTACGGTCCACGCTGGAGAAGTTCCTCTA"
+            "CCAACGTGCTGACGTTCGGACTGAACTGCGTAAATTTTTTGCTACACTCGCTAACGGTCGTAATGATATTCCTATGGGGT"
+            "ACGTCTACGTGAACGGTTCGTGTGGGTGGGATCCGCGTTGTTTCGAATGTACTGAAGCGCTCATCCAAATCGAAACGACG"
+            "TTTCCACAGACTCCACCACCGTGTTCATTTTTCTGTCGGCGCGGCAGTTTGTAATGCGCTCCTAACTGGTTGTGCGCCCC"
+            "GCTCCCTCCAGTATATTCAGATGAACACGGAGTGGCCATAAAAACAACCCGTGTAGCCAGTGTGGCCGGGAGTATGACTT"
+            "TACGCAGAACGCTTCTAGAGCGAATGTGTGTAAAGGTATGACCCCACACCATGTGCTGTTCAAAGGTGAAACCGCTTGTC"
+            "CGTTTGAGCTTCGTACTCCGGGGTTTACCTGCAAAAAGTC")
+
+SPACERS = {1: "ACCGTTAGCATTGACCTTGA", 2: "TTGCACCATGACCGTTAAGC",
+           3: "GGACCTTAACCGGTTAACCA", 4: "CATTGCCAAGGTTACCGGTA"}
+EXTS = {1: "TTGCCAAGGTTACCGGATTCAAGGTTAC", 2: "CCATTAGGCCATTAGGTTAACCGGATTC",
+        3: "AGGCATCCGGTTAACCGGATTCAGGCAT", 4: "CCGGATTCAGGCATCCGGTTAACCGGAT"}
+
+
+def _insert(i):
+    return SPACERS[i] + CORE + EXTS[i]
+
+
+def _fastq(path, seq):
+    path.write_text(f"@consensus\n{seq}\n+\n{'I' * len(seq)}\n")
+
+
+def _log(path, refs, counts):
+    """Write a .log whose assignment_summary block holds the per-reference table."""
+    total = sum(counts.values()) + 7
+    lines = ["# something_else(str)", "irrelevant", "", "# assignment_summary(str)",
+             f"TOTAL({total})", f"  classified   {sum(counts.values())}",
+             f"  assigned   {sum(counts.values())}", "  garbage   7"]
+    for ref in refs:
+        lines.append(f"{ref}.fasta")
+        lines.append(f"  classified   {counts[ref] + 1}")
+        lines.append(f"  assigned   {counts[ref]}")
+        lines.append("  not_assigned   1")
+    lines += ["", "# trailing(str)", "done"]
+    path.write_text("\n".join(lines))
+
+
+@pytest.fixture
+def run_dir(tmp_path):
+    """A two-pool SAVEMONEY tree plus the sheets a run configuration points at.
+
+    pool p1-1 holds designs 1 and 2; p1-2 holds 3 and 4.
+      d1  clean
+      d2  a point difference in the 3' extension
+      d3  self-ligated backbone, no insert
+      d4  no reads at all
+    """
+    root = tmp_path / "run"
+    fasta = root / "fasta"
+    fasta.mkdir(parents=True)
+    (tmp_path / "template").mkdir()
+    (tmp_path / "template" / "backbone.fasta").write_text(">bb\n" + BACKBONE + "\n")
+
+    refs = {}
+    for i in SPACERS:
+        refs[f"d{i}"] = _insert(i) + BACKBONE
+        (fasta / f"d{i}.fasta").write_text(f">d{i}\n{refs[f'd{i}']}\n")
+    (fasta / "vector.fasta").write_text(">vector\n" + BACKBONE + BACKBONE[:40] + "\n")
+
+    pools = {"p1-1": ["d1", "d2"], "p1-2": ["d3", "d4"]}
+    counts = {"d1": 120, "d2": 110, "d3": 95, "d4": 0, "vector": 2}
+    consensus = {
+        "d1": refs["d1"],
+        # one substitution inside the extension, at a base that is not already a T
+        "d2": refs["d2"][:len(SPACERS[2]) + len(CORE) + 5] + "T"
+              + refs["d2"][len(SPACERS[2]) + len(CORE) + 6:],
+        "d3": BACKBONE,          # self-ligated: backbone and nothing else
+        "d4": "",                # nothing assigned, so an empty sequence line
+        "vector": "",
+    }
+
+    for pool, members in pools.items():
+        out = root / pool / pool
+        out.mkdir(parents=True)
+        _log(out / f"{pool}.log", members + ["vector"], counts)
+        for ref in members + ["vector"]:
+            for which in ("with_prior", "without_prior"):
+                _fastq(out / f"{ref}.fasta.consensus_{which}.fastq", consensus[ref])
+        # raw reads: two full-length reads per member, d3's well holding d1 instead
+        reads = []
+        for ref in members:
+            seq = consensus[ref] if ref != "d3" else refs["d1"]
+            if seq:
+                reads += [seq, seq]
+        with open(root / pool / f"{pool}.fastq", "w") as f:
+            for k, seq in enumerate(reads):
+                f.write(f"@r{k}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+    # the oligo sheet and the plate sheet
+    with open(tmp_path / "designs.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["ID", "Edit", "Insert"])
+        for i in SPACERS:
+            w.writerow([f"LIB.{i}.gene.E{i}A", f"E{i}A", _insert(i)])
+    (tmp_path / "plate.csv").write_text("96-well 1,1,2\nA,1,2\nB,3,4\n")
+    (tmp_path / "not_picked.csv").write_text("design,reason\nd4,red colony\n")
+    return tmp_path
+
+
+def _config(tmp_path, **overrides):
+    cfg = {
+        "name": "test library", "out_dir": "out", "prefix": "lib",
+        "results_dir": "run", "fasta_dir": "run/fasta",
+        "backbone": "template/backbone.fasta", "vector": "vector",
+        "cassette": {
+            "elements": [
+                {"name": "spacer", "kind": "variable", "critical": True},
+                {"name": "scaffold", "kind": "constant", "seq": CORE},
+                {"name": "ext", "kind": "variable", "label": "RTT + PBS",
+                 "error_label": "RTT/PBS", "critical": True},
+            ],
+            "windows": [
+                {"name": "insert", "pad": 0},
+                {"name": "flank30", "pad": 30, "verdict": "flank",
+                 "error_label": "the flanking vector"},
+            ],
+            "n_control": 3,
+            "control_anchor": 20,
+        },
+        "designs": {"sheet": "designs.csv", "id_col": "ID", "insert_col": "Insert",
+                    "edit_col": "Edit", "id_regex": r"LIB\.(\d+)", "name_format": "d{n}"},
+        "plate": {"sheet": "plate.csv", "rows": "AB", "n_cols": 2,
+                  "block_regex": r"96-well\s+(\d+)", "pool_format": "p{plate}-{row_index}",
+                  "not_picked": "not_picked.csv"},
+        "rescue": {"anchor": "scaffold", "side": "after", "probe": "ext", "k": 20},
+        "thresholds": {"min_reads": 10, "good_reads": 50, "foreign_min_reads": 2},
+        "report": {"title": "test library QC"},
+    }
+    cfg.update(overrides)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(cfg))
+    return path
+
+
+# --------------------------------------------------------------------------- #
+# Sequence helpers
+# --------------------------------------------------------------------------- #
+def test_revcom_round_trips():
+    assert n.revcom(n.revcom("ACGTTGCA")) == "ACGTTGCA"
+
+
+def test_revcom_maps_n_to_itself():
+    assert n.revcom("ACGTN") == "NACGT"
+
+
+def test_read_fasta_joins_lines_and_upcases(tmp_path):
+    f = tmp_path / "x.fasta"
+    f.write_text(">name\nacgt\nTTgg\n")
+    assert n.read_fasta(f) == "ACGTTTGG"
+
+
+def test_read_consensus_returns_empty_for_missing_file(tmp_path):
+    assert n.read_consensus(tmp_path / "nope.fastq") == ("", "")
+
+
+def test_read_consensus_reads_sequence_and_phred(tmp_path):
+    f = tmp_path / "c.fastq"
+    _fastq(f, "ACGT")
+    assert n.read_consensus(f) == ("ACGT", "IIII")
+
+
+def test_edit_distance_is_zero_for_identical():
+    assert n.edit_distance("ACGT", "ACGT") == 0
+
+
+def test_edit_distance_counts_substitution_and_indel():
+    assert n.edit_distance("ACGT", "AGGT") == 1
+    assert n.edit_distance("ACGT", "ACT") == 1
+
+
+def test_frame_rotates_to_the_insert_start():
+    ref = "AAAACCCC" + "GGGGTTTT"          # insert AAAACCCC, backbone GGGGTTTT
+    con = "GGTTTTAAAACCCCGG"               # the same circle, rotated
+    framed, _ = n.frame(ref, con, anchor=4)
+    assert framed.startswith("AAAACCCC")
+
+
+def test_frame_finds_the_reverse_complement():
+    ref = "AAAACCCC" + "GGGGTTTT"
+    framed, _ = n.frame(n.revcom(ref), n.revcom(ref), anchor=4)
+    assert framed != ""
+
+
+def test_frame_returns_empty_when_unanchored():
+    assert n.frame("AAAACCCCGGGGTTTT", "ACACACACACACACAC", anchor=4) == ("", "")
+
+
+def test_cut_takes_a_circular_slice_reaching_back_into_the_backbone():
+    seq = "AAAACCCCGGGGTTTT"
+    assert n.cut(seq, -4, 4, len(seq)) == "TTTT" + "AAAA"
+
+
+def test_parse_log_reads_totals_and_per_reference(tmp_path):
+    f = tmp_path / "p.log"
+    _log(f, ["a", "b"], {"a": 10, "b": 20})
+    totals, per_ref = n.parse_log(f)
+    assert totals["total"] == 37 and totals["garbage"] == 7
+    assert per_ref["a.fasta"]["assigned"] == 10
+    assert per_ref["b.fasta"]["assigned"] == 20
+
+
+def test_parse_log_returns_empty_without_the_block(tmp_path):
+    f = tmp_path / "p.log"
+    f.write_text("no summary here\n")
+    assert n.parse_log(f) == ({}, {})
+
+
+# --------------------------------------------------------------------------- #
+# Cassette
+# --------------------------------------------------------------------------- #
+def _cassette():
+    return n.Cassette(
+        elements=[n.Element("spacer", critical=True),
+                  n.Element("scaffold", kind="constant", seq=CORE),
+                  n.Element("ext", label="RTT + PBS", error_label="RTT/PBS", critical=True)],
+        windows=[n.Window("insert"), n.Window("flank30", pad=30, verdict="flank",
+                                              error_label="the flanking vector")])
+
+
+def test_element_requires_a_sequence_when_constant():
+    with pytest.raises(ValueError):
+        n.Element("scaffold", kind="constant")
+
+
+def test_element_rejects_an_unknown_kind():
+    with pytest.raises(ValueError):
+        n.Element("spacer", kind="sometimes")
+
+
+def test_element_label_defaults_to_its_name():
+    assert n.Element("spacer").label == "spacer"
+
+
+def test_error_label_defaults_to_label():
+    assert n.Element("ext", label="RTT + PBS").error_label == "RTT + PBS"
+
+
+def test_spans_partition_the_insert():
+    cas = _cassette()
+    spans = cas.spans(_insert(1))
+    assert spans["spacer"] == (0, len(SPACERS[1]))
+    assert spans["scaffold"] == (len(SPACERS[1]), len(SPACERS[1]) + len(CORE))
+    assert spans["ext"] == (len(SPACERS[1]) + len(CORE), len(_insert(1)))
+    assert spans["insert"] == (0, len(_insert(1)))
+    assert spans["flank30"] == (-30, len(_insert(1)) + 30)
+
+
+def test_spans_return_none_when_a_constant_element_is_absent():
+    assert _cassette().spans("ACGT" * 20) is None
+
+
+def test_spans_handle_a_single_variable_element():
+    cas = n.Cassette(elements=[n.Element("spacer", critical=True)], windows=[n.Window("insert")])
+    assert cas.spans("ACGTACGT")["spacer"] == (0, 8)
+
+
+def test_verdict_is_no_background_without_enough_control_windows():
+    assert _cassette().verdict(["spacer"], 2) == "no_background"
+
+
+def test_verdict_is_clean_when_nothing_is_above_background():
+    assert _cassette().verdict([], 8) == "clean"
+
+
+def test_verdict_combines_both_critical_elements():
+    assert _cassette().verdict(["spacer", "ext"], 8) == "spacer+ext_error"
+
+
+def test_verdict_names_a_single_critical_element():
+    assert _cassette().verdict(["ext", "insert"], 8) == "ext_error"
+
+
+def test_verdict_falls_back_to_a_non_critical_element():
+    assert _cassette().verdict(["scaffold"], 8) == "scaffold_error"
+
+
+def test_verdict_falls_back_to_the_widest_window():
+    assert _cassette().verdict(["insert"], 8) == "flank_error"
+
+
+def test_critical_outranks_everything_else():
+    assert _cassette().verdict(["scaffold", "ext", "insert"], 8) == "ext_error"
+
+
+def test_label_of_uses_the_error_label():
+    assert _cassette().label_of("ext_error") == "RTT/PBS"
+
+
+def test_label_of_joins_a_combined_verdict():
+    assert _cassette().label_of("spacer+ext_error") == "spacer and RTT/PBS"
+
+
+def test_label_of_resolves_a_window_verdict():
+    assert _cassette().label_of("flank_error") == "the flanking vector"
+
+
+def test_label_of_is_empty_for_a_clean_verdict():
+    assert _cassette().label_of("clean") == ""
+
+
+def test_element_verdicts_lists_every_failure_name():
+    assert _cassette().element_verdicts == ["spacer+ext_error", "spacer_error",
+                                            "scaffold_error", "ext_error"]
+
+
+def test_by_name_raises_for_an_unknown_region():
+    with pytest.raises(KeyError):
+        _cassette().by_name("nope")
+
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+def test_load_config_requires_elements(tmp_path):
+    (tmp_path / "c.json").write_text(json.dumps({"cassette": {"elements": []}}))
+    with pytest.raises(ValueError):
+        n.load_config(tmp_path / "c.json")
+
+
+def test_load_config_defaults_the_windows(tmp_path):
+    (tmp_path / "c.json").write_text(
+        json.dumps({"cassette": {"elements": [{"name": "spacer"}]}}))
+    cfg = n.load_config(tmp_path / "c.json")
+    assert [w.name for w in cfg.cassette.windows] == ["insert", "flank100"]
+
+
+def test_load_config_marks_the_first_element_critical_by_default(tmp_path):
+    (tmp_path / "c.json").write_text(
+        json.dumps({"cassette": {"elements": [{"name": "spacer"}]}}))
+    assert n.load_config(tmp_path / "c.json").cassette.critical[0].name == "spacer"
+
+
+def test_config_resolves_paths_against_the_config_file(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    assert cfg.path("run/fasta") == str(run_dir / "run" / "fasta")
+
+
+def test_config_leaves_an_absolute_path_alone(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    assert cfg.path("/tmp/x") == "/tmp/x"
+
+
+def test_pool_key_sorts_numerically_not_lexically(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    assert sorted(["p1-10", "p1-2", "p2-1"], key=cfg.pool_key) == ["p1-2", "p1-10", "p2-1"]
+
+
+def test_design_name_applies_the_regex_and_format(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    assert cfg.design_name("LIB.17.gene.E1A") == "d17"
+
+
+def test_design_name_is_empty_when_the_id_does_not_match(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    assert cfg.design_name("something else") == ""
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def done(run_dir):
+    """Run every stage once and hand back (config, {stem: rows})."""
+    cfg = n.load_config(_config(run_dir))
+    n.run(_config(run_dir))
+    out = {}
+    for suffix in ("qc", "qc_by_group", "cassette_qc", "artifact", "empty",
+                   "rescue", "master", "worklist"):
+        path = cfg.out(f"_{suffix}.csv")
+        with open(path, newline="") as f:
+            out[suffix] = list(csv.DictReader(f))
+    return cfg, out
+
+
+def test_platemap_reads_every_well(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    well_of, grid = n.platemap(cfg)
+    assert grid == {(1, "A", 1): "d1", (1, "A", 2): "d2",
+                    (1, "B", 1): "d3", (1, "B", 2): "d4"}
+    assert well_of["d1"] == [(1, "A", 1)]
+
+
+def test_pool_of_formats_the_pool_name(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    assert n.pool_of(cfg, 1, "B") == "p1-2"
+
+
+def test_designs_split_the_insert_into_elements(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    lib = n.designs(cfg)
+    assert lib["d1"]["elements"]["spacer"] == SPACERS[1]
+    assert lib["d1"]["elements"]["ext"] == EXTS[1]
+    assert lib["d1"]["edit"] == "E1A"
+
+
+def test_qc_passes_a_clean_clone(done):
+    _, out = done
+    row = next(r for r in out["qc"] if r["reference"] == "d1")
+    assert row["verdict"] == "PASS" and row["insert_match"] == "yes"
+
+
+def test_qc_calls_no_reads_when_nothing_was_assigned(done):
+    _, out = done
+    row = next(r for r in out["qc"] if r["reference"] == "d4")
+    assert row["verdict"] == "FAIL_NO_READS"
+
+
+def test_qc_flags_the_point_difference_in_the_extension(done):
+    _, out = done
+    row = next(r for r in out["qc"] if r["reference"] == "d2")
+    assert row["insert_match"] == "no" and row["insert_diffs"] == "1"
+
+
+def test_qc_marks_the_vector_rows(done):
+    _, out = done
+    assert all(r["verdict"].startswith("VECTOR_") for r in out["qc"] if r["is_vector"] == "True")
+
+
+def test_qc_by_group_has_one_row_per_pool(done):
+    _, out = done
+    assert sorted(r["group_name"] for r in out["qc_by_group"]) == ["p1-1", "p1-2"]
+
+
+def test_cassette_qc_scores_the_clean_clone_as_clean(done):
+    _, out = done
+    row = next(r for r in out["cassette_qc"] if r["reference"] == "d1")
+    assert row["status"] == "scored" and row["junction_verdict"] == "clean"
+    assert row["spacer_exact"] == "yes" and row["ext_exact"] == "yes"
+
+
+def test_cassette_qc_puts_the_error_in_the_extension_not_the_spacer(done):
+    _, out = done
+    row = next(r for r in out["cassette_qc"] if r["reference"] == "d2")
+    assert row["spacer_errors"] == "0" and row["ext_errors"] == "1"
+    assert row["junction_verdict"] == "ext_error"
+
+
+def test_cassette_qc_reports_no_consensus_for_an_absent_plasmid(done):
+    _, out = done
+    row = next(r for r in out["cassette_qc"] if r["reference"] == "d4")
+    assert row["status"] == "no_consensus"
+
+
+def test_empty_backbone_catches_the_self_ligation(done):
+    _, out = done
+    yes = [r["reference"] for r in out["empty"] if r["empty_backbone"] == "yes"]
+    assert yes == ["d3"]
+
+
+def test_rescue_finds_the_occupant_of_the_wrong_pool(done):
+    _, out = done
+    foreign = [r for r in out["rescue"] if r["expected_here"] == "False"]
+    assert [(r["design"], r["group_name"], r["home_pool"]) for r in foreign] == \
+           [("d1", "p1-2", "p1-1")]
+
+
+def test_rescue_counts_reads_for_an_expected_design(done):
+    _, out = done
+    row = next(r for r in out["rescue"] if r["group_name"] == "p1-1" and r["design"] == "d1")
+    assert int(row["reads_with_probe"]) == 2
+
+
+def test_master_has_one_row_per_well(done):
+    _, out = done
+    assert [(r["well"], r["design"]) for r in out["master"]] == \
+           [("A1", "d1"), ("A2", "d2"), ("B1", "d3"), ("B2", "d4")]
+
+
+def test_master_marks_the_never_picked_well(done):
+    _, out = done
+    assert {r["design"]: r["picked"] for r in out["master"]} == \
+           {"d1": "yes", "d2": "yes", "d3": "yes", "d4": "no"}
+
+
+def test_master_carries_the_edit_through_from_the_oligo_sheet(done):
+    _, out = done
+    assert next(r for r in out["master"] if r["design"] == "d2")["edit"] == "E2A"
+
+
+def test_worklist_confirms_the_clean_clone(done):
+    _, out = done
+    assert next(r for r in out["worklist"] if r["design"] == "d1")["action"] == "confirmed"
+
+
+def test_worklist_sends_a_real_extension_error_to_re_pick(done):
+    _, out = done
+    row = next(r for r in out["worklist"] if r["design"] == "d2")
+    assert row["action"] == "re-pick" and "RTT/PBS" in row["issue"]
+
+
+def test_worklist_calls_the_self_ligation_an_empty_backbone(done):
+    _, out = done
+    row = next(r for r in out["worklist"] if r["design"] == "d3")
+    assert row["action"] == "re-pick" and "empty backbone" in row["issue"]
+
+
+def test_worklist_never_blames_an_unpicked_well_on_cloning(done):
+    _, out = done
+    row = next(r for r in out["worklist"] if r["design"] == "d4")
+    assert row["action"] == "pick-again" and "never picked" in row["issue"]
+
+
+def test_worklist_notes_the_foreign_occupant_of_the_pool(done):
+    _, out = done
+    row = next(r for r in out["worklist"] if r["design"] == "d3")
+    assert "d1" in row["note"]
+
+
+def test_plots_write_png_pdf_and_svg(done):
+    cfg, _ = done
+    for stem in ("platemap", "by_pool", "cassette"):
+        for ext in ("png", "pdf", "svg"):
+            assert os.path.exists(cfg.out(f"_{stem}.{ext}")), f"{stem}.{ext} missing"
+
+
+def test_report_is_one_self_contained_page(done):
+    cfg, out = done
+    page = Path(cfg.out("_report.html")).read_text()
+    assert page.startswith("<!DOCTYPE html>")
+    assert page.count("<table") == page.count("</table>")
+    # one clickable cell per well, and a data entry behind each
+    assert len(re.findall(r'<td class="\w+" data-k=', page)) == len(out["master"])
+    assert "const DATA = {" in page
+
+
+def test_report_carries_the_configured_title(done):
+    cfg, _ = done
+    assert "test library QC" in Path(cfg.out("_report.html")).read_text()
+
+
+def test_run_can_be_limited_to_named_stages(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    n.run(_config(run_dir), stages=["qc"])
+    assert os.path.exists(cfg.out("_qc.csv"))
+    assert not os.path.exists(cfg.out("_master.csv"))
+
+
+def test_qc_raises_when_the_results_directory_is_wrong(run_dir):
+    cfg = n.load_config(_config(run_dir, results_dir="nowhere"))
+    with pytest.raises(FileNotFoundError):
+        n.qc(cfg)
+
+
+def test_load_config_rejects_two_variable_elements_in_a_row(tmp_path):
+    (tmp_path / "c.json").write_text(json.dumps({"cassette": {"elements": [
+        {"name": "spacer"}, {"name": "ext"}]}}))
+    with pytest.raises(ValueError, match="variable elements in a row"):
+        n.load_config(tmp_path / "c.json")
+
+
+def test_load_config_rejects_duplicate_region_names(tmp_path):
+    (tmp_path / "c.json").write_text(json.dumps({"cassette": {
+        "elements": [{"name": "insert"}],
+        "windows": [{"name": "insert"}, {"name": "insert", "pad": 10}]}}))
+    with pytest.raises(ValueError, match="must be unique"):
+        n.load_config(tmp_path / "c.json")
+
+
+def test_load_config_ignores_comment_keys(tmp_path):
+    (tmp_path / "c.json").write_text(json.dumps({
+        "_comment": "a note to the reader", "name": "x",
+        "cassette": {"elements": [{"name": "spacer"}]}}))
+    assert n.load_config(tmp_path / "c.json").name == "x"
+
+
+def test_fill_substitutes_known_tokens_and_records_them():
+    used = set()
+    assert n._fill("{confirmed} of {total}", {"confirmed": 3, "total": 4}, used) == "3 of 4"
+    assert used == {"confirmed", "total"}
+
+
+def test_fill_leaves_css_braces_alone():
+    assert n._fill("body{margin:0}", {"confirmed": 3}) == "body{margin:0}"
+
+
+def test_report_does_not_repeat_a_table_the_narrative_placed(run_dir):
+    cfg_path = _config(run_dir, report={
+        "title": "t",
+        "blocks": [{"slot": "findings", "title": "Self-ligations",
+                    "html": "<p>here they are</p>{table_empty}"}]})
+    n.run(cfg_path)
+    page = Path(n.load_config(cfg_path).out("_report.html")).read_text()
+    assert "Self-ligations" in page
+    assert page.count("identity to backbone") == 1
+
+
+def test_report_emits_the_table_when_the_narrative_does_not(run_dir):
+    n.run(_config(run_dir))
+    page = Path(n.load_config(_config(run_dir)).out("_report.html")).read_text()
+    assert page.count("identity to backbone") == 1
+
+
+# --------------------------------------------------------------------------- #
+# Reference stems that are not designed plasmids
+# --------------------------------------------------------------------------- #
+def test_vectors_parses_a_comma_separated_string():
+    assert n.Config(vector="pMUZ358_8,bMUZ358_8").vectors == {"pMUZ358_8", "bMUZ358_8"}
+
+
+def test_vectors_accepts_a_list():
+    assert n.Config(vector=["pMUZ358_8", "bMUZ358_8"]).vectors == {"pMUZ358_8", "bMUZ358_8"}
+
+
+def test_vectors_accepts_a_single_stem():
+    assert n.Config(vector="pMUZ358_8").vectors == {"pMUZ358_8"}
+
+
+def test_vectors_strips_whitespace_and_empty_entries():
+    assert n.Config(vector=" a , , b ").vectors == {"a", "b"}
+
+
+def test_vectors_is_empty_when_unset():
+    assert n.Config().vectors == set()
+
+
+def _add_reference(run_dir, pool, stem, seq, reads):
+    """Add one more reference to a pool of the synthetic run, as staging it would."""
+    root = run_dir / "run"
+    (root / "fasta" / f"{stem}.fasta").write_text(f">{stem}\n{seq}\n")
+    out = root / pool / pool
+    refs = sorted(p.name.split(".fasta.")[0]
+                  for p in out.glob("*.consensus_with_prior.fastq"))
+    counts = {r: 100 for r in refs}
+    counts[stem] = reads
+    _log(out / f"{pool}.log", refs + [stem], counts)
+    for which in ("with_prior", "without_prior"):
+        _fastq(out / f"{stem}.fasta.consensus_{which}.fastq", seq)
+
+
+def test_qc_scores_neither_stem_as_a_design(run_dir):
+    """Both the parental vector and the bare backbone are reported, not scored."""
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector=["vector", "backbone_only"]))
+    df, _ = n.qc(cfg)
+    rows = {r["reference"]: r for _, r in df.iterrows()}
+    assert bool(rows["backbone_only"]["is_vector"])
+    assert rows["backbone_only"]["verdict"] == "VECTOR_PRESENT"
+    assert bool(rows["vector"]["is_vector"])
+    # the designs are untouched
+    assert not bool(rows["d1"]["is_vector"]) and rows["d1"]["verdict"] == "PASS"
+
+
+def test_a_staged_backbone_is_scored_as_a_design_when_it_is_not_declared(run_dir):
+    """The regression the list exists to prevent: one stem declared, the other scored."""
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector="vector"))
+    df, _ = n.qc(cfg)
+    row = df[df["reference"] == "backbone_only"].iloc[0]
+    assert not bool(row["is_vector"])
+    assert not row["verdict"].startswith("VECTOR_")
+
+
+def test_cassette_qc_skips_every_declared_stem(run_dir):
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector=["vector", "backbone_only"]))
+    n.qc(cfg)
+    df = n.cassette_qc(cfg)
+    assert set(df["reference"]) & {"vector", "backbone_only"} == set()
+
+
+def test_empty_backbone_skips_every_declared_stem(run_dir):
+    """A staged backbone reference is not itself a self-ligation candidate."""
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector=["vector", "backbone_only"]))
+    df = n.empty_backbone(cfg)
+    assert "backbone_only" not in set(df["reference"])
+    # and the real self-ligation is still caught, which is what this test guards
+    assert set(df[df["empty_backbone"] == "yes"]["reference"]) == {"d3"}
+
+
+def test_rescue_does_not_treat_a_declared_stem_as_a_design_in_play(run_dir):
+    _add_reference(run_dir, "p1-1", "backbone_only", BACKBONE, 300)
+    cfg = n.load_config(_config(run_dir, vector=["vector", "backbone_only"]))
+    df = n.rescue(cfg)
+    assert "backbone_only" not in set(df["design"])
+
+
+# --------------------------------------------------------------------------- #
+# Staging
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def staged(run_dir, tmp_path):
+    """A nanopore sheet and a plasmid directory for stage() to build from."""
+    (run_dir / "nanopore.csv").write_text(
+        "nanopore_name,plasmid_mix\np1-1,\"[1,2,]\"\np1-2,\"[3,4,]\"\n")
+    plasmids = run_dir / "plasmids"
+    plasmids.mkdir()
+    for i in SPACERS:
+        (plasmids / f"d{i}.fasta").write_text(f">d{i}\n{_insert(i) + BACKBONE}\n")
+    (run_dir / "template" / "parental.fasta").write_text(">parental\n" + BACKBONE * 2 + "\n")
+    return run_dir
+
+
+def _stage_config(staged, extra, out):
+    return _config(staged, stage={
+        "sheet": "nanopore.csv", "pool_col": "nanopore_name", "mix_col": "plasmid_mix",
+        "plasmids": "plasmids", "extra": extra,
+        "prefix": "/n/data/lib/", "out": str(out)})
+
+
+def test_stage_writes_one_row_per_reference_per_pool(staged, tmp_path):
+    out = tmp_path / "src1"
+    cfg = n.load_config(_stage_config(staged, ["template/backbone.fasta"], out))
+    df = n.stage(cfg, copy_fastq=False)
+    assert len(df) == 2 * (2 + 1)
+    assert sorted(df["group_name"].unique()) == ["p1-1", "p1-2"]
+
+
+def test_stage_gives_every_pool_each_extra_reference(staged, tmp_path):
+    out = tmp_path / "src2"
+    cfg = n.load_config(_stage_config(
+        staged, ["template/backbone.fasta", "template/parental.fasta"], out))
+    df = n.stage(cfg, copy_fastq=False)
+    for pool in ("p1-1", "p1-2"):
+        refs = {Path(r).stem for r in df[df["group_name"] == pool]["ref_fname"]}
+        assert {"backbone", "parental"} <= refs
+
+
+def test_stage_bakes_the_cluster_prefix_into_the_paths(staged, tmp_path):
+    out = tmp_path / "src3"
+    cfg = n.load_config(_stage_config(staged, [], out))
+    df = n.stage(cfg, copy_fastq=False)
+    assert df["ref_fname"].iloc[0] == "/n/data/lib/fasta/d1.fasta"
+    assert df["fastq_fname"].iloc[0] == "/n/data/lib/fastq/p1-1.fastq.gz"
+
+
+def test_stage_copies_each_referenced_fasta(staged, tmp_path):
+    out = tmp_path / "src4"
+    cfg = n.load_config(_stage_config(staged, ["template/backbone.fasta"], out))
+    n.stage(cfg, copy_fastq=False)
+    staged_fastas = {p.name for p in (out / "fasta").glob("*.fasta")}
+    assert staged_fastas == {"d1.fasta", "d2.fasta", "d3.fasta", "d4.fasta", "backbone.fasta"}
+
+
+def test_stage_requires_a_stage_block(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    with pytest.raises(ValueError, match="stage"):
+        n.stage(cfg)
+
+
+def test_stage_is_not_part_of_run(staged, tmp_path):
+    """Staging happens before sequencing, so run() must not perform it."""
+    out = tmp_path / "src5"
+    cfg_path = _stage_config(staged, ["template/backbone.fasta"], out)
+    n.run(cfg_path)
+    assert not out.exists()

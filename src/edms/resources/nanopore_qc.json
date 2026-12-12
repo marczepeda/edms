@@ -1,0 +1,103 @@
+{
+  "_comment": "Template run configuration for `edms nanopore`. Copy it next to your run and edit. Every relative path resolves against this file's own directory. The only library-specific part is `cassette`: declare the elements of your own insert, 5' to 3'.",
+
+  "name": "MY LIBRARY",
+  "out_dir": ".",
+  "prefix": "MYLIB",
+
+  "_paths": "The SAVEMONEY output tree, the references it was given, and the backbone the designed insert was cloned into. Every reference must be insert + backbone, so insert length = reference length - backbone length.",
+  "_vector": "Reference stems that are not designed plasmids: each is reported present or absent rather than scored. List BOTH the parental vector and the bare backbone, and stage both (see `stage`). An uncut parental carries the stuffer and makes a red colony, so the bench skips it; self-ligated bare backbone makes a white colony and gets picked, which makes it the failure that survives into the plate. Give it no reference of its own and its reads attach to whichever designed plasmid is nearest.",
+  "results_dir": "RUN/cluster_out",
+  "fasta_dir": "RUN/cluster_out/fasta",
+  "backbone": "template/backbone.fasta",
+  "vector": ["pPARENTAL", "bBACKBONE"],
+  "fastq_dir": "",
+  "gif": "RUN/cluster_out/{pool}/{pool}/{design}.fasta.gif",
+
+  "_cassette": "elements partition the insert 5' to 3'. A constant element carries its literal sequence and is found by search; a variable element takes the gap between its neighbours, and two variable elements cannot sit side by side. `critical: true` marks an element whose failure changes what the plasmid does: those drive the verdict and the bench disposition, and each gets its own `<name>_exact` column. windows are whole-insert regions with padding; the last one is also the width used for the background control windows. A single-variable-region cassette is just one element and these same windows.",
+  "cassette": {
+    "elements": [
+      {"name": "spacer", "kind": "variable", "label": "spacer", "critical": true},
+      {"name": "scaffold", "kind": "constant", "label": "scaffold", "seq": "PUT_THE_CONSTANT_SEQUENCE_HERE"},
+      {"name": "ext", "kind": "variable", "label": "RTT + PBS", "error_label": "RTT/PBS", "critical": true}
+    ],
+    "windows": [
+      {"name": "insert", "pad": 0, "label": "whole cassette"},
+      {"name": "flank100", "pad": 100, "label": "cassette ±100 bp", "error_label": "the flanking vector", "verdict": "flank"}
+    ],
+    "anchor": 30,
+    "n_control": 8,
+    "control_anchor": 25
+  },
+
+  "_designs": "The oligo sheet the library was ordered from. `id_regex` pulls the design number out of the id column; `name_format` turns it into the name the .fasta files use.",
+  "designs": {
+    "sheet": "template/oligos.csv",
+    "id_col": "ID",
+    "insert_col": "Insert",
+    "edit_col": "Edit",
+    "id_regex": "MYLIB\\.(\\d+)",
+    "name_format": "mMYLIB_{n}"
+  },
+
+  "_plate": "The inoculation/miniprep sheet, parsed rather than computed, so a transposed column or a well picked twice stays intact. `not_picked` lists designs whose wells never had a colony picked into them; keeping them apart is the only way the pass rate means anything.",
+  "plate": {
+    "sheet": "MYLIB_miniprep.csv",
+    "rows": "ABCDEFGH",
+    "n_cols": 12,
+    "block_regex": "96-well\\s+(\\d+)",
+    "pool_format": "m{plate}-{row_index}",
+    "not_picked": "not_picked.csv"
+  },
+
+  "_stage": "Run `edms nanopore stage -c <config>` BEFORE sequencing: it builds cluster_src/ (fasta/, fastq/, samples.csv) from the nanopore sheet, with the cluster path prefix baked into samples.csv. `extra` is added to every pool and should hold both the parental vector and the bare backbone. It is not part of `run`, which scores a run that already exists.",
+  "stage": {
+    "sheet": "MYLIB_nanopore.csv",
+    "pool_col": "nanopore_name",
+    "mix_col": "plasmid_mix",
+    "plasmids": "plasmids",
+    "fastq": "RUN/raw_fastq",
+    "extra": ["template/pPARENTAL.fasta", "template/bBACKBONE.fasta"],
+    "prefix": "/n/home01/you/data/MYLIB/DATE",
+    "out": "RUN/cluster_src"
+  },
+
+  "_rescue": "The raw-read scan. `probe` is the element that identifies a design; `anchor` is a constant element beside it, which lets one pass over the reads name every design instead of one pass per design. Set anchor to \"\" to search each probe directly. `samples` is the SAVEMONEY samples sheet; without it the pools are read from the run itself.",
+  "rescue": {
+    "samples": "RUN/cluster_src/samples.csv",
+    "anchor": "scaffold",
+    "side": "after",
+    "probe": "ext",
+    "k": 25,
+    "anchor_len": 25
+  },
+
+  "thresholds": {
+    "min_reads": 10,
+    "good_reads": 50,
+    "amb_frac": 0.3,
+    "backbone_identity": 0.99,
+    "artifact_strong_phred": 40,
+    "artifact_strong_errors": 5,
+    "artifact_weak_phred": 20,
+    "foreign_min_reads": 10
+  },
+
+  "_report": "The page skeleton, plate maps, per-well data and every table are generated. `blocks` is whatever narrative this run needs: each has a slot (summary, cassette, losses, findings, end), optional title, and html that may quote {confirmed}, {sanger}, {repick}, {notpicked}, {picked}, {total}, {scored}, {background_median}, {<element>_exact} and the generated tables {table_empty}, {table_foreign}, {table_cassette}, {table_pools}, {table_halves}, {table_sanger}, {table_repick}, {table_notpicked}.",
+  "report": {
+    "artifact_element": "ext",
+    "title": "MY LIBRARY &mdash; nanopore QC",
+    "subtitle": "{total} wells across {plates} plates, pooled one row per nanopore sample ({pools} pools).",
+    "weak_pools": [],
+    "blocks": [
+      {"slot": "summary", "note": "good",
+       "html": "<b>The headline.</b> Of the {picked} wells that hold a clone, <b>{confirmed} are confirmed ({confirmed_pct}%)</b>. {sanger} need Sanger and {repick} need re-picking."}
+    ],
+    "protocol": [
+      "<b>Sanger the {sanger} uncertain wells.</b> One reaction each, reading into the cassette.",
+      "<b>Re-pick the {repick} wells below.</b>",
+      "<b>Re-sequence after re-picking</b> and run this same pipeline against the new run directory."
+    ],
+    "footer": "SAVEMONEY (Uematsu &amp; Baskin, eLife 2023;12:RP88794). GIF links resolve relative to this file."
+  }
+}

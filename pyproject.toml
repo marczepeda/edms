@@ -73,7 +73,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-"edms.resources" = ["*.tff", "*.csv", "molstar/*", "icon/*"]
+"edms.resources" = ["*.tff", "*.csv", "*.json", "molstar/*", "icon/*"]
 "edms.scripts" = ["*.sh"]
 
 [tool.setuptools_scm]

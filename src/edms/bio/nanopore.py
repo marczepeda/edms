@@ -1,0 +1,2307 @@
+'''
+Module: nanopore.py
+Author: Marc Zepeda
+Created: 2026-12-11
+Description: Barcode-free whole-plasmid nanopore QC for cloned plasmid libraries (SAVEMONEY)
+
+Scores a SAVEMONEY whole-plasmid run of a pooled plasmid library: one pool per
+nanopore sample, every pool demultiplexed against its own designed references
+plus the parental vector.  The cassette layout is configuration, not code, so a
+library with one variable region (an ngRNA spacer) and a library with two that
+fail independently (an epegRNA spacer and 3' extension) run through the same
+pipeline.
+
+Usage:
+[Sequence helpers]
+- read_fasta(): sequence of a .fasta file, upper case, newlines removed
+- read_consensus(): sequence and phred of a SAVEMONEY consensus .fastq record
+- revcom(): reverse complement
+- edit_distance(): Needleman-Wunsch edit distance between two windows
+- parse_log(): per-reference assignment table out of a SAVEMONEY .log
+- frame(): rotate/orient a consensus so position 0 is the insert start
+- cut(): circular slice of a sequence framed at the insert start
+
+[Cassette layout]
+- Element: one named stretch of the insert, constant or variable
+- Window: a scored region spanning the whole insert plus padding
+- Cassette: the element layout of one library's insert
+- Config: a whole run - paths, cassette, thresholds, plate map, report
+- load_config(): read a run configuration from .json
+
+[Staging]
+- stage(): build a SAVEMONEY cluster_src/ - fasta/, fastq/ and samples.csv
+
+[Pipeline stages]
+- qc(): per-plasmid read counts, insert comparison, verdict
+- cassette_qc(): the cassette scored element by element against background
+- artifacts(): is a flagged difference real, or consensus smoothing
+- empty_backbone(): consensuses that are backbone with no insert
+- rescue(): every design found in every pool's raw reads
+- platemap(): well <-> design, parsed from the plate sheet
+- master(): one row per well, every analysis joined
+- worklist(): one disposition per well
+- plots(): plate map, by-pool and cassette figures
+- report(): one self-contained HTML page
+- run(): every scoring stage in order (not stage(), which runs before sequencing)
+'''
+# Import packages
+from __future__ import annotations
+
+import csv
+import glob
+import gzip
+import html as _html
+import json
+import os
+import re
+import statistics
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+import pandas as pd
+
+from ..gen import plot as p
+from ..utils import check_outpath
+
+# Sequence helpers
+_COMP = str.maketrans('ACGTN', 'TGCAN')
+
+
+def read_fasta(path: str | Path) -> str:
+    '''
+    read_fasta(): sequence of a .fasta file, upper case, newlines removed
+
+    Parameters:
+    path (str | Path, required): .fasta file path
+    '''
+    with open(path) as f:
+        return ''.join(line.strip() for line in f if not line.startswith('>')).upper()
+
+
+def read_consensus(path: str | Path) -> tuple[str, str]:
+    '''
+    read_consensus(): sequence and phred of a SAVEMONEY consensus .fastq record
+
+    Returns ('', '') when the file is missing or holds no record; SAVEMONEY
+    writes a record with an empty sequence line for a reference nothing was
+    assigned to, which is a plasmid absent from the pool rather than a
+    consensus that failed to build.
+
+    Parameters:
+    path (str | Path, required): consensus .fastq file path
+    '''
+    if not os.path.exists(path):
+        return '', ''
+    lines = open(path).read().split('\n')
+    if len(lines) < 4:
+        return '', ''
+    return lines[1].strip().upper(), lines[3].strip()
+
+
+def revcom(seq: str) -> str:
+    '''
+    revcom(): reverse complement
+
+    Parameters:
+    seq (str, required): nucleotide sequence
+    '''
+    return seq.translate(_COMP)[::-1]
+
+
+def edit_distance(a: str, b: str) -> int:
+    '''
+    edit_distance(): Needleman-Wunsch edit distance between two windows
+
+    Only called when the windows are not already identical, so the cost of a
+    pure-python aligner does not matter.
+
+    Parameters:
+    a (str, required): first window
+    b (str, required): second window
+    '''
+    if a == b:
+        return 0
+    n, m = len(a), len(b)
+    prev = list(range(m + 1))
+    for i in range(1, n + 1):
+        cur = [i] + [0] * m
+        ai = a[i - 1]
+        for j in range(1, m + 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ai != b[j - 1]))
+        prev = cur
+    return prev[m]
+
+
+def parse_log(path: str | Path) -> tuple[dict, dict]:
+    '''
+    parse_log(): per-reference assignment table out of a SAVEMONEY .log
+
+    Returns (totals, per_ref) where totals holds the TOTAL(...) block and
+    per_ref maps '<ref>.fasta' -> {classified, assigned, not_assigned}.
+
+    Parameters:
+    path (str | Path, required): SAVEMONEY .log file path
+    '''
+    text = open(path).read()
+    block = re.search(r'# assignment_summary\(str\)\n(.*?)(?:\n# |\Z)', text, re.S)
+    if not block:
+        return {}, {}
+
+    totals, per_ref, current = {}, {}, None
+    for line in block.group(1).split('\n'):
+        if not line.strip():
+            continue
+        m = re.match(r'^TOTAL\((\d+)\)', line.strip())
+        if m:
+            totals['total'] = int(m.group(1))
+            current = None
+            continue
+        # a counts row: "  classified   926   973   1899"
+        m = re.match(r'^\s+(classified|assigned|not_assigned|multi_max|garbage)\s+(.*)$', line)
+        if m:
+            key, rest = m.group(1), m.group(2).split()
+            nums = [int(x) for x in rest if x.lstrip('-').isdigit()]
+            value = nums[-1] if nums else 0
+            (per_ref[current] if current else totals)[key] = value
+            continue
+        # anything else at column 0 names a reference
+        if not line.startswith(' '):
+            current = line.strip()
+            per_ref[current] = {}
+    return totals, per_ref
+
+
+def frame(ref: str, con: str, qual: str = '', anchor: int = 30) -> tuple[str, str]:
+    '''
+    frame(): rotate/orient a consensus so position 0 is the insert start
+
+    The reference is built as insert + backbone, so the last `anchor` bases of
+    the reference are the backbone 3' end, which precedes the insert on the
+    circle.  Anchoring there survives rotation and a junction indel.  Returns
+    ('', '') when the anchor is not found in either orientation.
+
+    Parameters:
+    ref (str, required): reference sequence (insert + backbone)
+    con (str, required): consensus sequence
+    qual (str, optional): consensus phred string, rotated alongside (Default: '')
+    anchor (int, optional): anchor length taken from the reference 3' end (Default: 30)
+    '''
+    up = ref[-anchor:]
+    for seq, q in ((con, qual), (revcom(con), qual[::-1])):
+        doubled = seq + seq
+        i = doubled.find(up)
+        if i < 0:
+            continue
+        start = i + anchor
+        return doubled[start:start + len(seq)], (q + q)[start:start + len(seq)] if q else ''
+    return '', ''
+
+
+def cut(seq: str, lo: int, hi: int, total: int) -> str:
+    '''
+    cut(): circular slice of a sequence framed at the insert start
+
+    Parameters:
+    seq (str, required): sequence framed so position 0 is the insert start
+    lo (int, required): slice start, negative to reach back into the backbone
+    hi (int, required): slice end
+    total (int, required): length of the circle `seq` came from
+    '''
+    doubled = seq + seq
+    if lo < 0:
+        return doubled[total + lo:total] + doubled[:hi]
+    return doubled[lo:hi]
+
+
+# Cassette layout
+@dataclass
+class Element:
+    '''
+    Element: one named stretch of the insert, constant or variable
+
+    A constant element carries its literal sequence and is located in the
+    insert by search; a variable element takes whatever lies between its
+    neighbours.  `critical` marks an element whose failure changes what the
+    plasmid does, and so drives the verdict and the bench disposition.
+
+    Attributes:
+    name (str): column prefix, e.g. 'spacer'
+    kind (str): 'variable' or 'constant'
+    seq (str): literal sequence, constant elements only
+    label (str): human label for figures and the detail panel, e.g. 'RTT + PBS'
+    error_label (str): how a worklist names a failure here, e.g. 'RTT/PBS'
+    critical (bool): failure here changes what the plasmid does
+    '''
+    name: str
+    kind: str = 'variable'
+    seq: str = ''
+    label: str = ''
+    error_label: str = ''
+    critical: bool = False
+
+    def __post_init__(self):
+        if not self.label:
+            self.label = self.name
+        if not self.error_label:
+            self.error_label = self.label
+        self.seq = self.seq.upper()
+        if self.kind not in ('variable', 'constant'):
+            raise ValueError(f"Element '{self.name}': kind must be 'variable' or 'constant'")
+        if self.kind == 'constant' and not self.seq:
+            raise ValueError(f"Element '{self.name}': a constant element needs a seq")
+
+
+@dataclass
+class Window:
+    '''
+    Window: a scored region spanning the whole insert plus padding
+
+    `insert` is the whole cassette (pad 0); a padded window reaches into the
+    vector either side, which is where the two cloning junctions sit.  The last
+    window is also the width used for the background control windows.
+
+    Attributes:
+    name (str): column prefix, e.g. 'flank100'
+    pad (int): bases either side of the insert
+    label (str): human label for the report
+    error_label (str): how a worklist names a failure here
+    verdict (str): verdict stem, e.g. 'flank' -> 'flank_error'
+    '''
+    name: str
+    pad: int = 0
+    label: str = ''
+    error_label: str = ''
+    verdict: str = ''
+
+    def __post_init__(self):
+        if not self.label:
+            self.label = self.name
+        if not self.error_label:
+            self.error_label = self.label
+        if not self.verdict:
+            self.verdict = self.name
+
+
+@dataclass
+class Cassette:
+    '''
+    Cassette: the element layout of one library's insert
+
+    Attributes:
+    elements (list[Element]): the elements, 5' to 3', partitioning the insert
+    windows (list[Window]): whole-insert windows, narrowest first
+    anchor (int): anchor length used to frame a consensus
+    n_control (int): background control windows per plasmid
+    control_anchor (int): anchor length used to place a control window
+    '''
+    elements: list[Element] = field(default_factory=list)
+    windows: list[Window] = field(default_factory=list)
+    anchor: int = 30
+    n_control: int = 8
+    control_anchor: int = 25
+
+    @property
+    def critical(self) -> list[Element]:
+        '''critical(): elements whose failure changes what the plasmid does, 5' to 3' '''
+        return [e for e in self.elements if e.critical]
+
+    @property
+    def variables(self) -> list[Element]:
+        '''variables(): the variable elements, 5' to 3' '''
+        return [e for e in self.elements if e.kind == 'variable']
+
+    @property
+    def regions(self) -> list:
+        '''regions(): every scored region - elements then windows, in order'''
+        return list(self.elements) + list(self.windows)
+
+    @property
+    def element_verdicts(self) -> list[str]:
+        '''element_verdicts(): the verdict names an element failure can produce'''
+        names = []
+        if len(self.critical) > 1:
+            names.append('+'.join(e.name for e in self.critical) + '_error')
+        names += [f'{e.name}_error' for e in self.elements]
+        return names
+
+    def by_name(self, name: str):
+        '''
+        by_name(): the element or window called `name`
+
+        Parameters:
+        name (str, required): element or window name
+        '''
+        for r in self.regions:
+            if r.name == name:
+                return r
+        raise KeyError(f"'{name}' is not an element or window of this cassette")
+
+    def spans(self, insert: str) -> dict[str, tuple[int, int]] | None:
+        '''
+        spans(): (start, end) of every element and window, in insert-start coordinates
+
+        Constant elements are located in the insert by search, left to right;
+        each variable element takes the gap before the next constant, and the
+        last one runs to the end of the insert.  Returns None when a constant
+        element is not in the design, which means the design does not have this
+        cassette's layout.
+
+        Parameters:
+        insert (str, required): the designed insert sequence
+        '''
+        out, cursor, pending = {}, 0, None
+        for e in self.elements:
+            if e.kind == 'constant':
+                i = insert.find(e.seq, cursor)
+                if i < 0:
+                    return None
+                if pending is not None:
+                    out[pending] = (cursor, i)
+                    pending = None
+                elif i != cursor:
+                    return None
+                out[e.name] = (i, i + len(e.seq))
+                cursor = i + len(e.seq)
+            else:
+                if pending is not None:
+                    raise ValueError('two variable elements in a row are not resolvable; '
+                                     'separate them with a constant element')
+                pending = e.name
+        if pending is not None:
+            out[pending] = (cursor, len(insert))
+        for w in self.windows:
+            out[w.name] = (-w.pad, len(insert) + w.pad)
+        return out
+
+    def verdict(self, above: list[str], n_control: int) -> str:
+        '''
+        verdict(): one cassette verdict, worst problem first
+
+        A failure in a critical element outranks one anywhere else, because it
+        is the difference between a plasmid that does the wrong thing and a
+        plasmid that does the right thing with a scar.
+
+        Parameters:
+        above (list[str], required): names of the regions above background
+        n_control (int, required): how many control windows the background rests on
+        '''
+        if n_control < 3:
+            return 'no_background'
+        if not above:
+            return 'clean'
+        hot = [e for e in self.critical if e.name in above]
+        if len(hot) > 1:
+            return '+'.join(e.name for e in hot) + '_error'
+        if len(hot) == 1:
+            return f'{hot[0].name}_error'
+        for e in self.elements:
+            if e.name in above:
+                return f'{e.name}_error'
+        return f'{self.windows[-1].verdict}_error'
+
+    def label_of(self, verdict: str) -> str:
+        '''
+        label_of(): the human label a cassette verdict names, for a worklist line
+
+        Parameters:
+        verdict (str, required): a cassette verdict, e.g. 'spacer+ext_error'
+        '''
+        if not verdict.endswith('_error'):
+            return ''
+        stem = verdict[:-len('_error')]
+        labels = []
+        for part in stem.split('+'):
+            try:
+                labels.append(self.by_name(part).error_label)
+            except KeyError:
+                for w in self.windows:
+                    if w.verdict == part:
+                        labels.append(w.error_label)
+                        break
+                else:
+                    return ''
+        return ' and '.join(labels)
+
+
+@dataclass
+class Config:
+    '''
+    Config: a whole run - paths, cassette, thresholds, plate map, report
+
+    Attributes:
+    name (str): library name, used in figure and page titles
+    out_dir (str): directory the outputs are written to
+    prefix (str): file-name prefix for every output
+    results_dir (str): directory holding the per-pool SAVEMONEY output folders
+    fasta_dir (str): directory holding the reference .fasta files
+    backbone (str): backbone .fasta; insert length = reference length - backbone length
+    vector (str | list): reference stems that are not designed plasmids - the
+                         parental vector and, where it was staged, the bare
+                         backbone.  A comma-separated string or a list.
+    fastq_dir (str): directory holding the raw per-pool .fastq[.gz], for rescue()
+    gif (str): relative path template for the alignment GIF, with {pool} and {design}
+    cassette (Cassette): the element layout
+    designs (dict): the oligo sheet and how a design name is read off it
+    plate (dict): the plate sheet, pool naming and the never-picked list
+    stage (dict): the nanopore sheet, plasmid directory and extra references
+                  stage() builds cluster_src/ from, before the run
+    rescue_cfg (dict): what the raw-read scan anchors on and probes with
+    thresholds (dict): read-count, ambiguity, artifact and rescue cut-offs
+    report (dict): page title, narrative notes and the bench protocol
+    '''
+    name: str = 'library'
+    out_dir: str = '.'
+    prefix: str = 'qc'
+    results_dir: str = '.'
+    fasta_dir: str = ''
+    backbone: str = ''
+    vector: str | list = ''
+    fastq_dir: str = ''
+    gif: str = ''
+    cassette: Cassette = field(default_factory=Cassette)
+    designs: dict = field(default_factory=dict)
+    plate: dict = field(default_factory=dict)
+    stage: dict = field(default_factory=dict)
+    rescue_cfg: dict = field(default_factory=dict)
+    thresholds: dict = field(default_factory=dict)
+    report: dict = field(default_factory=dict)
+    base: str = '.'
+
+    _THRESHOLDS = {'min_reads': 10, 'good_reads': 100, 'amb_frac': 0.3,
+                   'backbone_identity': 0.99, 'artifact_strong_phred': 40,
+                   'artifact_strong_errors': 5, 'artifact_weak_phred': 20,
+                   'rescue_k': 25, 'rescue_min_reads': 10, 'foreign_min_reads': 10}
+
+    def __post_init__(self):
+        self.thresholds = {**self._THRESHOLDS, **(self.thresholds or {})}
+        raw = self.vector if isinstance(self.vector, (list, tuple, set)) else \
+            str(self.vector or '').split(',')
+        self.vector = [str(v).strip() for v in raw if str(v).strip()]
+
+    @property
+    def vectors(self) -> set:
+        '''
+        vectors(): the reference stems that are not designed plasmids
+
+        The parental vector is one; the bare backbone is the other, wherever a
+        run staged it.  Staging the backbone matters because self-ligated
+        backbone is the failure that survives picking - an uncut parental
+        carries the stuffer and makes a red colony, so the bench skips it,
+        while bare backbone makes a white one.  With no reference of its own
+        those reads attach to whichever designed plasmid is nearest.  Neither
+        stem is scored as a design: each is reported present or absent.
+        '''
+        return set(self.vector)
+
+    def path(self, value: str) -> str:
+        '''
+        path(): resolve a configured path against the configuration file's own directory
+
+        Parameters:
+        value (str, required): a path from the configuration file
+        '''
+        if not value:
+            return ''
+        return value if os.path.isabs(value) else os.path.normpath(os.path.join(self.base, value))
+
+    def out(self, suffix: str) -> str:
+        '''
+        out(): output file path for one of this run's products
+
+        Parameters:
+        suffix (str, required): the part after the prefix, e.g. '_master.csv'
+        '''
+        return os.path.join(self.path(self.out_dir), f'{self.prefix}{suffix}')
+
+    def pool_key(self, pool: str) -> tuple:
+        '''
+        pool_key(): sort key for a pool name, numbers read in order
+
+        Parameters:
+        pool (str, required): pool name, e.g. 'e3-12'
+        '''
+        nums = [int(n) for n in re.findall(r'\d+', pool)]
+        return (tuple(nums), pool)
+
+    def design_name(self, raw: str) -> str:
+        '''
+        design_name(): the design name an oligo sheet ID maps to
+
+        Parameters:
+        raw (str, required): the value of the sheet's id column
+        '''
+        pattern = self.designs.get('id_regex', r'\.(\d+)')
+        m = re.search(pattern, raw)
+        if not m:
+            return ''
+        return self.designs.get('name_format', '{n}').format(n=m.group(1))
+
+
+def load_config(file: str | Path) -> Config:
+    '''
+    load_config(): read a run configuration from .json
+
+    Parameters:
+    file (str | Path, required): configuration .json file path
+    '''
+    file = Path(file)
+    raw = json.loads(file.read_text())
+    # a key starting with _ is a comment, so a configuration can document itself
+    raw = {k: v for k, v in raw.items() if not k.startswith('_')}
+    raw['rescue_cfg'] = raw.pop('rescue', raw.get('rescue_cfg', {})) or {}
+    cas = raw.pop('cassette', {}) or {}
+    cassette = Cassette(
+        elements=[Element(**e) for e in cas.get('elements', [])],
+        windows=[Window(**w) for w in cas.get('windows', [])],
+        anchor=cas.get('anchor', 30),
+        n_control=cas.get('n_control', 8),
+        control_anchor=cas.get('control_anchor', 25),
+    )
+    cfg = Config(cassette=cassette, base=str(file.parent.resolve()), **raw)
+    if not cfg.cassette.elements:
+        raise ValueError('cassette.elements is required: declare the layout of your insert')
+    if not cfg.cassette.windows:
+        cfg.cassette.windows = [Window('insert'), Window('flank100', pad=100, verdict='flank',
+                                       label='cassette ±100 bp',
+                                       error_label='the flanking vector')]
+    if not cfg.cassette.critical:
+        cfg.cassette.elements[0].critical = True
+    names = [e.name for e in cfg.cassette.regions]
+    if len(set(names)) != len(names):
+        raise ValueError(f'cassette element and window names must be unique: {names}')
+    kinds = [e.kind for e in cfg.cassette.elements]
+    for a, b in zip(kinds, kinds[1:]):
+        if a == b == 'variable':
+            raise ValueError('two variable elements in a row are not resolvable; '
+                             'separate them with a constant element')
+    return cfg
+
+
+# Internal helpers
+def _write(rows: list[dict], file: str, cols: list[str] | None = None) -> pd.DataFrame:
+    '''
+    _write(): write rows to .csv and hand them back as a DataFrame
+
+    Parameters:
+    rows (list[dict], required): the rows
+    file (str, required): output .csv file path
+    cols (list[str], optional): column order (Default: None -> the first row's keys)
+    '''
+    pt = check_outpath(file=file)
+    if pt is None:
+        raise ValueError(f'Invalid output file path: {file}')
+    cols = cols or (list(rows[0].keys()) if rows else [])
+    with open(pt, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
+        w.writeheader()
+        w.writerows(rows)
+    print(f'wrote {pt}')
+    return pd.DataFrame(rows, columns=cols)
+
+
+def _rows(file: str | Path) -> list[dict]:
+    '''
+    _rows(): read a .csv written by an earlier stage
+
+    Parameters:
+    file (str | Path, required): .csv file path
+    '''
+    with open(file, newline='') as f:
+        return list(csv.DictReader(f))
+
+
+def _runs(results_dir: str):
+    '''
+    _runs(): (pool, run directory) for every SAVEMONEY run under a results directory
+
+    Parameters:
+    results_dir (str, required): directory holding the per-pool output folders
+    '''
+    logs = sorted(glob.glob(os.path.join(results_dir, '*', '*', '*.log')))
+    for log_path in logs:
+        run_dir = os.path.dirname(log_path)
+        yield os.path.basename(os.path.dirname(run_dir)), run_dir, log_path
+
+
+def _consensuses(run_dir: str, vectors: set):
+    '''
+    _consensuses(): (design, consensus path) for every designed reference of one run
+
+    Parameters:
+    run_dir (str, required): one SAVEMONEY run directory
+    vectors (set, required): reference stems that are not designed plasmids
+    '''
+    for cons in sorted(glob.glob(os.path.join(run_dir, '*.consensus_with_prior.fastq'))):
+        stem = os.path.basename(cons).split('.fasta.')[0]
+        if stem in vectors:
+            continue
+        yield stem, cons
+
+
+def _compare(ref: str, con: str, insert_len: int, anchor: int = 30) -> dict:
+    '''
+    _compare(): locate the insert in a consensus and diff it against the reference
+
+    The reference is built as insert + backbone, so the insert occupies
+    ref[:insert_len] and is flanked by backbone[-anchor:] upstream (circularly)
+    and backbone[:anchor] downstream.  Anchoring on those two windows survives
+    rotation and indels; if either anchor is missing the consensus is reported
+    as unanchored.
+
+    Parameters:
+    ref (str, required): reference sequence (insert + backbone)
+    con (str, required): consensus sequence
+    insert_len (int, required): designed insert length
+    anchor (int, optional): anchor length (Default: 30)
+    '''
+    out = {'orientation': '', 'observed_insert': '', 'insert_match': '',
+           'insert_diffs': '', 'plasmid_len_delta': '', 'plasmid_mismatches': ''}
+    if not con:
+        return out
+
+    expected = ref[:insert_len]
+    up = ref[-anchor:]
+    down = ref[insert_len:insert_len + anchor]
+
+    for orient, seq in (('+', con), ('-', revcom(con))):
+        doubled = seq + seq
+        i = doubled.find(up)
+        if i < 0:
+            continue
+        j = doubled.find(down, i + anchor)
+        if j < 0:
+            continue
+        observed = doubled[i + anchor:j]
+        out['orientation'] = orient
+        out['observed_insert'] = observed
+        out['insert_match'] = 'yes' if observed == expected else 'no'
+        if observed == expected:
+            out['insert_diffs'] = 0
+        elif len(observed) == len(expected):
+            out['insert_diffs'] = sum(a != b for a, b in zip(observed, expected))
+        else:
+            out['insert_diffs'] = f'indel({len(observed) - len(expected):+d})'
+        out['plasmid_len_delta'] = len(seq) - len(ref)
+        if len(seq) == len(ref):
+            # the insert begins immediately after the upstream anchor, and the
+            # reference itself begins at the insert, so that index is the shared frame
+            start = i + anchor
+            rot = doubled[start:start + len(ref)]
+            out['plasmid_mismatches'] = sum(a != b for a, b in zip(rot, ref))
+        return out
+
+    out['orientation'] = 'unanchored'
+    out['plasmid_len_delta'] = len(con) - len(ref)
+    return out
+
+
+def _verdict(assigned: int, classified: int, not_assigned: int, insert_match: str,
+             min_reads: int, good_reads: int, amb_frac: float) -> str:
+    '''
+    _verdict(): one call per plasmid, worst problem first
+
+    Parameters:
+    assigned (int, required): reads assigned to this reference
+    classified (int, required): reads classified in this pool
+    not_assigned (int, required): classified reads that went to no single reference
+    insert_match (str, required): 'yes', 'no', 'unanchored' or '' for no consensus
+    min_reads (int, required): below this a plasmid fails
+    good_reads (int, required): below this a plasmid is flagged LOW_READS
+    amb_frac (float, required): not_assigned/classified above this flags AMBIGUOUS
+    '''
+    if assigned == 0:
+        # savemoney still writes a consensus record for a reference nothing was
+        # assigned to; the sequence line is just empty.  That is a plasmid that
+        # is absent from the pool, not a consensus that failed to build.
+        return 'FAIL_NO_READS'
+    if insert_match == '':
+        return 'NO_CONSENSUS'
+    if insert_match == 'unanchored':
+        return 'CHECK_MANUALLY'
+    if assigned < min_reads:
+        return 'FAIL_LOW_READS'
+    if insert_match == 'no':
+        return 'FAIL_WRONG_INSERT'
+    flags = []
+    if classified and not_assigned / classified > amb_frac:
+        flags.append('AMBIGUOUS')
+    if assigned < good_reads:
+        flags.append('LOW_READS')
+    return 'PASS' + ('(' + ','.join(flags) + ')' if flags else '')
+
+
+# Pipeline stages
+def qc(cfg: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
+    '''
+    qc(): per-plasmid read counts, insert comparison, verdict
+
+    Walks the SAVEMONEY output tree, parses each run's .log assignment summary
+    for read counts, compares each consensus to its designed reference and
+    calls whether the plasmid was successfully generated.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: parse_log(), read_fasta(), read_consensus(), _compare(), _verdict()
+    '''
+    th = cfg.thresholds
+    results_dir, fasta_dir = cfg.path(cfg.results_dir), cfg.path(cfg.fasta_dir)
+    backbone_len = len(read_fasta(cfg.path(cfg.backbone))) if cfg.backbone else None
+
+    rows, group_rows = [], []
+    for group, run_dir, log_path in _runs(results_dir):
+        totals, per_ref = parse_log(log_path)
+        total = totals.get('total', 0)
+        garbage = totals.get('garbage', 0)
+        group_rows.append({
+            'group_name': group,
+            'total_reads': total,
+            'classified': totals.get('classified', 0),
+            'assigned': totals.get('assigned', 0),
+            'garbage': garbage,
+            'garbage_frac': round(garbage / total, 3) if total else '',
+            'n_refs': len(per_ref),
+        })
+
+        for ref_name, counts in per_ref.items():
+            stem = ref_name[:-6] if ref_name.endswith('.fasta') else ref_name
+            ref_path = os.path.join(fasta_dir, f'{stem}.fasta')
+            con_path = os.path.join(run_dir, f'{ref_name}.consensus_with_prior.fastq')
+
+            ref = read_fasta(ref_path) if os.path.exists(ref_path) else ''
+            # None = no consensus record at all; '' = a record SAVEMONEY wrote
+            # with an empty sequence line, i.e. a plasmid absent from the pool
+            con = None
+            if os.path.exists(con_path):
+                lines = open(con_path).read().split('\n')
+                con = lines[1].strip().upper() if len(lines) >= 4 else None
+
+            is_vector = stem in cfg.vectors
+            insert_len = (len(ref) - backbone_len) if (backbone_len and ref and not is_vector) else 0
+
+            cmp = (_compare(ref, con, insert_len, cfg.cassette.anchor)
+                   if (ref and insert_len > 0)
+                   else {'orientation': '', 'observed_insert': '', 'insert_match': '',
+                         'insert_diffs': '',
+                         'plasmid_len_delta': ('' if con is None else len(con) - len(ref)),
+                         'plasmid_mismatches': ''})
+
+            assigned = counts.get('assigned', 0)
+            classified = counts.get('classified', 0)
+            not_assigned = counts.get('not_assigned', 0)
+
+            if is_vector:
+                call = 'VECTOR_PRESENT' if assigned >= th['min_reads'] else 'VECTOR_ABSENT'
+            elif con is None:
+                call = 'NO_CONSENSUS'
+            else:
+                im = 'unanchored' if cmp['orientation'] == 'unanchored' else cmp['insert_match']
+                call = _verdict(assigned, classified, not_assigned, im,
+                                th['min_reads'], th['good_reads'], th['amb_frac'])
+
+            rows.append({
+                'group_name': group, 'reference': stem, 'is_vector': is_vector,
+                'classified': classified, 'assigned': assigned, 'not_assigned': not_assigned,
+                'ambiguous_frac': round(not_assigned / classified, 3) if classified else '',
+                'ref_len': len(ref), 'consensus_len': (len(con) if con else ''),
+                'expected_insert': ref[:insert_len] if insert_len else '',
+                'observed_insert': cmp['observed_insert'],
+                'insert_match': cmp['insert_match'], 'insert_diffs': cmp['insert_diffs'],
+                'plasmid_len_delta': cmp['plasmid_len_delta'],
+                'plasmid_mismatches': cmp['plasmid_mismatches'],
+                'verdict': call,
+            })
+
+    if not rows:
+        raise FileNotFoundError(f'No SAVEMONEY .log files under {results_dir}/*/*/ '
+                                '- is results_dir right?')
+
+    df = _write(rows, cfg.out('_qc.csv'))
+    df_group = _write(group_rows, cfg.out('_qc_by_group.csv'))
+
+    plasmids = [r for r in rows if not r['is_vector']]
+    tally = Counter(r['verdict'] for r in plasmids)
+    print(f'{len(plasmids)} plasmids across {len(group_rows)} groups')
+    for k in sorted(tally, key=lambda k: (-tally[k], k)):
+        print(f'  {tally[k]:4d}  {k}')
+    return df, df_group
+
+
+def cassette_qc(cfg: Config) -> pd.DataFrame:
+    '''
+    cassette_qc(): the cassette scored element by element against background
+
+    Each element and window is compared against a background error rate
+    measured from control windows of the same width elsewhere in the same
+    consensus, located by anchor rather than by coordinate so a junction indel
+    is not charged to the background.  Nanopore consensus is not error-free
+    anywhere, so 'clean' means 'no worse than this plasmid's own backbone'
+    rather than 'zero differences'.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: read_fasta(), read_consensus(), frame(), cut(), edit_distance()
+    '''
+    cas = cfg.cassette
+    bb = read_fasta(cfg.path(cfg.backbone))
+    fasta_dir = cfg.path(cfg.fasta_dir)
+    first_var = cas.variables[0].name if cas.variables else cas.elements[0].name
+    control = cas.windows[-1]
+    out = []
+
+    for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
+        for stem, cons in _consensuses(run_dir, cfg.vectors):
+            fa = os.path.join(fasta_dir, stem + '.fasta')
+            if not os.path.exists(fa):
+                continue
+            ref = read_fasta(fa)
+            ilen = len(ref) - len(bb)
+            if ilen <= 0:
+                continue
+            sp = cas.spans(ref[:ilen])
+            seq, qual = read_consensus(cons)
+            row = {'group_name': group, 'reference': stem, 'insert_len': ilen,
+                   f'{first_var}_len': (sp[first_var][1] - sp[first_var][0]) if sp else -1,
+                   'consensus_len': len(seq)}
+            if not seq:
+                row['status'] = 'no_consensus'
+                out.append(row)
+                continue
+            if sp is None:
+                missing = next(e.name for e in cas.elements if e.kind == 'constant')
+                row['status'] = f'no_{missing}_in_design'
+                out.append(row)
+                continue
+            con = frame(ref, seq, anchor=cas.anchor)[0]
+            if not con:
+                row['status'] = 'unanchored'
+                out.append(row)
+                continue
+
+            total, ctotal = len(ref), len(con)
+            for region in cas.regions:
+                lo, hi = sp[region.name]
+                want = cut(ref, lo, hi, total)
+                got = cut(con, lo, hi, ctotal)
+                row[f'{region.name}_len'] = len(want)
+                row[f'{region.name}_errors'] = edit_distance(want, got)
+            for e in cas.critical:
+                row[f'{e.name}_exact'] = 'yes' if row[f'{e.name}_errors'] == 0 else 'no'
+
+            # Background from control windows in the backbone, located by anchor.
+            w = row[f'{control.name}_len']
+            ctrl = []
+            span = total - w - ilen - control.pad
+            if span > 0:
+                for k in range(cas.n_control):
+                    off = control.pad + ilen + int(k * span / cas.n_control)
+                    if off + w > total:
+                        break
+                    anchor = ref[off:off + cas.control_anchor]
+                    pos = con.find(anchor)
+                    if pos < 0 or pos + w > ctotal:
+                        continue
+                    ctrl.append(edit_distance(ref[off:off + w], con[pos:pos + w]))
+            row['control_windows'] = len(ctrl)
+            row['control_median_errors'] = statistics.median(ctrl) if ctrl else ''
+            row['control_max_errors'] = max(ctrl) if ctrl else ''
+            rate = (statistics.mean(ctrl) / w) if ctrl else None
+            row['background_per_kb'] = round(1000 * rate, 2) if rate is not None else ''
+
+            above = []
+            for region in cas.regions:
+                n, L = row[f'{region.name}_errors'], row[f'{region.name}_len']
+                exp = rate * L if rate is not None else 0
+                row[f'{region.name}_expected'] = round(exp, 2) if rate is not None else ''
+                hot = n > exp
+                row[f'{region.name}_above_background'] = ('yes' if hot else 'no') if ctrl else ''
+                if hot:
+                    above.append(region.name)
+
+            row['junction_verdict'] = cas.verdict(above, len(ctrl))
+            row['status'] = 'scored'
+            out.append(row)
+
+    cols = ['group_name', 'reference', 'status', 'junction_verdict', 'insert_len',
+            f'{first_var}_len', 'consensus_len'] + [f'{e.name}_exact' for e in cas.critical]
+    for region in cas.regions:
+        cols += [f'{region.name}_len', f'{region.name}_errors', f'{region.name}_expected',
+                 f'{region.name}_above_background']
+    cols += ['control_windows', 'control_median_errors', 'control_max_errors',
+             'background_per_kb']
+    cols = list(dict.fromkeys(cols))
+    df = _write(out, cfg.out('_cassette_qc.csv'), cols)
+
+    scored = [r for r in out if r.get('status') == 'scored']
+    print(f'{len(out)} plasmids, {len(scored)} scored')
+    print('  status          :', dict(Counter(r.get('status') for r in out)))
+    for e in cas.critical:
+        print(f'  {e.name} exact    :', dict(Counter(r.get(f'{e.name}_exact') for r in scored)))
+    print('  cassette verdict:', dict(Counter(r.get('junction_verdict') for r in scored)))
+    bgs = [r['background_per_kb'] for r in scored if r.get('background_per_kb') != '']
+    if bgs:
+        print(f'  background      : median {statistics.median(bgs):.2f}/kb, max {max(bgs):.2f}/kb')
+    return df
+
+
+def artifacts(cfg: Config) -> pd.DataFrame:
+    '''
+    artifacts(): is a flagged difference real, or consensus smoothing
+
+    Two independent tests per flagged clone:
+      1. consensus phred over the element window - a real difference is called
+         confidently, an artifact usually is not
+      2. agreement between SAVEMONEY's with_prior and without_prior consensus -
+         the prior pulls a noisy consensus toward the reference, so a
+         difference that survives both is not the prior's doing
+
+    A difference that is high-quality AND present in both consensuses is real.
+    The element examined is the last critical element of the cassette, the one
+    that carries the edit.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: cassette_qc() output, read_fasta(), read_consensus(), frame()
+    '''
+    cas, th = cfg.cassette, cfg.thresholds
+    bb = read_fasta(cfg.path(cfg.backbone))
+    fasta_dir = cfg.path(cfg.fasta_dir)
+    target = cas.by_name(cfg.report.get('artifact_element') or cas.critical[-1].name)
+    jr = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_cassette_qc.csv'))}
+    out = []
+
+    for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
+        for stem, cons in _consensuses(run_dir, cfg.vectors):
+            j = jr.get((group, stem))
+            if not j or j['status'] != 'scored' or j['junction_verdict'] == 'clean':
+                continue
+            fa = os.path.join(fasta_dir, stem + '.fasta')
+            if not os.path.exists(fa):
+                continue
+            ref = read_fasta(fa)
+            ilen = len(ref) - len(bb)
+            sp = cas.spans(ref[:ilen])
+            if sp is None:
+                continue
+            wp, wq = read_consensus(cons)
+            np_ = read_consensus(cons.replace('with_prior', 'without_prior'))[0]
+            fwp, fq = frame(ref, wp, wq, anchor=cas.anchor)
+            fnp = frame(ref, np_, '1' * len(np_), anchor=cas.anchor)[0] if np_ else ''
+            if not fwp:
+                continue
+            e0, e1 = sp[target.name]
+            want, got, gotq = ref[e0:e1], fwp[e0:e1], fq[e0:e1]
+            qs = [ord(c) - 33 for c in gotq] if gotq else []
+
+            # Locate the window in the no-prior consensus by anchor, shortening
+            # the anchor until it matches -- that consensus is noisier, and a
+            # 25-mer that happens to span an error would otherwise report
+            # 'could not tell' as if it were evidence against the difference.
+            agree = ''
+            if fnp:
+                for alen in (25, 20, 15, 12):
+                    anc = ref[max(0, e0 - alen):e0]
+                    pos = fnp.find(anc)
+                    if pos >= 0:
+                        seen = fnp[pos + len(anc):pos + len(anc) + len(want)]
+                        agree = 'yes' if seen == got else 'no'
+                        break
+
+            errors = int(j[f'{target.name}_errors'])
+            row = {'group_name': group, 'reference': stem,
+                   'junction_verdict': j['junction_verdict']}
+            for e in cas.critical:
+                row[f'{e.name}_errors'] = j[f'{e.name}_errors']
+            row.update({
+                f'{target.name}_len': len(want),
+                f'{target.name}_min_phred': min(qs) if qs else '',
+                f'{target.name}_mean_phred': round(sum(qs) / len(qs), 1) if qs else '',
+                'no_prior_agrees': agree,
+                f'expected_{target.name}': want, f'observed_{target.name}': got,
+                # A handful of differences at high phred could still be the
+                # consensus smoothing over a noisy column; dozens of them cannot.
+                'call': ('real' if (qs and min(qs) >= th['artifact_strong_phred']
+                                    and len(want) and errors > th['artifact_strong_errors'])
+                         else 'real' if (qs and min(qs) >= th['artifact_weak_phred']
+                                         and agree == 'yes')
+                         else 'uncertain' if (qs and min(qs) >= th['artifact_weak_phred']
+                                              or agree == 'yes')
+                         else 'likely_artifact'),
+            })
+            out.append(row)
+
+    df = _write(out, cfg.out('_artifact.csv'))
+    print(f'{len(out)} flagged clones assessed')
+    print('  call:', dict(Counter(r['call'] for r in out)))
+    return df
+
+
+def empty_backbone(cfg: Config) -> pd.DataFrame:
+    '''
+    empty_backbone(): consensuses that are backbone with no insert
+
+    Self-ligation of the cut vector gives a plasmid that is the backbone and
+    nothing else.  SAVEMONEY still assigns reads from it to whichever reference
+    it matches best - every reference in a pool shares that backbone - so it
+    surfaces as a consensus that will not anchor, roughly one insert shorter
+    than expected.  Matching the consensus straight against the backbone
+    separates that from a genuinely failed consensus.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: read_fasta(), read_consensus(), _match_rate()
+    '''
+    bb = read_fasta(cfg.path(cfg.backbone))
+    fasta_dir = cfg.path(cfg.fasta_dir)
+    rows = []
+    for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
+        for stem, cons in _consensuses(run_dir, cfg.vectors):
+            fa = os.path.join(fasta_dir, stem + '.fasta')
+            if not os.path.exists(fa):
+                continue
+            ref = read_fasta(fa)
+            seq = read_consensus(cons)[0]
+            if not seq:
+                continue
+            ilen = len(ref) - len(bb)
+            delta = len(seq) - len(ref)
+            # only worth testing when the consensus is short by about an insert
+            if not (-(ilen + 60) <= delta <= -(ilen - 60)):
+                continue
+            rate = _match_rate(bb, seq)
+            cut_off = cfg.thresholds['backbone_identity']
+            rows.append({'group_name': group, 'reference': stem,
+                         'consensus_len': len(seq), 'ref_len': len(ref),
+                         'insert_len': ilen, 'len_delta': delta,
+                         'backbone_identity': round(rate, 5) if rate else '',
+                         'empty_backbone': 'yes' if (rate and rate >= cut_off) else 'no'})
+    cols = ['group_name', 'reference', 'consensus_len', 'ref_len', 'insert_len',
+            'len_delta', 'backbone_identity', 'empty_backbone']
+    df = _write(rows, cfg.out('_empty.csv'), cols)
+    yes = [r for r in rows if r['empty_backbone'] == 'yes']
+    print(f'{len(rows)} candidates tested, {len(yes)} are empty backbone')
+    for r in yes:
+        print(f"  {r['group_name']:8s} {r['reference']:16s} con={r['consensus_len']} "
+              f"delta={r['len_delta']:+5d} identity={r['backbone_identity']}")
+    return df
+
+
+def _match_rate(ref: str, seq: str) -> float | None:
+    '''
+    _match_rate(): best identity of seq against a circular ref, or None
+
+    Seeds on several 40-mers so one error-rich window cannot hide a true match.
+
+    Parameters:
+    ref (str, required): circular reference, e.g. the bare backbone
+    seq (str, required): consensus sequence
+    '''
+    best = None
+    d = ref + ref
+    for orient in (seq, revcom(seq)):
+        for frac in (0.0, 0.2, 0.4, 0.6):
+            off = int(len(orient) * frac)
+            k = orient[off:off + 40]
+            if len(k) < 40:
+                continue
+            i = d.find(k)
+            if i < 0:
+                continue
+            start = (i - off) % len(ref)
+            rot = d[start:start + len(orient)]
+            if len(rot) < len(orient):
+                continue
+            mm = sum(a != b for a, b in zip(rot, orient))
+            r = 1 - mm / len(orient)
+            if best is None or r > best:
+                best = r
+    return best
+
+
+def _reads(path: str):
+    '''
+    _reads(): the sequence line of every record in a .fastq or .fastq.gz
+
+    Parameters:
+    path (str, required): .fastq or .fastq.gz file path
+    '''
+    op = gzip.open if str(path).endswith('.gz') else open
+    with op(path, 'rt') as f:
+        for i, line in enumerate(f):
+            if i % 4 == 1:
+                yield line.strip().upper()
+
+
+def _pool_fastq(cfg: Config, pool: str) -> str:
+    '''
+    _pool_fastq(): the raw reads of one pool, wherever the run put them
+
+    Parameters:
+    cfg (Config, required): run configuration
+    pool (str, required): pool name
+    '''
+    results_dir, fastq_dir = cfg.path(cfg.results_dir), cfg.path(cfg.fastq_dir)
+    for cand in (os.path.join(results_dir, pool, f'{pool}.fastq'),
+                 os.path.join(results_dir, pool, f'{pool}.fastq.gz'),
+                 os.path.join(fastq_dir, f'{pool}.fastq') if fastq_dir else '',
+                 os.path.join(fastq_dir, f'{pool}.fastq.gz') if fastq_dir else '',
+                 os.path.join(results_dir, 'fastq', f'{pool}.fastq'),
+                 os.path.join(results_dir, 'fastq', f'{pool}.fastq.gz')):
+        if cand and os.path.exists(cand):
+            return cand
+    return ''
+
+
+def designs(cfg: Config) -> dict[str, dict]:
+    '''
+    designs(): design -> insert, edit and element sequences, from the oligo sheet
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: Cassette.spans()
+    '''
+    d = cfg.designs
+    sheet = cfg.path(d.get('sheet', ''))
+    if not sheet:
+        raise ValueError('designs.sheet is required: the oligo sheet the library was ordered from')
+    id_col = d.get('id_col', 'ID')
+    insert_col = d.get('insert_col', 'Insert')
+    edit_col = d.get('edit_col', '')
+    out = {}
+    with open(sheet, encoding='utf-8-sig', newline='') as f:
+        for r in csv.DictReader(f):
+            name = cfg.design_name(r[id_col])
+            if not name:
+                continue
+            insert = r[insert_col].strip().upper()
+            spans = cfg.cassette.spans(insert)
+            out[name] = {
+                'oligo_id': r[id_col], 'insert': insert,
+                'edit': r.get(edit_col, '') if edit_col else '',
+                'elements': ({k: insert[max(v[0], 0):v[1]] for k, v in spans.items()}
+                             if spans else {}),
+            }
+    return out
+
+
+def _pool_refs(cfg: Config) -> dict[str, list[str]]:
+    '''
+    _pool_refs(): which designs belong in which pool
+
+    Read from the SAVEMONEY samples sheet when one is configured, otherwise
+    from the references each run was actually given.
+
+    Parameters:
+    cfg (Config, required): run configuration
+    '''
+    out = defaultdict(list)
+    samples = cfg.path(cfg.rescue_cfg.get('samples', ''))
+    if samples and os.path.exists(samples):
+        with open(samples, newline='') as f:
+            for r in csv.DictReader(f):
+                stem = os.path.basename(r['ref_fname']).replace('.fasta', '')
+                if stem not in cfg.vectors:
+                    out[r['group_name'].strip()].append(stem)
+        return dict(out)
+    for group, run_dir, log_path in _runs(cfg.path(cfg.results_dir)):
+        for ref_name in parse_log(log_path)[1]:
+            stem = ref_name[:-6] if ref_name.endswith('.fasta') else ref_name
+            if stem not in cfg.vectors:
+                out[group].append(stem)
+    return dict(out)
+
+
+def rescue(cfg: Config) -> pd.DataFrame:
+    '''
+    rescue(): every design found in every pool's raw reads
+
+    SAVEMONEY can only report on references it was given, so a plasmid sitting
+    in the wrong well is invisible to it twice over: absent from the pool it
+    was expected in, and unnamed in the pool it actually landed in.  This
+    searches the raw reads directly.
+
+    Which element identifies a design is library-specific.  Where a constant
+    element sits beside the identifying one, reads are anchored on the constant
+    sequence and read off the bases next to it, which is one pass over the
+    reads rather than one per design; where there is no such anchor, each
+    design's own probe is searched directly.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: designs(), _pool_refs(), _pool_fastq(), _reads()
+    '''
+    cas, rc, th = cfg.cassette, cfg.rescue_cfg, cfg.thresholds
+    K = int(rc.get('k', th['rescue_k']))
+    probe_name = rc.get('probe') or cas.critical[-1].name
+    side = rc.get('side', 'after')
+    anchor_name = rc.get('anchor', _default_anchor(cas, probe_name, side))
+    anchor_len = int(rc.get('anchor_len', 25))
+
+    lib = designs(cfg)
+    pool_refs = _pool_refs(cfg)
+    used = sorted({x for v in pool_refs.values() for x in v})
+
+    # One probe per used design, taken from the identifying element.  Keep only
+    # probes unique across the whole used set, so a hit names exactly one design.
+    counts, cand = Counter(), {}
+    for n in used:
+        seq = lib.get(n, {}).get('elements', {}).get(probe_name, '')
+        if not seq:
+            continue
+        probe = seq[:K] if side == 'after' else seq[-K:]
+        cand[n] = probe
+        counts[probe] += 1
+    probes = {probe: n for n, probe in cand.items() if counts[probe] == 1}
+    ambiguous = [n for n, probe in cand.items() if counts[probe] > 1]
+    print(f'{len(used)} designs in play; {len(probes)} with a unique {K}-mer probe, '
+          f'{len(ambiguous)} ambiguous')
+
+    anchor_seq = ''
+    if anchor_name:
+        el = cas.by_name(anchor_name)
+        if el.kind != 'constant':
+            raise ValueError(f"rescue anchor '{anchor_name}' must be a constant element")
+        anchor_seq = el.seq[-anchor_len:] if side == 'after' else el.seq[:anchor_len]
+
+    rows = []
+    for pool in sorted(pool_refs, key=cfg.pool_key):
+        fq = _pool_fastq(cfg, pool)
+        if not fq:
+            print(f'  {pool}: no reads found')
+            continue
+        hits, n_reads = Counter(), 0
+        if anchor_seq:
+            # Searching every read for every probe is O(designs x reads) and far
+            # too slow.  The anchor is constant, so instead locate it once per
+            # read and look up the K bases beside it, which name the design.
+            anchors = ((anchor_seq, False), (revcom(anchor_seq), True))
+            for seq in _reads(fq):
+                n_reads += 1
+                seen = set()
+                for anc, rc_strand in anchors:
+                    start = 0
+                    while True:
+                        i = seq.find(anc, start)
+                        if i < 0:
+                            break
+                        start = i + 1
+                        if (side == 'after') != rc_strand:
+                            probe = seq[i + len(anc):i + len(anc) + K]
+                        else:
+                            # on this strand the probe lies on the other side of
+                            # the anchor, reverse-complemented
+                            if i < K:
+                                continue
+                            probe = seq[i - K:i]
+                        if rc_strand:
+                            probe = revcom(probe)
+                        name = probes.get(probe)
+                        if name:
+                            seen.add(name)
+                for name in seen:
+                    hits[name] += 1
+        else:
+            rc_probes = {revcom(probe): n for probe, n in probes.items()}
+            for seq in _reads(fq):
+                n_reads += 1
+                seen = {n for probe, n in probes.items() if probe in seq}
+                seen |= {n for probe, n in rc_probes.items() if probe in seq}
+                for name in seen:
+                    hits[name] += 1
+
+        expected = set(pool_refs[pool])
+        for name, c in hits.items():
+            rows.append({'group_name': pool, 'design': name,
+                         'reads_with_probe': c, 'pool_reads': n_reads,
+                         'expected_here': name in expected,
+                         'home_pool': next((g for g, v in pool_refs.items() if name in v), '')})
+        found = set(hits)
+        print(f'  {pool}: {n_reads} reads | expected {len(expected)} | '
+              f'found {len(found & expected)} expected, {len(found - expected)} foreign')
+
+    return _write(rows, cfg.out('_rescue.csv'),
+                  ['group_name', 'design', 'reads_with_probe', 'pool_reads',
+                   'expected_here', 'home_pool'])
+
+
+def _default_anchor(cas: Cassette, probe_name: str, side: str) -> str:
+    '''
+    _default_anchor(): the constant element next to the identifying one, if there is one
+
+    Parameters:
+    cas (Cassette, required): the element layout
+    probe_name (str, required): the identifying element's name
+    side (str, required): 'after' to anchor 5' of the probe, 'before' to anchor 3' of it
+    '''
+    names = [e.name for e in cas.elements]
+    if probe_name not in names:
+        return ''
+    i = names.index(probe_name)
+    j = i - 1 if side == 'after' else i + 1
+    if 0 <= j < len(cas.elements) and cas.elements[j].kind == 'constant':
+        return cas.elements[j].name
+    return ''
+
+
+def platemap(cfg: Config) -> tuple[dict, dict]:
+    '''
+    platemap(): well <-> design, parsed from the plate sheet
+
+    Parsing the sheet rather than computing a position from the design number
+    keeps a transposed column or a well picked twice intact, which is exactly
+    what a plate map is for.
+
+    Returns (well_of, grid) where well_of maps a design to every (plate, row,
+    col) it occupies and grid maps (plate, row, col) to its design.
+
+    Parameters:
+    cfg (Config, required): run configuration
+    '''
+    pl = cfg.plate
+    rows_label = pl.get('rows', 'ABCDEFGH')
+    n_cols = int(pl.get('n_cols', 12))
+    block = re.compile(pl.get('block_regex', r'96-well\s+(\d+)'))
+    name_format = cfg.designs.get('name_format', '{n}')
+
+    well_of, grid, plate = {}, {}, None
+    with open(cfg.path(pl['sheet'])) as f:
+        for raw in f:
+            cells = [c.strip() for c in raw.replace('\r', '').rstrip('\n').split(',')]
+            if not cells or not cells[0]:
+                continue
+            m = block.match(cells[0])
+            if m:
+                plate = int(m.group(1))
+                continue
+            if plate and cells[0] in rows_label:
+                row = cells[0]
+                for j, v in enumerate(cells[1:n_cols + 1], start=1):
+                    if not v or not v.isdigit():
+                        continue
+                    d = name_format.format(n=v)
+                    grid[(plate, row, j)] = d
+                    # a design picked twice keeps every well it occupies
+                    well_of.setdefault(d, []).append((plate, row, j))
+    return well_of, grid
+
+
+def pool_of(cfg: Config, plate: int, row: str) -> str:
+    '''
+    pool_of(): the pool one plate row was sequenced in
+
+    Parameters:
+    cfg (Config, required): run configuration
+    plate (int, required): plate number
+    row (str, required): plate row letter
+    '''
+    rows_label = cfg.plate.get('rows', 'ABCDEFGH')
+    fmt = cfg.plate.get('pool_format', '{plate}-{row_index}')
+    return fmt.format(plate=plate, row=row, row_index=rows_label.index(row) + 1)
+
+
+def master(cfg: Config) -> pd.DataFrame:
+    '''
+    master(): one row per well, every analysis joined onto the plate map
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: qc(), cassette_qc(), artifacts(), platemap(), designs()
+    '''
+    cas = cfg.cassette
+    target = cas.by_name(cfg.report.get('artifact_element') or cas.critical[-1].name)
+    q = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_qc.csv'))}
+    j = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_cassette_qc.csv'))}
+    a = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_artifact.csv'))}
+    _, grid = platemap(cfg)
+    lib = designs(cfg)
+
+    # wells where no colony was picked (red on the transformation plate).  These
+    # are not clone failures, and keeping them apart is the only way the pass
+    # rate means anything.
+    nopick = set()
+    npk = cfg.path(cfg.plate.get('not_picked', ''))
+    if npk and os.path.exists(npk):
+        nopick = {r['design'] for r in _rows(npk)}
+
+    out = []
+    for (plate, row, col), design in sorted(grid.items()):
+        pool = pool_of(cfg, plate, row)
+        qr, jr, ar = q.get((pool, design), {}), j.get((pool, design), {}), a.get((pool, design), {})
+        m = lib.get(design, {})
+        rec = {
+            'plate': plate, 'well': f'{row}{col}', 'row': row, 'col': col, 'pool': pool,
+            'design': design, 'picked': 'no' if design in nopick else 'yes',
+            'oligo_id': m.get('oligo_id', ''), 'edit': m.get('edit', ''),
+            'verdict': qr.get('verdict', 'NOT_IN_RUN'),
+            'assigned': qr.get('assigned', ''), 'classified': qr.get('classified', ''),
+            'ambiguous_frac': qr.get('ambiguous_frac', ''),
+            'insert_match': qr.get('insert_match', ''), 'insert_diffs': qr.get('insert_diffs', ''),
+            'consensus_len': qr.get('consensus_len', ''), 'ref_len': qr.get('ref_len', ''),
+            'junction_status': jr.get('status', ''),
+            'junction_verdict': jr.get('junction_verdict', ''),
+        }
+        for e in cas.elements:
+            rec[f'{e.name}_errors'] = jr.get(f'{e.name}_errors', '')
+            if e.critical:
+                rec[f'{e.name}_exact'] = jr.get(f'{e.name}_exact', '')
+        for w in cas.windows:
+            if w.pad:
+                rec[f'{w.name}_errors'] = jr.get(f'{w.name}_errors', '')
+        rec.update({
+            'background_per_kb': jr.get('background_per_kb', ''),
+            'artifact_call': ar.get('call', ''),
+            f'{target.name}_min_phred': ar.get(f'{target.name}_min_phred', ''),
+            'no_prior_agrees': ar.get('no_prior_agrees', ''),
+            'expected_insert': qr.get('expected_insert', ''),
+            'observed_insert': qr.get('observed_insert', ''),
+        })
+        out.append(rec)
+
+    df = _write(out, cfg.out('_master.csv'))
+    print(f'{len(out)} wells')
+    picked = [r for r in out if r['picked'] == 'yes']
+    print(f"{len(out) - len(picked)} wells never picked; "
+          f"{sum(r['verdict'].startswith('PASS') for r in picked)}/{len(picked)} picked wells pass")
+    return df
+
+
+def worklist(cfg: Config) -> pd.DataFrame:
+    '''
+    worklist(): one disposition per well, decided worst problem first
+
+      pick-again   no colony was ever picked into the well, so there is nothing
+                   to have failed
+      re-pick      nothing usable in the well - no reads, wrong plasmid, empty
+                   backbone, or a confirmed error in a functional element
+      sanger       a call the sequencing cannot settle on its own - too few
+                   reads, an unanchored consensus, or a difference that could
+                   still be consensus noise
+      confirmed    every critical element exact, cassette at background
+
+    The split matters because re-picking is a day of bench work per plate and
+    Sanger is a handful of reactions; sending an uncertain call to the wrong
+    queue either wastes the day or ships a plasmid with the wrong sequence.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: master(), empty_backbone(), rescue()
+    '''
+    cas, th = cfg.cassette, cfg.thresholds
+    rows = _rows(cfg.out('_master.csv'))
+    empty = {(r['group_name'], r['reference']) for r in _rows(cfg.out('_empty.csv'))
+             if r['empty_backbone'] == 'yes'}
+    foreign = defaultdict(list)
+    rescue_csv = cfg.out('_rescue.csv')
+    if os.path.exists(rescue_csv):
+        for r in _rows(rescue_csv):
+            # one read is index hopping; a real occupant leaves many
+            if r['expected_here'] == 'False' and int(r['reads_with_probe']) >= th['foreign_min_reads']:
+                foreign[r['group_name']].append(
+                    (r['design'], int(r['reads_with_probe']), r['home_pool']))
+
+    element_errors = set(cas.element_verdicts)
+    window_errors = {f'{w.verdict}_error' for w in cas.windows}
+    keep = ['plate', 'well', 'pool', 'design', 'oligo_id', 'edit', 'verdict',
+            'junction_verdict', 'assigned'] + [f'{e.name}_errors' for e in cas.critical] + \
+           ['artifact_call']
+
+    out_rows = []
+    for r in rows:
+        key = (r['pool'], r['design'])
+        v, jv, ac = r['verdict'], r['junction_verdict'], r['artifact_call']
+        action, issue = 'confirmed', ''
+
+        if r.get('picked') == 'no':
+            # never inoculated: whatever reads this reference drew came from
+            # elsewhere in the pool, so none of the QC below is about this well
+            action, issue = 'pick-again', 'never picked (red colony)'
+            if int(r['assigned'] or 0) >= 20:
+                issue += f"; its reference still drew {r['assigned']} reads from the pool"
+        elif key in empty:
+            action, issue = 're-pick', 'empty backbone (vector self-ligation)'
+        elif v == 'FAIL_NO_READS':
+            action, issue = 're-pick', 'no reads: nothing detectable in the pool'
+        elif v == 'FAIL_WRONG_INSERT':
+            if ac == 'real':
+                el = cas.label_of(jv)
+                action, issue = 're-pick', (f'error in {el} (confirmed)' if el
+                                            else 'wrong insert (confirmed)')
+            elif ac == 'likely_artifact':
+                action, issue = 'sanger', 'insert differs, but looks like consensus noise'
+            else:
+                action, issue = 'sanger', 'wrong insert (uncertain)'
+        elif v == 'CHECK_MANUALLY':
+            action, issue = 'sanger', 'consensus would not anchor'
+        elif v == 'FAIL_LOW_READS':
+            if r['insert_match'] == 'yes':
+                action, issue = 'sanger', 'too few reads to call'
+            elif ac == 'real':
+                # name the element: "wrong sequence" and "too few reads" send the
+                # bench to different places, and this is the former
+                el = cas.label_of(jv) or 'the cassette'
+                action, issue = 're-pick', f'error in {el} (confirmed, on few reads)'
+            else:
+                action, issue = 'sanger', 'too few reads and insert differs'
+        elif jv in element_errors:
+            el = cas.label_of(jv)
+            if ac == 'real':
+                action, issue = 're-pick', f'error in {el} (confirmed)'
+            elif ac == 'likely_artifact':
+                action, issue = 'confirmed', f'{el} differs, but looks like consensus noise'
+            else:
+                action, issue = 'sanger', f'error in {el} (uncertain)'
+        elif jv in window_errors:
+            action, issue = 'sanger', 'error outside the cassette'
+
+        occ = foreign.get(r['pool'], [])
+        note = ''
+        if action == 're-pick' and occ:
+            note = 'pool also contains ' + ', '.join(f'{d} ({n} reads, home {h})'
+                                                     for d, n, h in occ)
+        out_rows.append({**{k: r.get(k, '') for k in keep},
+                         'action': action, 'issue': issue, 'note': note})
+
+    df = _write(out_rows, cfg.out('_worklist.csv'))
+    tally = Counter(r['action'] for r in out_rows)
+    npk = [r for r in out_rows if r['action'] == 'pick-again']
+    done = [r for r in out_rows if r['action'] != 'pick-again']
+    print(f'{len(out_rows)} wells')
+    if done:
+        print(f"{len(npk)} never picked; of the {len(done)} picked wells, "
+              f"{sum(r['action'] == 'confirmed' for r in done)} confirmed "
+              f"({100 * sum(r['action'] == 'confirmed' for r in done) / len(done):.0f}%)")
+    for k in ('confirmed', 'sanger', 're-pick', 'pick-again'):
+        print(f'  {tally.get(k, 0):4d}  {k}')
+    return df
+
+
+# Figures
+PALETTE = [('PASS', '#2b7a4b'), ('PASS(flagged)', '#8bc34a'), ('EDIT_ERROR', '#f2a900'),
+           ('WRONG_INSERT', '#e2571e'), ('EMPTY_BACKBONE', '#9c27b0'), ('LOW_READS', '#8d9db6'),
+           ('NO_READS', '#d9d9d9'), ('NOT_PICKED', '#ffffff'), ('CHECK_MANUALLY', '#5b6bbf')]
+CMAP = dict(PALETTE)
+
+
+def bucket(row: dict, cas: Cassette, empty: set) -> str:
+    '''
+    bucket(): collapse the detailed verdicts into the outcomes shown on a plate map
+
+    Parameters:
+    row (dict, required): one master row
+    cas (Cassette, required): the element layout
+    empty (set, required): (pool, design) pairs called empty backbone
+    '''
+    if row.get('picked') == 'no':
+        return 'NOT_PICKED'
+    v, jv = row['verdict'], row['junction_verdict']
+    if v == 'FAIL_NO_READS':
+        return 'NO_READS'
+    if v == 'CHECK_MANUALLY':
+        return 'EMPTY_BACKBONE' if (row['pool'], row['design']) in empty else 'CHECK_MANUALLY'
+    if v == 'FAIL_WRONG_INSERT':
+        return 'WRONG_INSERT'
+    if v == 'FAIL_LOW_READS':
+        return 'LOW_READS'
+    if jv in cas.element_verdicts:
+        return 'EDIT_ERROR'
+    if v.startswith('PASS') and v != 'PASS':
+        return 'PASS(flagged)'
+    return 'PASS'
+
+
+def plots(cfg: Config) -> None:
+    '''
+    plots(): plate map, by-pool and cassette figures, written as png + pdf + svg
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: master(), empty_backbone(), bucket(), edms.gen.plot.save_fig()
+    '''
+    cas = cfg.cassette
+    rows = _rows(cfg.out('_master.csv'))
+    empty = {(r['group_name'], r['reference']) for r in _rows(cfg.out('_empty.csv'))
+             if r['empty_backbone'] == 'yes'}
+    for r in rows:
+        r['bucket'] = bucket(r, cas, empty)
+
+    rows_label = ''.join(sorted({r['row'] for r in rows}))
+    n_cols = max(int(r['col']) for r in rows)
+    plates = sorted({int(r['plate']) for r in rows})
+    ncol = 2 if len(plates) > 1 else 1
+    nrow = (len(plates) + ncol - 1) // ncol
+
+    # Figure 1: one map per plate
+    fig, axes = plt.subplots(nrow, ncol, figsize=(7.5 * ncol, 4.25 * nrow), squeeze=False)
+    for ax in axes.flat:
+        ax.set_visible(False)
+    for k, plate in enumerate(plates):
+        ax = axes[k // ncol][k % ncol]
+        ax.set_visible(True)
+        sub = {(r['row'], int(r['col'])): r for r in rows if int(r['plate']) == plate}
+        pools = sorted({r['pool'] for r in rows if int(r['plate']) == plate}, key=cfg.pool_key)
+        for (rw, c), r in sub.items():
+            y = rows_label.index(rw)
+            ax.add_patch(plt.Rectangle((c - 0.45, y - 0.45), .9, .9,
+                                       facecolor=CMAP[r['bucket']],
+                                       edgecolor='#bbb' if r['bucket'] == 'NOT_PICKED' else 'white',
+                                       linewidth=1.2))
+            if r['bucket'] != 'PASS':
+                ax.text(c, y, r['design'].split('_')[-1], ha='center', va='center',
+                        fontsize=5.5, weight='bold',
+                        color='#999' if r['bucket'] == 'NOT_PICKED' else 'white')
+        ax.set_xlim(.4, n_cols + .6)
+        ax.set_ylim(len(rows_label) - .4, -.6)
+        ax.set_xticks(range(1, n_cols + 1))
+        ax.set_yticks(range(len(rows_label)))
+        ax.set_yticklabels(list(rows_label))
+        ax.set_title(f'Plate {plate}   ({pools[0]} … {pools[-1]})', fontsize=11, weight='bold')
+        ax.set_aspect('equal')
+        ax.tick_params(length=0)
+        for s in ax.spines.values():
+            s.set_visible(False)
+    handles = [mpatches.Patch(facecolor=c, edgecolor='#bbb' if c == '#ffffff' else c,
+                              label=f'{n}  ({sum(1 for r in rows if r["bucket"] == n)})')
+               for n, c in PALETTE if any(r['bucket'] == n for r in rows)]
+    fig.legend(handles=handles, loc='lower center', ncol=len(handles), frameon=False,
+               fontsize=9, bbox_to_anchor=(.5, -.02))
+    fig.suptitle(f'{cfg.name} — nanopore QC by well', fontsize=13, weight='bold')
+    fig.tight_layout(rect=[0, .03, 1, .97])
+    p.save_fig(file=cfg.out('_platemap.all'), fig=fig, dpi=200, transparent=False)
+    plt.close(fig)
+
+    # Figure 2: outcome by pool
+    pools = sorted({r['pool'] for r in rows}, key=cfg.pool_key)
+    names = [n for n, _ in PALETTE]
+    counts = {n: [sum(1 for r in rows if r['pool'] == g and r['bucket'] == n) for g in pools]
+              for n in names}
+    per_pool = max(sum(counts[n][i] for n in names) for i in range(len(pools)))
+    fig, ax = plt.subplots(figsize=(max(7, .44 * len(pools)), 4.5))
+    bottom = [0] * len(pools)
+    for n in names:
+        if not any(counts[n]):
+            continue
+        ax.bar(pools, counts[n], bottom=bottom, color=CMAP[n], label=n, width=.78)
+        bottom = [b + c for b, c in zip(bottom, counts[n])]
+    ax.set_ylabel('plasmids')
+    ax.set_ylim(0, per_pool + .5)
+    ax.set_title('Outcome by pool (one plate row per pool)', fontsize=12, weight='bold')
+    ax.legend(ncol=4, fontsize=8, frameon=False)
+    plt.setp(ax.get_xticklabels(), rotation=90, fontsize=8)
+    for s in ('top', 'right'):
+        ax.spines[s].set_visible(False)
+    p.save_fig(file=cfg.out('_by_pool.all'), fig=fig, dpi=200, transparent=False)
+    plt.close(fig)
+
+    # Figure 3: where the errors fall in the cassette
+    scored = [r for r in rows if r['junction_status'] == 'scored' and r.get('picked') != 'no']
+    fig, ax = plt.subplots(figsize=(max(5, 2.5 * len(cas.elements)), 4.2))
+    labels, clean, dirty = [], [], []
+    for e in cas.elements:
+        vals = [int(r[f'{e.name}_errors']) for r in scored if r.get(f'{e.name}_errors', '') != '']
+        labels.append(e.label)
+        clean.append(sum(1 for v in vals if v == 0))
+        dirty.append(sum(1 for v in vals if v > 0))
+    ax.bar(labels, clean, color='#2b7a4b', label='exact match', width=.6)
+    ax.bar(labels, dirty, bottom=clean, color='#e2571e', label='differs', width=.6)
+    for i, (c, d) in enumerate(zip(clean, dirty)):
+        ax.text(i, c + d + 3, f'{d}', ha='center', fontsize=10, weight='bold', color='#e2571e')
+    ax.set_ylabel(f'plasmids (n={len(scored)} scored)')
+    ax.set_title('Which part of the cassette carries the error', fontsize=12, weight='bold')
+    ax.legend(frameon=False, fontsize=9)
+    for s in ('top', 'right'):
+        ax.spines[s].set_visible(False)
+    p.save_fig(file=cfg.out('_cassette.all'), fig=fig, dpi=200, transparent=False)
+    plt.close(fig)
+
+
+# Report
+CSS = '''
+*{box-sizing:border-box}
+body{font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;
+ padding:38px 44px 80px;color:#1b1b1b;background:#fbfaf8;max-width:1260px}
+h1{font-size:27px;margin:0 0 4px}
+h2{font-size:20px;margin:44px 0 10px;border-bottom:2px solid #e6e2db;padding-bottom:6px}
+h3{font-size:15px;margin:22px 0 8px;color:#333}
+.sub{color:#666;margin:0 0 24px}
+.cards{display:flex;gap:13px;flex-wrap:wrap;margin:18px 0}
+.card{background:#fff;border:1px solid #e6e2db;border-radius:8px;padding:13px 17px;min-width:132px}
+.card .v{font-size:25px;font-weight:650;line-height:1.1}
+.card .k{font-size:12px;color:#666;margin-top:3px}
+table{border-collapse:collapse;font-size:13px;background:#fff}
+th,td{border:1px solid #e6e2db;padding:5px 9px;text-align:left;vertical-align:top}
+th{background:#f3f0ec;font-weight:600}
+tr.weak td{background:#fdf0ee;font-weight:600}
+table.plate{margin:6px 0 18px;font-size:11px}
+table.plate th{background:#f3f0ec;text-align:center;min-width:17px;padding:3px}
+table.plate td{width:46px;height:30px;text-align:center;padding:0;cursor:pointer}
+table.plate td:hover,table.plate td:focus{outline:3px solid #111;outline-offset:-3px}
+table.plate td.sel{outline:3px solid #111;outline-offset:-3px}
+table.plate td .n{font-size:10px;color:rgba(0,0,0,.6);font-weight:600;pointer-events:none}
+td.pass{background:#2a7f62} td.pass .n{color:rgba(255,255,255,.85)}
+td.nocall{background:#cfcfcf}
+td.wrong{background:#c1403d} td.wrong .n{color:rgba(255,255,255,.92)}
+td.swap{background:#7b2d8e} td.swap .n{color:#fff}
+td.sanger{background:#e3b23c}
+td.notpick{background:#fff;box-shadow:inset 0 0 0 1px #d6d1c9}
+td.notpick .n{color:#b3ada3}
+td.empty{background:#f7f5f2;cursor:default}
+.legend{display:flex;gap:15px;flex-wrap:wrap;margin:10px 0 18px;font-size:12.5px;align-items:center}
+.legend i{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:6px;vertical-align:-2px}
+.wrap{display:flex;gap:28px;align-items:flex-start;flex-wrap:wrap}
+.plates{display:flex;flex-wrap:wrap;gap:30px;flex:1 1 600px}
+#panel{flex:0 0 380px;position:sticky;top:18px;background:#fff;border:1px solid #e6e2db;
+ border-radius:9px;padding:17px 19px;font-size:13px;min-height:220px}
+#panel h4{margin:0 0 3px;font-size:16px}
+#panel .well{color:#666;font-size:12.5px;margin-bottom:11px}
+#panel dl{display:grid;grid-template-columns:auto 1fr;gap:3px 11px;margin:0 0 11px}
+#panel dt{color:#777;font-size:12px} #panel dd{margin:0;font-size:12.5px}
+.seq{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;
+ background:#f7f5f2;padding:5px 7px;border-radius:4px;margin:2px 0 8px}
+.seq b{color:#c1403d;background:#fde8e6;font-weight:700}
+.badseq{color:#c1403d}
+.muted{color:#999}
+.tiers{width:100%;font-size:12px;margin:4px 0 10px}
+.tiers td,.tiers th{padding:3px 6px}
+.hot{background:#fde8e6;color:#c1403d;font-weight:700}
+.jv-crit{color:#c1403d;font-weight:650}
+.jv-other{color:#b5651d;font-weight:650}
+.note{background:#fff;border-left:4px solid #7b2d8e;padding:12px 18px;margin:16px 0;border-radius:0 6px 6px 0}
+.note.good{border-left-color:#2a7f62} .note.warn{border-left-color:#c1403d}
+code{background:#f0ece6;padding:1px 5px;border-radius:3px;font-size:12.5px}
+ol.proto{padding-left:22px} ol.proto>li{margin:9px 0}
+.proto .sub2{color:#666;font-size:13px}
+a{color:#2a5db0}
+figure{margin:18px 0}
+figure img{max-width:100%;border:1px solid #e6e2db;border-radius:6px;background:#fff}
+footer{margin-top:46px;color:#888;font-size:12px;border-top:1px solid #e6e2db;padding-top:14px}
+@media print{#panel{position:static}}
+'''
+
+JS = '''
+const D = DATA;
+const EL = document.getElementById('panel');
+function esc(s){return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function show(k){
+  const d = D[k]; if(!d) return;
+  document.querySelectorAll('td.sel').forEach(t=>t.classList.remove('sel'));
+  document.querySelectorAll('td[data-k="'+k+'"]').forEach(t=>t.classList.add('sel'));
+  let t = '';
+  if(d.elems.length){
+    t = '<table class="tiers"><tr><th>element</th><th>bp</th><th>errors</th><th>expected</th></tr>' +
+      d.elems.map(x=>'<tr class="'+(x.hot==='yes'?'hot':'')+'"><td>'+x.lab+'</td><td>'+x.len+
+      '</td><td>'+x.err+'</td><td>'+x.exp+'</td></tr>').join('') + '</table>';
+  }
+  let extra = '';
+  if(d.artifact) extra += '<dt>is it real?</dt><dd>'+esc(d.artifact)+
+     (d.minq?' (min Q'+esc(d.minq)+')':'')+'</dd>';
+  if(d.picked==='no') extra += '<dt>well</dt><dd><b>never inoculated</b> &mdash; no colony was '+
+    'picked, so any reads under this reference came from elsewhere in the pool.</dd>';
+  if(d.empty==='yes') extra += '<dt>backbone</dt><dd><b>self-ligated, no insert</b></dd>';
+  if(d.note) extra += '<dt>pool note</dt><dd>'+esc(d.note)+'</dd>';
+  EL.innerHTML =
+    '<h4>'+esc(d.design)+'</h4>'+
+    '<div class="well">plate '+d.plate+' well <b>'+d.well+'</b> &middot; pool '+esc(d.pool)+'</div>'+
+    '<dl>'+
+      '<dt>oligo</dt><dd>'+esc(d.oligo)+'</dd>'+
+      '<dt>edit</dt><dd>'+esc(d.edit)+'</dd>'+
+      '<dt>verdict</dt><dd>'+esc(d.verdict)+'</dd>'+
+      '<dt>cassette</dt><dd>'+esc(d.jverdict||'not scored')+'</dd>'+
+      '<dt>action</dt><dd><b>'+esc(d.action)+'</b>'+(d.issue?' &mdash; '+esc(d.issue):'')+'</dd>'+
+      '<dt>reads</dt><dd>'+esc(d.assigned)+' assigned of '+esc(d.classified)+' classified</dd>'+
+      '<dt>in raw reads</dt><dd>'+(d.probe==='yes'?'found':'<span class="badseq">not found</span>')+'</dd>'+
+      '<dt>background</dt><dd>'+(d.bg!==''?esc(d.bg)+' errors/kb':'&mdash;')+'</dd>'+
+      extra +
+    '</dl>'+
+    t +
+    (d.exp_insert?'<div><b>designed insert</b><div class="seq">'+esc(d.exp_insert)+'</div></div>':'')+
+    (d.obs_html?'<div><b>observed insert</b><div class="seq">'+d.obs_html+'</div></div>':'')+
+    (d.gif?'<div><a href="'+d.gif+'" target="_blank">open the alignment GIF &rarr;</a></div>':'');
+}
+document.addEventListener('click',e=>{const td=e.target.closest('td[data-k]'); if(td) show(td.dataset.k);});
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'&&e.key!==' ')return;
+  const td=document.activeElement.closest?document.activeElement.closest('td[data-k]'):null;
+  if(td){e.preventDefault();show(td.dataset.k);}
+});
+show(Object.keys(D)[0]);
+'''
+
+CLS = {'confirmed': 'pass', 'sanger': 'sanger', 're-pick': 'wrong', 'pick-again': 'notpick'}
+
+
+def _diffmark(exp: str, obs: str) -> str:
+    '''
+    _diffmark(): the observed insert with every difference from the design in bold
+
+    Parameters:
+    exp (str, required): designed insert
+    obs (str, required): observed insert
+    '''
+    if not obs:
+        return '<span class="muted">no consensus</span>'
+    if len(exp) != len(obs):
+        return f'<span class="badseq">{_html.escape(obs)}</span>'
+    return ''.join(f'<b>{c}</b>' if c != e else c for c, e in zip(obs, exp))
+
+
+def _fill(text: str, stats: dict, used: set | None = None) -> str:
+    '''
+    _fill(): substitute {name} tokens in a narrative block, leaving CSS braces alone
+
+    Parameters:
+    text (str, required): the block's html
+    stats (dict, required): the numbers and generated tables a block may quote
+    used (set, optional): collects the tokens this block consumed, so the page
+                          does not also emit a table the narrative already placed
+    '''
+    def sub(m):
+        key = m.group(1)
+        if key not in stats:
+            return m.group(0)
+        if used is not None:
+            used.add(key)
+        return str(stats[key])
+    return re.sub(r'\{(\w+)\}', sub, text)
+
+
+def report(cfg: Config) -> str:
+    '''
+    report(): one self-contained HTML page - clickable plate maps, a detail
+    panel per well, the generated tables and the bench lists
+
+    The page skeleton, the plate maps, the per-well data and every table are
+    generated from the run.  Whatever narrative the library needs comes from
+    the configuration's report.blocks, each placed at a named slot, so the page
+    can carry this run's story without the story being written into the code.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: master(), worklist(), plots(), cassette_qc(), empty_backbone(), rescue()
+    '''
+    cas, rep, th = cfg.cassette, cfg.report, cfg.thresholds
+    rows_label = cfg.plate.get('rows', 'ABCDEFGH')
+    master_rows = _rows(cfg.out('_master.csv'))
+    work = {(r['plate'], r['well']): r for r in _rows(cfg.out('_worklist.csv'))}
+    bygrp = {r['group_name']: r for r in _rows(cfg.out('_qc_by_group.csv'))}
+    junc = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_cassette_qc.csv'))}
+    empty = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_empty.csv'))}
+    rescue_csv = cfg.out('_rescue.csv')
+    rescue_rows = _rows(rescue_csv) if os.path.exists(rescue_csv) else []
+
+    pools = sorted(bygrp, key=cfg.pool_key)
+    foreign = [r for r in rescue_rows if r['expected_here'] == 'False'
+               and int(r['reads_with_probe']) >= th['foreign_min_reads']]
+    probe_found = defaultdict(set)
+    for r in rescue_rows:
+        probe_found[r['group_name']].add(r['design'])
+    target = cas.by_name(rep.get('artifact_element') or cas.critical[-1].name)
+
+    # one entry per well for the detail panel
+    detail, status, grid = {}, {}, defaultdict(dict)
+    for r in master_rows:
+        plate, well, design, pool = r['plate'], r['well'], r['design'], r['pool']
+        key = f'{plate}:{well}'
+        w = work[(plate, well)]
+        act = w['action']
+        cls = CLS[act]
+        if act == 're-pick' and 'empty backbone' in w['issue']:
+            cls = 'swap'
+        if act == 're-pick' and r['verdict'] == 'FAIL_NO_READS':
+            cls = 'nocall'
+        status[key] = cls
+        grid[int(plate)][(r['row'], int(r['col']))] = key
+
+        j = junc.get((pool, design), {})
+        elems = []
+        if j.get('status') == 'scored':
+            for region in cas.regions:
+                elems.append({'lab': region.label, 'len': j[f'{region.name}_len'],
+                              'err': j[f'{region.name}_errors'],
+                              'exp': j[f'{region.name}_expected'],
+                              'hot': j[f'{region.name}_above_background']})
+        detail[key] = {
+            'design': design, 'pool': pool, 'plate': plate, 'well': well,
+            'oligo': r['oligo_id'], 'edit': r['edit'],
+            'verdict': r['verdict'], 'jverdict': r['junction_verdict'],
+            'action': act, 'issue': w['issue'], 'note': w['note'],
+            'classified': r['classified'], 'assigned': r['assigned'],
+            'amb': r['ambiguous_frac'], 'bg': r['background_per_kb'],
+            'artifact': r['artifact_call'], 'minq': r.get(f'{target.name}_min_phred', ''),
+            'noprior': r['no_prior_agrees'],
+            'probe': 'yes' if design in probe_found.get(pool, set()) else 'no',
+            'picked': r['picked'],
+            'empty': empty.get((pool, design), {}).get('empty_backbone', ''),
+            'exp_insert': r['expected_insert'],
+            'obs_html': _diffmark(r['expected_insert'], r['observed_insert']),
+            'elems': elems,
+            'gif': cfg.gif.format(pool=pool, design=design) if cfg.gif else '',
+        }
+
+    n_cols = max(int(r['col']) for r in master_rows)
+    plates = sorted({int(r['plate']) for r in master_rows})
+
+    def plate_html(plate):
+        out = ['<table class="plate"><tr><th></th>' +
+               ''.join(f'<th>{c}</th>' for c in range(1, n_cols + 1)) + '</tr>']
+        for row in rows_label:
+            tds = [f'<th>{row}</th>']
+            for c in range(1, n_cols + 1):
+                key = grid[plate].get((row, c))
+                if not key:
+                    tds.append('<td class="empty"></td>')
+                    continue
+                tds.append(f'<td class="{status[key]}" data-k="{key}" tabindex="0">'
+                           f'<span class="n">{detail[key]["design"].split("_")[-1]}</span></td>')
+            out.append('<tr>' + ''.join(tds) + '</tr>')
+        return '\n'.join(out) + '</table>'
+
+    # summary numbers
+    acts = Counter(r['action'] for r in work.values())
+    nopick_ref = {(r['pool'], r['design']) for r in master_rows if r['picked'] == 'no'}
+    NP = sum(1 for r in work.values() if r['action'] == 'pick-again')
+    TOTAL = len(master_rows)
+    PK = TOTAL - NP
+    scored = [r for k, r in junc.items() if r['status'] == 'scored' and k not in nopick_ref]
+    exact = {e.name: sum(1 for r in scored if r[f'{e.name}_exact'] == 'yes') for e in cas.critical}
+    flank = cas.windows[-1]
+    flank_ok = sum(1 for r in scored if r[f'{flank.name}_errors'] == '0')
+    bgv = sorted(float(r['background_per_kb']) for r in scored if r['background_per_kb'] != '')
+
+    stats = {'name': cfg.name, 'total': TOTAL, 'picked': PK, 'notpicked': NP,
+             'confirmed': acts['confirmed'], 'sanger': acts['sanger'],
+             'repick': acts['re-pick'], 'scored': len(scored), 'plates': len(plates),
+             'pools': len(pools), 'designs': len({r['design'] for r in master_rows}),
+             'flank_exact': flank_ok,
+             'confirmed_pct': f'{100 * acts["confirmed"] / PK:.0f}' if PK else '0',
+             'background_median': f'{statistics.median(bgv):.2f}' if bgv else '',
+             'background_max': f'{max(bgv):.2f}' if bgv else '',
+             'empty': sum(1 for r in empty.values() if r['empty_backbone'] == 'yes'),
+             'foreign': len(foreign), 'vector': ', '.join(cfg.vector), 'prefix': cfg.prefix}
+    for name, n in exact.items():
+        stats[f'{name}_exact'] = n
+
+    # generated tables
+    def crit_cols():
+        return ''.join(f'<th>{_html.escape(e.label)}</th>' for e in cas.elements)
+
+    t_cassette = ('<table><tr><th>pool</th><th>design</th>' + crit_cols() +
+                  f'<th>{_html.escape(flank.label)}</th><th>background /kb</th>'
+                  '<th>verdict</th></tr>' +
+                  ''.join('<tr><td>{}</td><td>{}</td>{}<td>{}</td><td>{}</td>'
+                          '<td class="{}">{}</td></tr>'.format(
+                              r['group_name'], r['reference'],
+                              ''.join(f'<td>{r[f"{e.name}_errors"]}</td>' for e in cas.elements),
+                              r[f'{flank.name}_errors'], r['background_per_kb'],
+                              'jv-crit' if any(e.name in r['junction_verdict']
+                                               for e in cas.critical) else 'jv-other',
+                              r['junction_verdict'])
+                          for r in sorted(scored, key=lambda r: (r['junction_verdict'] == 'clean',
+                                                                 cfg.pool_key(r['group_name'])))
+                          if r['junction_verdict'] != 'clean') + '</table>')
+
+    weak = set(rep.get('weak_pools', []))
+    prows = ''
+    for g in pools:
+        b = bygrp[g]
+        cells = [k for k in detail if detail[k]['pool'] == g]
+        good = sum(1 for k in cells if status[k] == 'pass')
+        held = sum(1 for k in cells if status[k] != 'notpick')
+        wk = ' class="weak"' if g in weak else ''
+        prows += (f'<tr{wk}><td>{g}</td>'
+                  f'<td>{b["total_reads"]}</td><td>{b["classified"]}</td>'
+                  f'<td>{b["assigned"]}</td>'
+                  f'<td>{float(b["garbage_frac"]) * 100:.1f}%</td><td>{good}/{held}</td></tr>')
+    t_pools = ('<table><tr><th>pool</th><th>reads</th><th>classified</th><th>assigned</th>'
+               f'<th>garbage</th><th>confirmed</th></tr>{prows}</table>')
+
+    t_foreign = ('<table><tr><th>pool</th><th>design found</th><th>reads</th>'
+                 '<th>home pool</th></tr>' +
+                 ''.join(f'<tr><td>{r["group_name"]}</td><td>{r["design"]}</td>'
+                         f'<td>{r["reads_with_probe"]}</td><td>{r["home_pool"]}</td></tr>'
+                         for r in sorted(foreign, key=lambda r: -int(r['reads_with_probe']))) +
+                 '</table>') if foreign else ''
+
+    t_empty = ('<table><tr><th>pool</th><th>labelled as</th><th>consensus bp</th>'
+               '<th>vs reference</th><th>identity to backbone</th></tr>' +
+               ''.join(f'<tr><td>{r["group_name"]}</td><td>{r["reference"]}</td>'
+                       f'<td>{r["consensus_len"]}</td><td>{r["len_delta"]}</td>'
+                       f'<td>{float(r["backbone_identity"]) * 100:.2f}%</td></tr>'
+                       for r in empty.values() if r['empty_backbone'] == 'yes') +
+               '</table>') if stats['empty'] else ''
+
+    def bench_table(action):
+        body = ''.join(f'<tr><td>{r["plate"]}</td><td><b>{r["well"]}</b></td>'
+                       f'<td>{r["design"]}</td><td>{_html.escape(r["edit"])}</td>'
+                       f'<td>{_html.escape(r["issue"])}</td></tr>'
+                       for r in sorted(work.values(), key=lambda r: (int(r['plate']), r['well']))
+                       if r['action'] == action)
+        return ('<table><tr><th>plate</th><th>well</th><th>design</th><th>edit</th>'
+                f'<th>why</th></tr>{body}</table>') if body else ''
+
+    t_sanger, t_repick = bench_table('sanger'), bench_table('re-pick')
+
+    np_rows = sorted((work[(r['plate'], r['well'])] for r in master_rows if r['picked'] == 'no'),
+                     key=lambda r: (int(r['plate']), int(r['well'][1:]), r['well'][0]))
+    t_notpicked = ('<table><tr><th>plate</th><th>well</th><th>design</th><th>pool</th>'
+                   '<th>reads drawn</th><th>verdict</th></tr>' +
+                   ''.join(f'<tr><td>{r["plate"]}</td><td><b>{r["well"]}</b></td>'
+                           f'<td>{r["design"]}</td><td>{r["pool"]}</td>'
+                           f'<td>{r["assigned"] or 0}</td><td>{r["verdict"]}</td></tr>'
+                           for r in np_rows) + '</table>') if np_rows else ''
+
+    # pass rate by plate half, which is where a positional problem shows up
+    half, mid = {}, (n_cols + 1) // 2
+    for plate in plates:
+        for lo, hi in ((1, mid), (mid + 1, n_cols)):
+            cells = [k for k in detail if int(detail[k]['plate']) == plate
+                     and lo <= int(detail[k]['well'][1:]) <= hi]
+            held = [k for k in cells if status[k] != 'notpick']
+            half[(plate, lo)] = (sum(1 for k in held if status[k] == 'pass'), len(held),
+                                 len(cells) - len(held))
+
+    def hcell(plate, lo):
+        ok, n, up = half[(plate, lo)]
+        if not n:
+            return '<td class="muted">none picked</td>'
+        extra = f' <span class="muted">+{up} never picked</span>' if up else ''
+        return f'<td>{ok}/{n} ({100 * ok / n:.0f}%){extra}</td>'
+
+    t_halves = ('<table><tr><th></th>'
+                f'<th>columns 1&ndash;{mid}</th><th>columns {mid + 1}&ndash;{n_cols}</th></tr>' +
+                ''.join(f'<tr><td>plate {plate}</td>{hcell(plate, 1)}{hcell(plate, mid + 1)}</tr>'
+                        for plate in plates) + '</table>')
+
+    tables = {'table_cassette': t_cassette, 'table_pools': t_pools, 'table_foreign': t_foreign,
+              'table_empty': t_empty, 'table_sanger': t_sanger, 'table_repick': t_repick,
+              'table_notpicked': t_notpicked, 'table_halves': t_halves}
+    stats.update(tables)
+
+    blocks, used = defaultdict(list), set()
+    for b in rep.get('blocks', []):
+        html_ = _fill(b.get('html', ''), stats, used)
+        title = b.get('title', '')
+        if b.get('note'):
+            cls = f' {b["note"]}' if b['note'] is not True and b['note'] != '' else ''
+            piece = f'<div class="note{cls}">{html_}</div>'
+        else:
+            tag = b.get('tag', 'h3')
+            piece = (f'<{tag}>{title}</{tag}>' if title else '') + html_
+        blocks[b.get('slot', 'end')].append(piece)
+
+    def slot(name):
+        return '\n'.join(blocks.get(name, []))
+
+    cards = [(acts['confirmed'], 'confirmed', '#2a7f62'), (acts['sanger'], 'need Sanger', '#e3b23c'),
+             (acts['re-pick'], 're-pick', '#c1403d'), (NP, 'never picked', '#8a8378')]
+    cards += [(f'{n}/{len(scored)}', f'{cas.by_name(k).label} exact', '')
+              for k, n in exact.items()]
+    if bgv:
+        cards.append((f'{statistics.median(bgv):.2f}', 'median background err/kb', ''))
+    cards_html = '<div class="cards">' + ''.join(
+        f'<div class="card"><div class="v"{f" style=color:{c}" if c else ""}>{v}</div>'
+        f'<div class="k">{_html.escape(str(k))}</div></div>' for v, k, c in cards) + '</div>'
+
+    legend = ('<div class="legend">'
+              '<span><i style="background:#2a7f62"></i>confirmed</span>'
+              '<span><i style="background:#e3b23c"></i>Sanger needed</span>'
+              '<span><i style="background:#c1403d"></i>re-pick &mdash; wrong sequence</span>'
+              '<span><i style="background:#7b2d8e"></i>re-pick &mdash; empty backbone</span>'
+              '<span><i style="background:#cfcfcf"></i>re-pick &mdash; no reads</span>'
+              '<span><i style="background:#fff;box-shadow:inset 0 0 0 1px #d6d1c9"></i>'
+              'never picked</span>'
+              '<span class="muted">click any well for its detail</span></div>')
+
+    plates_html = ''.join(
+        f'<div><h3>Plate {plate} &nbsp;<span class="muted">'
+        f'{sorted({r["pool"] for r in master_rows if int(r["plate"]) == plate}, key=cfg.pool_key)[0]}'
+        ' &hellip; '
+        f'{sorted({r["pool"] for r in master_rows if int(r["plate"]) == plate}, key=cfg.pool_key)[-1]}'
+        f'</span></h3>{plate_html(plate)}</div>' for plate in plates)
+
+    proto = rep.get('protocol', [])
+    proto_html = ('<h2>What to do at the bench</h2><ol class="proto">' +
+                  ''.join(f'<li>{_fill(step, stats, used)}</li>' for step in proto) +
+                  '</ol>') if proto else ''
+
+    files = [(f'{cfg.prefix}_master.csv', 'one row per well, every analysis joined'),
+             (f'{cfg.prefix}_worklist.csv', 'one disposition per well'),
+             (f'{cfg.prefix}_qc.csv', 'per-plasmid read counts, insert comparison, verdict'),
+             (f'{cfg.prefix}_cassette_qc.csv', 'the cassette scored element by element'),
+             (f'{cfg.prefix}_artifact.csv', 'is each flagged difference real or consensus noise'),
+             (f'{cfg.prefix}_empty.csv', 'consensuses matched against the bare backbone'),
+             (f'{cfg.prefix}_rescue.csv', "every design found in every pool's raw reads"),
+             (f'{cfg.prefix}_qc_by_group.csv', 'per-pool read totals')]
+    files_html = ('<h2>Files</h2><table><tr><th>file</th><th>what it holds</th></tr>' +
+                  ''.join(f'<tr><td><code>{f}</code></td><td>{d}</td></tr>' for f, d in files) +
+                  '</table>')
+
+    title = _fill(rep.get('title', f'{cfg.name} plasmid QC'), stats, used)
+    subtitle = _fill(rep.get('subtitle', ''), stats, used)
+    footer = _fill(rep.get('footer', ''), stats, used)
+
+    page = (
+        '<!DOCTYPE html>\n<meta charset="utf-8">\n'
+        f'<title>{_html.escape(title)}</title>\n<style>{CSS}</style>\n'
+        f'<h1>{title}</h1>\n'
+        + (f'<p class="sub">{subtitle}</p>\n' if subtitle else '')
+        + cards_html + slot('summary')
+        + '<h2>What the plates look like</h2>' + legend
+        + f'<div class="wrap"><div class="plates">{plates_html}</div><div id="panel"></div></div>'
+        + '<h2>Reading the cassette element by element</h2>' + slot('cassette')
+        + f'<figure><img src="{cfg.prefix}_cassette.png" alt="errors by cassette element"></figure>'
+        + ('<h3>Every clone whose cassette is not clean</h3>' + t_cassette
+           if 'table_cassette' not in used else '')
+        + '<h2>Where the losses are</h2>'
+        + f'<figure><img src="{cfg.prefix}_platemap.png" alt="plate maps"></figure>'
+        + f'<figure><img src="{cfg.prefix}_by_pool.png" alt="outcome by pool"></figure>'
+        + ('<h3>Pass rate by plate half</h3>' + t_halves if 'table_halves' not in used else '')
+        + slot('losses')
+        + ('<h3>Pools</h3>' + t_pools if 'table_pools' not in used else '')
+        + slot('findings')
+        # a table the narrative already placed is not emitted twice
+        + (f'<h3>Self-ligated vector &mdash; {stats["empty"]} wells</h3>{t_empty}'
+           if t_empty and 'table_empty' not in used else '')
+        + (f'<h3>Designs found outside their own pool</h3>{t_foreign}'
+           if t_foreign and 'table_foreign' not in used else '')
+        + proto_html
+        + (f'<h3>Sanger queue &mdash; {acts["sanger"]} reactions</h3>{t_sanger}'
+           if t_sanger and 'table_sanger' not in used else '')
+        + (f'<h3>Re-pick list &mdash; {acts["re-pick"]} wells</h3>{t_repick}'
+           if t_repick and 'table_repick' not in used else '')
+        + (f'<h3>Never picked &mdash; {NP} wells</h3>{t_notpicked}'
+           if t_notpicked and 'table_notpicked' not in used else '')
+        + slot('end') + files_html
+        + (f'<footer>{footer}</footer>' if footer else '')
+        + f'\n<script>const DATA = {json.dumps(detail)};{JS}</script>\n'
+    )
+
+    out = cfg.out('_report.html')
+    pt = check_outpath(file=out)
+    Path(pt).write_text(page)
+    print(f'wrote {pt} ({os.path.getsize(pt) / 1024:.0f} KB), {len(detail)} wells')
+    return pt
+
+
+def run(config: str | Path, stages: list[str] | None = None) -> None:
+    '''
+    run(): every stage in order, from a run configuration
+
+    Parameters:
+    config (str | Path, required): configuration .json file path
+    stages (list[str], optional): only these stages (Default: None -> all of them)
+
+    Dependencies: load_config(), qc(), cassette_qc(), artifacts(), empty_backbone(),
+                  rescue(), master(), worklist(), plots(), report()
+    '''
+    cfg = load_config(config)
+    order = [('qc', qc), ('cassette', cassette_qc), ('artifacts', artifacts),
+             ('empty', empty_backbone), ('rescue', rescue), ('master', master),
+             ('worklist', worklist), ('plots', plots), ('report', report)]
+    for name, fn in order:
+        if stages and name not in stages:
+            continue
+        print(f'\n=== {name} ===')
+        fn(cfg)
+
+
+# Staging
+def stage(cfg: Config, copy_fastq: bool = True) -> pd.DataFrame:
+    '''
+    stage(): build a SAVEMONEY cluster_src/ - fasta/, fastq/ and samples.csv
+
+    This runs before sequencing, not as part of run(), and it is here rather
+    than in a bench-side script because it is what decides which references a
+    pool gets, and that decision is what the rest of the pipeline can only
+    report on afterwards.
+
+    Every pool gets the designs its row of the nanopore sheet names, plus each
+    .fasta in stage.extra.  Those extras should be both the parental vector and
+    the bare backbone.  An uncut or re-closed parental carries the stuffer and
+    makes a red colony, so the bench skips it; self-ligated bare backbone makes
+    a white one and gets picked, which makes it the failure that actually
+    survives into the plate.  Giving it no reference of its own does not make
+    it go away - its reads attach to whichever designed plasmid is nearest, and
+    a well that was never inoculated can come back with hundreds of them.
+
+    Parameters:
+    cfg (Config, required): run configuration, using its `stage` block
+    copy_fastq (bool, optional): copy the per-pool reads in as well (Default: True)
+
+    Dependencies: shutil, Config.path(), Config.design_name()
+    '''
+    import shutil
+
+    st = cfg.stage
+    if not st:
+        raise ValueError('stage requires a `stage` block in the configuration')
+    pool_col = st.get('pool_col', 'nanopore_name')
+    mix_col = st.get('mix_col', 'plasmid_mix')
+    name_format = cfg.designs.get('name_format', '{n}')
+
+    pools = {}
+    with open(cfg.path(st['sheet']), encoding='utf-8-sig', newline='') as f:
+        for r in csv.DictReader(f):
+            pools[r[pool_col].strip()] = re.findall(r'\d+', r[mix_col])
+
+    extras = [cfg.path(x) for x in st.get('extra', [])]
+    extra_stems = [os.path.basename(x)[:-len('.fasta')] for x in extras]
+    out_dir = cfg.path(st['out'])
+    fa_dir = os.path.join(out_dir, 'fasta')
+    os.makedirs(fa_dir, exist_ok=True)
+    prefix = str(st['prefix']).rstrip('/')
+
+    rows, staged, missing = [], set(), []
+    for pool, nums in pools.items():
+        for ref in [name_format.format(n=n) for n in nums] + extra_stems:
+            rows.append({'group_name': pool,
+                         'ref_fname': f'{prefix}/fasta/{ref}.fasta',
+                         'fastq_fname': f'{prefix}/fastq/{pool}.fastq.gz'})
+            staged.add(ref)
+
+    plasmids = cfg.path(st.get('plasmids', ''))
+    for ref in sorted(staged):
+        src = next((x for x in extras if os.path.basename(x) == f'{ref}.fasta'),
+                   os.path.join(plasmids, f'{ref}.fasta'))
+        if not os.path.exists(src):
+            missing.append(ref)
+            continue
+        shutil.copy2(src, os.path.join(fa_dir, f'{ref}.fasta'))
+
+    if copy_fastq and st.get('fastq'):
+        fq_dir = os.path.join(out_dir, 'fastq')
+        os.makedirs(fq_dir, exist_ok=True)
+        for pool in pools:
+            src = os.path.join(cfg.path(st['fastq']), f'{pool}.fastq.gz')
+            if os.path.exists(src):
+                shutil.copy2(src, os.path.join(fq_dir, f'{pool}.fastq.gz'))
+            else:
+                missing.append(f'{pool}.fastq.gz')
+
+    df = _write(rows, os.path.join(out_dir, 'samples.csv'),
+                ['group_name', 'ref_fname', 'fastq_fname'])
+    per = sorted({len(v) + len(extra_stems) for v in pools.values()})
+    print(f'{len(pools)} pools x {per} refs = {len(rows)} rows')
+    print(f'{len(staged)} fastas staged to {fa_dir}')
+    for stem in extra_stems:
+        flag = '' if stem in cfg.vectors else '  (not in `vector`: it will be scored as a design)'
+        print(f'  every pool also references {stem}{flag}')
+    bb_stem = os.path.basename(cfg.path(cfg.backbone))[:-len('.fasta')] if cfg.backbone else ''
+    if bb_stem and bb_stem not in extra_stems:
+        print(f'  note: {bb_stem}, the bare backbone, is not staged. Self-ligated backbone is '
+              'the failure that survives picking, and with no reference of its own its reads '
+              'attach to the nearest designed plasmid. Add it to stage.extra and to vector.')
+    if missing:
+        print(f'MISSING ({len(missing)}): ' + ', '.join(missing[:10]))
+    return df
