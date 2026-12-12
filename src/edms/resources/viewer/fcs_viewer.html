@@ -193,7 +193,7 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
 
 /* ---------------- the seven plots, in order ---------------- */
 const PANELS = [
-  {key: 'time', title: 'All Events',                     x: 'fsc_a', y: 'time',  pop: 'all'},
+  {key: 'time', title: 'All Events',                     x: 'time',  y: 'fsc_a', pop: 'all'},
   {key: 'p1',   title: 'All Events with P1 gate',        x: 'fsc_a', y: 'ssc_a', pop: 'all', gate: 'P1'},
   {key: 'p2',   title: 'P1 Gate Events with P2 gate',    x: 'fsc_a', y: 'fsc_h', pop: 'P1',  gate: 'P2'},
   {key: 'p3',   title: 'P2 Gate Events with P3 gate',    x: 'fsc_a', y: 'apc_h', pop: 'P2',  gate: 'P3', ylog: true},
