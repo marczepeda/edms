@@ -3988,7 +3988,7 @@ def heat(df: pd.DataFrame | str, x: str = None, y: str = None, vals: str = None,
                     index=y,
                     columns=x,
                     values=vals,
-                    aggfunc=np.mean
+                    aggfunc='mean'
                 )
 
                 facet_specs.append((i, j, c, r, pivot))
@@ -4377,12 +4377,17 @@ def stack(df: pd.DataFrame | str, x: str, y: str, cols: str, cutoff_group: str =
 
     # Methods for plotting and formatting
     def _make_pivots(df_sub: pd.DataFrame): # Make pivot table
+        # The aggregations are named rather than handed to pandas as np.mean & np.std. pandas
+        # currently maps those callables onto its own groupby methods, so the error bar is a
+        # sample sd (ddof=1); it warns that a later version will call them directly, where
+        # np.std is a population sd (ddof=0) & every bar here would quietly shrink by
+        # sqrt((n-1)/n) -- 18% off 3 replicates. Naming them keeps today's arithmetic.
         df_pivot = pd.pivot_table(
             df_sub,
             index=x,
             columns=cols,
             values=y,
-            aggfunc=np.mean
+            aggfunc='mean'
         )
 
         df_pivot_err = pd.pivot_table(
@@ -4390,7 +4395,7 @@ def stack(df: pd.DataFrame | str, x: str, y: str, cols: str, cutoff_group: str =
             index=x,
             columns=cols,
             values=y,
-            aggfunc=np.std
+            aggfunc='std'
         )
 
         if cols_order != []:
