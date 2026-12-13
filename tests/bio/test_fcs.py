@@ -16,6 +16,11 @@ a list of gates over the samples ('normal_bubble' off fcs_glitch(), or round-rob
 specimen or per sample), and the local server that hands the page its files and takes back
 what it saves -- including what it refuses to serve or write.
 
+Covers reading a NovoExpress .nct template: the gates it holds and the plots they are drawn
+on, and the three of them the viewer opens with. The two halves meet at the stain, since
+NovoExpress names a detector by laser and position (RL1-H) while its FCS export names it by
+emission wavelength (R660-H); the templates here are built by novo_template in conftest.py.
+
 Covers offset_summary(), the half-offset distribution + statistic + % difference figure:
 - the panel arithmetic it owns (how many statistic panels a stat/ref combination asks for,
   and the figure size that keeps every distribution panel the same width as the grid grows)
@@ -41,6 +46,7 @@ import pandas as pd
 import pytest
 import matplotlib.pyplot as plt
 
+from conftest import TEMPLATE_GATES
 from edms.bio import fcs
 
 
@@ -709,6 +715,131 @@ def test_gates_refuse_what_is_not_a_gate(tmp_path):
     bad = _gate_file(tmp_path / 'bad.json', ['not a gate'])
     with pytest.raises(ValueError, match='not a gate object'):
         fcs.viewer_gates(bad)
+
+
+# --------------------------------------------------------------------------- #
+# nct_gates() and nct_to_gate()
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def stained(tmp_path):
+    """One well carrying the $PnS stains a NovoCyte export writes, which a .nct is read against."""
+    rng = np.random.default_rng(7)
+    df = pd.DataFrame({'FSC-H': rng.normal(3.5e6, 3e5, 40).astype('float32'),
+                       'SSC-H': rng.normal(6e5, 5e4, 40).astype('float32'),
+                       'FSC-A': rng.normal(2.6e6, 2e5, 40).astype('float32'),
+                       'R660-H': (10 ** rng.normal(3.5, 0.2, 40)).astype('float32'),
+                       'B530-A': (10 ** rng.normal(4.7, 0.2, 40)).astype('float32'),
+                       'Y586-A': (10 ** rng.normal(4.2, 0.2, 40)).astype('float32'),
+                       'Y615-A': (10 ** rng.normal(4.0, 0.2, 40)).astype('float32')})
+    file = tmp_path / 'stained.fcs'
+    fcs.fcs_write(df, str(file), originals={'R660-H': 'APC-H', 'B530-A': 'FITC-A',
+                                            'Y586-A': 'PE-A', 'Y615-A': 'PE-Texas Red-A'})
+    return str(file)
+
+
+@pytest.fixture
+def template(tmp_path, novo_template):
+    return novo_template(tmp_path / 'normal.nct', TEMPLATE_GATES)
+
+
+def test_nct_lists_every_gate_with_the_plot_it_is_drawn_on(template):
+    out = fcs.nct_gates(template, show=False)
+    assert list(out['Name']) == ['P1', 'Singlet', 'Doublet', 'APC- (Singlet)', 'EGFP+', 'mCherry+']
+    assert list(out['Label']) == ['P1', 'P2', 'P4', 'P3', 'M6', 'M7']
+    assert list(out['Parent']) == ['All', 'P1', 'P1', 'Singlet', 'APC- (Singlet)', 'APC- (Singlet)']
+
+
+def test_nct_reads_each_plot_its_channels_stains_and_scales(template):
+    out = fcs.nct_gates(template, show=False).set_index('Name')
+    p3 = out.loc['APC- (Singlet)']
+    assert (p3['X'], p3['Y']) == ('FSC-H', 'RL1-H')
+    assert (p3['X dye'], p3['Y dye']) == ('FSC', 'APC')
+    assert (p3['X scale'], p3['Y scale']) == ('linear', 'logicle')
+    assert out.loc['EGFP+', 'X scale'] == 'log'
+
+
+def test_nct_gives_a_polygon_its_vertices_and_a_marker_its_lower_bound(template):
+    out = fcs.nct_gates(template, show=False).set_index('Name')
+    assert out.loc['P1', 'Points'] == [[1e6, 1e5], [6e6, 1e5], [6e6, 2e6], [1e6, 2e6]]
+    assert out.loc['P1', 'Range'] is None
+    assert out.loc['EGFP+', 'Points'] is None
+    assert out.loc['EGFP+', 'Range'][0] == pytest.approx(25000.0)
+
+
+def test_nct_leaves_out_the_population_that_draws_nothing(template):
+    assert 'All' not in set(fcs.nct_gates(template, show=False)['Name'])
+
+
+def test_nct_prints_a_line_per_gate(template, capsys):
+    fcs.nct_gates(template)
+    printed = capsys.readouterr().out
+    assert '6 gate(s) in normal.nct' in printed
+    assert ('APC- (Singlet) [P3] of Singlet: FSC-H x RL1-H (linear, logicle), '
+            '4 point(s)') in printed
+    assert 'EGFP+ [M6] of APC- (Singlet): BL1-A x Count (log, linear), 25,000 and up' in printed
+
+
+def test_nct_to_gate_names_the_detector_each_channel_is(template, stained):
+    gate = fcs.nct_to_gate(template, stained)
+    assert gate['channels'] == {'time': 'Time', 'fsc_a': 'FSC-H', 'ssc_a': 'SSC-H',
+                                'fsc_h': 'FSC-A', 'apc_h': 'R660-H', 'b530': 'B530-A',
+                                'y615': 'Y586-A'}
+
+
+def test_nct_to_gate_takes_the_three_gates_novoexpress_labels_p1_p2_and_p3(template, stained):
+    gate = fcs.nct_to_gate(template, stained)
+    assert gate['nct']['gates'] == {'P1': 'P1 [P1]', 'P2': 'Singlet [P2]',
+                                    'P3': 'APC- (Singlet) [P3]'}
+    assert gate['P2']['pts'] == [[1e6, 5e5], [6e6, 4e6], [6e6, 6e6], [1e6, 1.5e6]]
+    assert gate['nct']['scales']['P3'] == ['linear', 'logicle']   # the viewer draws log10 instead
+
+
+def test_nct_to_gate_takes_the_markers_lower_bounds_as_the_thresholds(template, stained):
+    thresholds = fcs.nct_to_gate(template, stained)['thresholds_raw']
+    assert thresholds['b530'] == pytest.approx(25000.0)
+    assert thresholds['y615'] == pytest.approx(21000.0)
+
+
+def test_nct_to_gate_names_the_gate_for_its_file_or_for_what_it_is_told(template, stained):
+    assert fcs.nct_to_gate(template, stained)['name'] == 'normal'
+    assert fcs.nct_to_gate(template, stained, name='bubble')['name'] == 'bubble'
+
+
+def test_nct_to_gate_walks_the_hierarchy_when_the_plots_are_named_otherwise(tmp_path,
+                                                                           novo_template, stained):
+    renamed = [dict(g, label=f"Plot{i}") for i, g in enumerate(TEMPLATE_GATES)]
+    path = novo_template(tmp_path / 'other.nct', renamed)
+    gate = fcs.nct_to_gate(path, stained)
+    assert gate['nct']['gates'] == {'P1': 'P1 [Plot0]', 'P2': 'Singlet [Plot1]',
+                                    'P3': 'APC- (Singlet) [Plot3]'}
+
+
+def test_nct_to_gate_refuses_a_template_without_three_polygons(tmp_path, novo_template, stained):
+    path = novo_template(tmp_path / 'thin.nct', TEMPLATE_GATES[:2])
+    with pytest.raises(ValueError, match='2 polygon gate'):
+        fcs.nct_to_gate(path, stained)
+
+
+def test_nct_to_gate_says_so_when_the_sample_carries_no_such_stain(template, tmp_path):
+    df = pd.DataFrame({'FSC-H': np.ones(5, 'float32'), 'SSC-H': np.ones(5, 'float32'),
+                       'FSC-A': np.ones(5, 'float32'), 'B530-A': np.ones(5, 'float32')})
+    plain = tmp_path / 'unstained.fcs'
+    fcs.fcs_write(df, str(plain), originals={'B530-A': 'FITC-A'})
+    with pytest.raises(ValueError, match="no channel of unstained.fcs is stained 'APC-H'"):
+        fcs.nct_to_gate(template, str(plain))
+
+
+def test_gates_read_a_template_beside_a_json_file(template, stained, tmp_path):
+    other = _gate_file(tmp_path / 'saved.json', {'name': 'saved'})
+    out = fcs.viewer_gates([template, other], sample=stained)
+    assert [g['name'] for g in out] == ['normal', 'saved']
+    assert out[0]['channels']['apc_h'] == 'R660-H'
+    assert out[0]['file'] == os.path.abspath(template)
+
+
+def test_gates_ask_for_a_sample_before_reading_a_template(template):
+    with pytest.raises(ValueError, match='needs a sample of the run'):
+        fcs.viewer_gates(template)
 
 
 # --------------------------------------------------------------------------- #

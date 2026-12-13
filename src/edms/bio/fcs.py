@@ -22,6 +22,8 @@ Usage:
 - viewer(): open the gating viewer on a sample, a plate, or a whole run
 - viewer_manifest(): list the FCS files of a run as 1 row per sample
 - viewer_gates(): read gate file(s) into the list of gates the viewer applies
+- nct_gates(): list the gates a NovoExpress .nct template draws
+- nct_to_gate(): turn a NovoExpress .nct template into 1 gate the viewer opens with
 - viewer_assign(): pick the gate every sample of a run opens with
 - viewer_html(): path to the gating viewer page bundled with edms
 
@@ -60,6 +62,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from . import nrbf
 from ..gen import io
 from ..gen import plot as p
 from ..gen import tidy
@@ -180,20 +183,8 @@ def fcs_read(file: str, channels: list=None) -> pd.DataFrame:
     Note: the TEXT keywords land in df.attrs['keywords'] and the $PnS detector names, where the
           file carries them, in df.attrs['originals'] as fcs_write() expects them back.
     '''
+    kv, data_start, data_end = _fcs_text(file)
     with open(file, 'rb') as handle:
-        header = handle.read(58)
-        if not header.startswith(b'FCS3'):
-            raise ValueError(f'{os.path.basename(file)} is not an FCS 3.x file')
-        text_start, text_end, data_start, data_end = (int(header[i:i + 8]) for i in (10, 18, 26, 34))
-        handle.seek(text_start)
-        text = handle.read(text_end - text_start + 1).decode('latin1')
-
-        delim = text[0]
-        fields = text[1:].split(delim)
-        kv = dict(zip(fields[0::2], fields[1::2]))
-
-        if data_start == 0: # Offsets past 8 digits are reported as 0 in HEADER & read from TEXT
-            data_start, data_end = int(kv['$BEGINDATA']), int(kv['$ENDDATA'])
         if kv.get('$MODE', 'L') != 'L':
             raise ValueError(f"{os.path.basename(file)}: $MODE {kv.get('$MODE')!r} is not list mode")
 
@@ -223,6 +214,33 @@ def fcs_read(file: str, channels: list=None) -> pd.DataFrame:
         df = df[list(channels)]
         df.attrs = attrs
     return df
+
+def _fcs_text(file: str) -> tuple:
+    '''
+    _fcs_text(): read 1 FCS file's TEXT keywords, leaving its DATA segment on disk
+
+    Parameters:
+    file (str): input file path (.fcs)
+
+    Dependencies: os
+
+    Note: returns (keywords, DATA start, DATA end). Offsets past 8 digits are written as 0
+          in HEADER, so those come from $BEGINDATA/$ENDDATA instead.
+    '''
+    with open(file, 'rb') as handle:
+        header = handle.read(58)
+        if not header.startswith(b'FCS3'):
+            raise ValueError(f'{os.path.basename(file)} is not an FCS 3.x file')
+        text_start, text_end, data_start, data_end = (int(header[i:i + 8]) for i in (10, 18, 26, 34))
+        handle.seek(text_start)
+        text = handle.read(text_end - text_start + 1).decode('latin1')
+
+    delim = text[0]
+    fields = text[1:].split(delim)
+    kv = dict(zip(fields[0::2], fields[1::2]))
+    if data_start == 0:
+        data_start, data_end = int(kv['$BEGINDATA']), int(kv['$ENDDATA'])
+    return kv, data_start, data_end
 
 def _fcs_dtype(kv: dict, par: int, name: str) -> np.dtype:
     ''' 
@@ -590,6 +608,224 @@ def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str=
 # How a list of gates is spread over the samples of a run
 GATE_MAPPINGS = ('normal_bubble', 'per_specimen', 'per_sample')
 
+# How a NovoExpress plot axis is scaled, by NovoCyte.ExpClass.Transform
+NCT_TRANSFORMS = {1: 'linear', 2: 'log', 3: 'logicle'}
+
+# Which of the viewer's 2 readout thresholds a .nct marker feeds, by what the marker is named
+NCT_MARKERS = {'b530': ('EGFP', 'GFP', 'FITC', 'AF488', 'Alexa Fluor 488'),
+               'y615': ('mCherry', 'RFP', 'DsRed', 'PE-Texas Red', 'PE')}
+
+def nct_gates(file: str, show: bool=True) -> pd.DataFrame:
+    '''
+    nct_gates(): list the gates a NovoExpress .nct template draws
+
+    Parameters:
+    file (str): input file path (.nct)
+    show (bool, optional): print 1 line per gate (Default: True)
+
+    Dependencies: os, pandas, & nrbf
+
+    Note: 1 row per gate, in the order the template holds them, with the plot it is drawn on:
+          Name & Label as NovoExpress shows them ('APC- (Singlet)' drawn on plot 'P3'), Parent
+          the population it cuts, X & Y the channels of its plot as NovoExpress names them
+          (BL1-A, RL1-H), Dye the stain each of those carries, Scale their transforms, and
+          Points the polygon's vertices in channel units (a marker gets Range instead).
+    '''
+    stream = nrbf.read(file)
+    objs = stream.objects
+    dyes = {}
+    for obj in objs.values():
+        if isinstance(obj, dict) and obj.get('__class__') == 'NovoCyte.ExpClass.FLChannel':
+            cid = nrbf.resolve(obj['members']['_id'], objs, depth=3)
+            dye = nrbf.resolve(obj['members']['_dye'], objs)
+            if dye and isinstance(cid, dict):
+                dyes.setdefault(cid.get('value__'), dye)
+
+    rows = []
+    for oid, obj in objs.items():
+        if not (isinstance(obj, dict) and obj.get('__class__') == 'NovoCyte.ExpClass.Gate'):
+            continue
+        gate = obj['members']
+        draw_ref = gate.get('_drawObject')
+        if not (isinstance(draw_ref, dict) and '__ref__' in draw_ref):
+            continue                                        # the root 'All' population draws nothing
+        draw = objs[draw_ref['__ref__']]
+        shape = draw['__class__'].rsplit('.', 1)[-1]
+        members = draw['members']
+        plot = objs[members['DrawObject+_plot']['__ref__']]['members']
+        parent = plot.get('_gate')
+        x, y = (_nct_axis(objs, plot[side], dyes) for side in ('_axisX', '_axisY'))
+        row = {'Name': nrbf.resolve(gate['_name'], objs),
+               'Label': nrbf.resolve(members['DrawObject+name'], objs), 'Shape': shape,
+               'Parent': (nrbf.resolve(objs[parent['__ref__']]['members']['_name'], objs)
+                          if isinstance(parent, dict) and '__ref__' in parent else None),
+               'X': x['param'], 'Y': y['param'], 'X dye': x['dye'], 'Y dye': y['dye'],
+               'X scale': x['scale'], 'Y scale': y['scale'],
+               'Points': _nct_points(objs, members.get('_pointArray')), 'Range': None, 'id': oid}
+        if row['Points'] is None and 'DrawLine+_startDataPoint' in members:
+            start = nrbf.resolve(members['DrawLine+_startDataPoint'], objs, depth=3)
+            end = nrbf.resolve(members['DrawLine+_endDataPoint'], objs, depth=3)
+            if isinstance(start, dict) and isinstance(end, dict):
+                row['Range'] = [start.get('x'), end.get('x')]
+        rows.append(row)
+
+    out = pd.DataFrame(rows, columns=['Name', 'Label', 'Shape', 'Parent', 'X', 'Y', 'X dye',
+                                      'Y dye', 'X scale', 'Y scale', 'Points', 'Range', 'id'])
+    if show:
+        print(f'{len(out)} gate(s) in {os.path.basename(file)}')
+        for _, row in out.iterrows():
+            drawn = (f'{len(row["Points"])} point(s)' if row['Points']
+                     else f'{row["Range"][0]:,.0f} and up' if row['Range'] else row['Shape'])
+            print(f'  {row["Name"]} [{row["Label"]}] of {row["Parent"]}: '
+                  f'{row["X"]} x {row["Y"]} ({row["X scale"]}, {row["Y scale"]}), {drawn}')
+    return out
+
+def _nct_axis(objs: dict, ref, dyes: dict) -> dict:
+    '''
+    _nct_axis(): the channel, stain and scale of 1 NovoExpress plot axis
+
+    Parameters:
+    objs (dict): the template's object table
+    ref: the NovoCyte.ExpClass.PlotAxis reference to read
+    dyes (dict): {FLChannelID: stain} the template was set up with
+
+    Dependencies: nrbf
+    '''
+    if not (isinstance(ref, dict) and '__ref__' in ref):
+        return {'param': None, 'dye': None, 'scale': None}
+    axis = objs[ref['__ref__']]['members']
+    par = axis.get('_parameter')
+    if not (isinstance(par, dict) and '__ref__' in par):
+        return {'param': None, 'dye': None, 'scale': None}
+    par = objs[par['__ref__']]['members']
+    cid = nrbf.resolve(par['_flChannelID'], objs, depth=3)
+    transform = nrbf.resolve(axis['_transform'], objs, depth=3)
+    return {'param': nrbf.resolve(par['_name'], objs),
+            'dye': dyes.get(cid.get('value__') if isinstance(cid, dict) else None),
+            'scale': NCT_TRANSFORMS.get(transform.get('value__') if isinstance(transform, dict)
+                                        else None)}
+
+def _nct_points(objs: dict, ref) -> list:
+    '''
+    _nct_points(): the vertices of 1 NovoExpress polygon, in channel units
+
+    Parameters:
+    objs (dict): the template's object table
+    ref: the List<PointF> reference to read
+
+    Dependencies: nrbf
+    '''
+    if not (isinstance(ref, dict) and '__ref__' in ref):
+        return None
+    held = objs[ref['__ref__']]['members']
+    items = nrbf.resolve(held['_items'], objs, depth=4)[:held['_size']]
+    return [[p['x'], p['y']] for p in items if isinstance(p, dict) and 'x' in p]
+
+def nct_to_gate(file: str, sample: str, name: str=None) -> dict:
+    '''
+    nct_to_gate(): turn a NovoExpress .nct template into 1 gate the viewer opens with
+
+    Parameters:
+    file (str): input file path (.nct)
+    sample (str): path to 1 .fcs file of the run, whose $PnS stains say which detector
+                  each of the template's channels is
+    name (str, optional): what to call the gate (Default: None; the template's file name)
+
+    Dependencies: os, & nrbf
+
+    Note: the viewer draws 3 gates, so this takes the template's polygons labelled P1, P2 and
+          P3 - NovoExpress's own plot names - and, where the template has them, the markers
+          named for a stain in NCT_MARKERS as the 2 readout thresholds. Short of those labels
+          it walks the hierarchy instead, taking the first polygon of the root population and
+          the first polygon of each one after it.
+    '''
+    gates = nct_gates(file, show=False)
+    drawn = gates[gates['Points'].apply(lambda pts: bool(pts) and len(pts) >= 3)]
+    picked = {}
+    for key in ('P1', 'P2', 'P3'):
+        match = drawn[drawn['Label'] == key]
+        if len(match):
+            picked[key] = match.iloc[0]
+    if len(picked) < 3:                                     # no P1/P2/P3 labels: walk the hierarchy
+        picked, parent = {}, None
+        for key in ('P1', 'P2', 'P3'):
+            match = drawn[drawn['Parent'] == parent] if parent else drawn[drawn['Parent'].isin(
+                [None, 'All'] + [n for n in drawn['Name'] if n not in set(drawn['Parent'])])]
+            if not len(match):
+                break
+            picked[key] = match.iloc[0]
+            parent = match.iloc[0]['Name']
+    if len(picked) < 3:
+        raise ValueError(f'{os.path.basename(file)} holds {len(drawn)} polygon gate(s); '
+                         f'the viewer needs 3 (P1, P2 and P3)')
+
+    kv, _, _ = _fcs_text(sample)
+    par = int(kv['$PAR'])
+    names = [kv.get(f'$P{i}N', f'P{i}') for i in range(1, par + 1)]
+    stains = [kv.get(f'$P{i}S') for i in range(1, par + 1)]
+    channel = lambda row, side: _nct_channel(row[f'{side} dye'], row[side], names, stains,
+                                             os.path.basename(file), os.path.basename(sample))
+
+    p1, p2, p3 = picked['P1'], picked['P2'], picked['P3']
+    out = {'description': f'Gates read from {os.path.basename(file)}',
+           'name': name or os.path.splitext(os.path.basename(file))[0],
+           'channels': {'time': 'Time', 'fsc_a': channel(p1, 'X'), 'ssc_a': channel(p1, 'Y'),
+                        'fsc_h': channel(p2, 'Y'), 'apc_h': channel(p3, 'Y')},
+           'axis_log10_min': 1.5,
+           'P1': {'x': 'fsc_a', 'y': 'ssc_a', 'pts': p1['Points']},
+           'P2': {'x': 'fsc_a', 'y': 'fsc_h', 'pts': p2['Points']},
+           'P3': {'x': 'fsc_a', 'y': 'apc_h', 'y_log': True, 'pts': p3['Points']},
+           'thresholds_raw': {},
+           'nct': {'gates': {k: f"{v['Name']} [{v['Label']}]" for k, v in picked.items()},
+                   'scales': {k: [v['X scale'], v['Y scale']] for k, v in picked.items()}}}
+    markers = gates[gates['Range'].notna()]
+    for key, words in NCT_MARKERS.items():
+        for _, row in markers.iterrows():
+            if any(word.lower() in str(row['Name']).lower() for word in words):
+                out['channels'][key] = channel(row, 'X')
+                out['thresholds_raw'][key] = row['Range'][0]
+                break
+    for key in ('fsc_a', 'ssc_a', 'fsc_h', 'apc_h'):
+        if not out['channels'][key]:
+            raise ValueError(f'{os.path.basename(file)}: no channel of '
+                             f'{os.path.basename(sample)} carries the stain the {key} axis '
+                             f'of its gates is drawn on')
+    return out
+
+def _nct_channel(dye: str, param: str, names: list, stains: list, template: str,
+                 sample: str) -> str:
+    '''
+    _nct_channel(): the FCS channel 1 NovoExpress plot axis measures
+
+    Parameters:
+    dye (str): the stain the template's channel carries ('APC', 'FSC')
+    param (str): the template's own name for it ('RL1-H', 'FSC-A')
+    names (list): the sample's $PnN channel names, in order
+    stains (list): the sample's $PnS stain names, in the same order
+    template (str): the template's file name, for the error message
+    sample (str): the sample's file name, for the error message
+
+    Dependencies: none
+
+    Note: NovoExpress names a detector by laser and position (RL1-H) while its FCS export names
+          it by laser and emission wavelength (R660-H), so the two meet at the stain: the
+          template says RL1 carries APC and the sample's $PnS says R660-H is the APC one.
+    '''
+    if not param:
+        return None
+    suffix = '-' + param.rsplit('-', 1)[-1] if '-' in param else ''
+    if dye in ('FSC', 'SSC'):
+        return dye + suffix if dye + suffix in names else None
+    if not dye:
+        return param if param in names else None
+    want = (dye + suffix).lower()
+    for name, stain in zip(names, stains):
+        if stain and stain.lower() == want:
+            return name
+    raise ValueError(f'{template} draws on {param} ({dye}) but no channel of {sample} is '
+                     f'stained {dye + suffix!r}; it has '
+                     f'{[s for s in stains if s] or "no $PnS stain names"}')
+
 def viewer_manifest(pt: str | list, show: bool=True) -> pd.DataFrame:
     '''
     viewer_manifest(): list the FCS files of a run as 1 row per sample
@@ -641,14 +877,17 @@ def viewer_manifest(pt: str | list, show: bool=True) -> pd.DataFrame:
             print(f'  {specimen}: {len(part)} sample(s)')
     return out
 
-def viewer_gates(gates: str | list=None) -> list:
+def viewer_gates(gates: str | list=None, sample: str=None) -> list:
     '''
     viewer_gates(): read gate file(s) into the list of gates the viewer applies
 
     Parameters:
-    gates (str | list, optional): gate .json file(s), as the viewer saves them (Default: None)
+    gates (str | list, optional): gate .json file(s), as the viewer saves them, and/or
+                                  NovoExpress .nct template(s) (Default: None)
+    sample (str, optional): path to 1 .fcs file of the run, which a .nct needs to say which
+                            detector each of its channels is (Default: None)
 
-    Dependencies: json, os
+    Dependencies: json, os, & nct_to_gate()
 
     Note: a gate file holding a list contributes every gate in it, so 1 file can carry the pair
           that 'normal_bubble' needs. A gate without a 'name' is named for its position.
@@ -658,6 +897,16 @@ def viewer_gates(gates: str | list=None) -> list:
     for file in files:
         if not os.path.isfile(file):
             raise FileNotFoundError(f'No such gate file: {file}')
+        if os.path.splitext(file)[1].lower() == '.nct':
+            if not sample:
+                raise ValueError(f'{os.path.basename(file)} is a NovoExpress template, which '
+                                 f'needs a sample of the run to say which detector each of its '
+                                 f'channels is; name the files with -i, or hand viewer_gates() '
+                                 f'one as sample')
+            gate = nct_to_gate(file, sample)
+            gate['file'] = os.path.abspath(file)
+            out.append(gate)
+            continue
         with open(file) as handle:
             loaded = json.load(handle)
         for gate in (loaded if isinstance(loaded, list) else [loaded]):
@@ -807,7 +1056,8 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
     pt (str | list, optional): .fcs file, directory holding .fcs files (searched recursively),
                                glob pattern, or list of any of those (Default: None; the page
                                opens empty & the files are chosen in the browser)
-    gates (str | list, optional): gate .json file(s) the samples open with (Default: None)
+    gates (str | list, optional): gate .json file(s) and/or NovoExpress .nct template(s) the
+                                  samples open with (Default: None)
     gate_mapping (str, optional): how a list of gates is spread over the samples
                                   (Default: 'normal_bubble'; see viewer_assign())
     out (str, optional): directory the page's Save buttons write into (Default: None; the
@@ -825,7 +1075,7 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
     '''
     manifest = viewer_manifest(pt, show=show) if pt else pd.DataFrame(
         columns=['Specimen', 'Sample', 'File', 'Path'])
-    loaded = viewer_gates(gates)
+    loaded = viewer_gates(gates, sample=manifest['Path'].iloc[0] if len(manifest) else None)
 
     verdicts = None
     if gate_mapping == 'normal_bubble' and len(loaded) > 1 and len(manifest):
