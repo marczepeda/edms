@@ -1,6 +1,26 @@
 """
 Tests for edms.bio.fcs
 
+Covers fcs_read(), the counterpart to fcs_write(): the FCS 3.x layout it parses (HEADER
+offsets, the TEXT delimiter, $DATATYPE and $PnB), the keywords it hands back, and the files
+it refuses rather than reading wrongly.
+
+Covers fcs_summary() and fcs_glitch(), the per-well QC pass: the table one folder of exports
+reduces to, and the FSC/SSC trigger glitch it flags there -- inflated scatter together with a
+collapsed event count, judged against the other wells of the same group rather than against
+a threshold in instrument units.
+
+Covers the gating viewer's Python half: the manifest a run reduces to (a specimen per
+folder, a sample per file, in human order), the gate files it reads, the rule that spreads
+a list of gates over the samples ('normal_bubble' off fcs_glitch(), or round-robin per
+specimen or per sample), and the local server that hands the page its files and takes back
+what it saves -- including what it refuses to serve or write.
+
+Covers reading a NovoExpress .nct template: the gates it holds and the plots they are drawn
+on, and the three of them the viewer opens with. The two halves meet at the stain, since
+NovoExpress names a detector by laser and position (RL1-H) while its FCS export names it by
+emission wavelength (R660-H); the templates here are built by novo_template in conftest.py.
+
 Covers offset_summary(), the half-offset distribution + statistic + % difference figure:
 - the panel arithmetic it owns (how many statistic panels a stat/ref combination asks for,
   and the figure size that keeps every distribution panel the same width as the grid grows)
@@ -13,11 +33,20 @@ The expected figure sizes are the hand-tuned sizes from the figures this functio
 factored out of: a 2 facet column figure is 13 x 7 inches with no statistic panel,
 19.5 x 7 with one and 26 x 7 with two.
 """
+import json
+import os
+import socketserver
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+
 import numpy as np
 import pandas as pd
 import pytest
 import matplotlib.pyplot as plt
 
+from conftest import TEMPLATE_GATES
 from edms.bio import fcs
 
 
@@ -341,3 +370,610 @@ def test_metric_dims_round_out_to_a_readable_tick():
     assert fcs._metric_dims(stats(-12.0, 4.0)) == (-15, 5)
     assert fcs._metric_dims(stats(0.0)) == (0, 1)        # nothing to scale over
     assert fcs._metric_dims(stats(240.0, 3e4), scale='log') == (100, 1e5)  # whole decades
+
+
+# --------------------------------------------------------------------------- #
+# fcs_read()
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def written(tmp_path):
+    """A 3 channel, 50 event FCS file on disk, with the keywords a NovoCyte export carries."""
+    rng = np.random.default_rng(1)
+    df = pd.DataFrame({'FSC-A': rng.normal(2.6e6, 2e5, 50).astype('float32'),
+                       'SSC-A': rng.normal(2.4e5, 2e4, 50).astype('float32'),
+                       'B530-A': (10 ** rng.normal(4.7, 0.2, 50)).astype('float32')})
+    file = tmp_path / 'well.fcs'
+    fcs.fcs_write(df, str(file), keywords={'$WELLID': 'A01', '$SMNO': 'Sample1',
+                                           '$SRC': 'Plate 1', '$BTIM': '12:14:50'},
+                  originals={'B530-A': 'FITC-A'})
+    return df, file
+
+
+def test_read_round_trips_what_write_wrote(written):
+    df, file = written
+    back = fcs.fcs_read(str(file))
+    pd.testing.assert_frame_equal(back, df, check_dtype=False)
+    assert back.attrs['keywords']['$WELLID'] == 'A01'
+    assert back.attrs['keywords']['$TOT'] == '50'
+    assert back.attrs['originals'] == {'B530-A': 'FITC-A'}   # $PnS, as fcs_write() takes it back
+
+
+def test_read_keeps_only_the_channels_asked_for_in_that_order(written):
+    _, file = written
+    back = fcs.fcs_read(str(file), channels=['B530-A', 'FSC-A'])
+    assert list(back.columns) == ['B530-A', 'FSC-A']
+    assert back.attrs['keywords']['$WELLID'] == 'A01'        # attrs survive the subset
+
+
+def test_read_names_the_channels_a_file_does_not_hold(written):
+    _, file = written
+    with pytest.raises(ValueError, match=r"has no channel\(s\) \['PE-A'\]"):
+        fcs.fcs_read(str(file), channels=['FSC-A', 'PE-A'])
+
+
+def _handmade(path, text_keywords, data=b'', version=b'FCS3.1', offsets_in_text=False):
+    """Write an FCS file byte by byte, to reach layouts fcs_write() never produces.
+
+    offsets_in_text puts the real DATA offsets in $BEGINDATA/$ENDDATA & zeros in the HEADER,
+    the way a file whose DATA starts past 8 digits has to be written.
+    """
+    keywords = dict(text_keywords)
+    if offsets_in_text:
+        keywords = {'$BEGINDATA': '0' * 8, '$ENDDATA': '0' * 8, **keywords}
+
+    text = '/' + '/'.join(f'{k}/{v}' for k, v in keywords.items()) + '/'
+    text_start, text_end = 58, 58 + len(text) - 1
+    data_start, data_end = text_end + 1, text_end + len(data)
+
+    if offsets_in_text: # 8 digit values, so filling them in cannot move DATA
+        text = (text.replace('/$BEGINDATA/' + '0' * 8, f'/$BEGINDATA/{data_start:08d}')
+                    .replace('/$ENDDATA/' + '0' * 8, f'/$ENDDATA/{data_end:08d}'))
+        assert text_end == 58 + len(text) - 1
+
+    def field(n):
+        return str(n).rjust(8).encode()
+    header = (version + b' ' * 4 + field(text_start) + field(text_end) +
+              field(0 if offsets_in_text else data_start) +
+              field(0 if offsets_in_text else data_end) + field(0) + field(0))
+    path.write_bytes(header + text.encode('latin1') + data)
+    return path
+
+
+def test_read_falls_back_to_begindata_when_the_header_offset_is_zero(tmp_path):
+    """A DATA segment past 8 digits is reported as 0 in HEADER & read from TEXT instead."""
+    values = np.array([[1.0, 2.0], [3.0, 4.0]], dtype='<f4')
+    file = _handmade(tmp_path / 'offsets.fcs',
+                     {'$BYTEORD': '1,2,3,4', '$DATATYPE': 'F', '$MODE': 'L', '$PAR': '2',
+                      '$TOT': '2', '$P1N': 'FSC-A', '$P1B': '32', '$P2N': 'SSC-A', '$P2B': '32'},
+                     values.tobytes(), offsets_in_text=True)
+    assert file.read_bytes()[26:42] == b'       0' * 2        # HEADER really does say 0
+
+    back = fcs.fcs_read(str(file))
+    assert list(back.columns) == ['FSC-A', 'SSC-A']
+    np.testing.assert_allclose(back.to_numpy(), values)
+
+
+@pytest.mark.parametrize('keywords, data, match', [
+    ({'$BYTEORD': '1,2,3,4', '$DATATYPE': 'F', '$MODE': 'C', '$PAR': '1', '$TOT': '1',
+      '$P1N': 'FSC-A', '$P1B': '32'}, b'\x00\x00\x00\x00', 'is not list mode'),
+    ({'$BYTEORD': '1,2,3,4', '$DATATYPE': 'A', '$MODE': 'L', '$PAR': '1', '$TOT': '1',
+      '$P1N': 'FSC-A', '$P1B': '32'}, b'\x00\x00\x00\x00', "'A' is not supported"),
+    ({'$BYTEORD': '1,2,3,4', '$DATATYPE': 'F', '$MODE': 'L', '$PAR': '2', '$TOT': '1',
+      '$P1N': 'A', '$P1B': '32', '$P2N': 'B', '$P2B': '16'}, b'\x00' * 6, r'mixed \$PnB widths'),
+    ({'$BYTEORD': '1,2,3,4', '$DATATYPE': 'I', '$MODE': 'L', '$PAR': '1', '$TOT': '1',
+      '$P1N': 'A', '$P1B': '12'}, b'\x00\x00', 'not a whole number of bytes'),
+    ({'$BYTEORD': '1,2,3,4', '$DATATYPE': 'F', '$MODE': 'L', '$PAR': '2', '$TOT': '4',
+      '$P1N': 'A', '$P1B': '32', '$P2N': 'B', '$P2B': '32'}, b'\x00' * 8, 'DATA holds 8 bytes'),
+])
+def test_read_refuses_what_it_cannot_read_rather_than_reading_it_wrongly(tmp_path, keywords,
+                                                                        data, match):
+    file = _handmade(tmp_path / 'bad.fcs', keywords, data)
+    with pytest.raises(ValueError, match=match):
+        fcs.fcs_read(str(file))
+
+
+def test_read_rejects_a_file_that_is_not_fcs3(tmp_path):
+    file = _handmade(tmp_path / 'old.fcs', {'$PAR': '1'}, version=b'FCS2.0')
+    with pytest.raises(ValueError, match='is not an FCS 3.x file'):
+        fcs.fcs_read(str(file))
+
+
+def test_read_takes_integer_data_in_either_byte_order(tmp_path):
+    for order, code in (('1,2,3,4', '<u2'), ('4,3,2,1', '>u2')):
+        values = np.array([[7, 9], [11, 13]], dtype=code)
+        keywords = {'$BYTEORD': order, '$DATATYPE': 'I', '$MODE': 'L', '$PAR': '2', '$TOT': '2',
+                    '$P1N': 'A', '$P1B': '16', '$P2N': 'B', '$P2B': '16'}
+        file = _handmade(tmp_path / f'int_{code[0]}.fcs', keywords, values.tobytes())
+        np.testing.assert_array_equal(fcs.fcs_read(str(file)).to_numpy(), values)
+
+
+# --------------------------------------------------------------------------- #
+# fcs_summary()
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def plate(tmp_path):
+    """2 sources x 4 wells of a 3 channel export, 200 events each."""
+    rng = np.random.default_rng(2)
+    for source in ('Plate 1', 'Plate 2'):
+        for well in ('A01', 'A02', 'A03', 'A04'):
+            df = pd.DataFrame({'FSC-A': rng.normal(2.6e6, 1e5, 200).astype('float32'),
+                               'B530-A': (10 ** rng.normal(4.7, 0.2, 200)).astype('float32'),
+                               'Time': np.arange(200, dtype='float32')})
+            fcs.fcs_write(df, str(tmp_path / f'{source}_{well}.fcs'),
+                          keywords={'$WELLID': well, '$SRC': source, '$SMNO': f'Sample{well}'})
+    return tmp_path
+
+
+def test_summary_reduces_a_folder_to_one_row_per_file(plate):
+    out = fcs.fcs_summary(str(plate), show=False)
+    assert len(out) == 8
+    assert set(out['Source']) == {'Plate 1', 'Plate 2'}
+    assert (out['Events'] == 200).all()
+    assert out['WellID'].tolist()[:4] == ['A01', 'A02', 'A03', 'A04']
+
+
+def test_summary_measures_every_channel_but_time_by_default(plate):
+    out = fcs.fcs_summary(str(plate), show=False)
+    assert 'FSC-A median' in out.columns and 'B530-A gMFI' in out.columns
+    assert not [c for c in out.columns if c.startswith('Time ')]
+
+
+def test_summary_takes_the_channels_and_stats_it_is_given(plate):
+    out = fcs.fcs_summary(str(plate), channels=['B530-A'], stats=['gMFI'], show=False)
+    measured = [c for c in out.columns if ' ' in c and c.split(' ')[0].endswith('-A')]
+    assert measured == ['B530-A gMFI']
+
+
+def test_summary_computes_the_statistics_it_claims_to(plate):
+    one = sorted(plate.glob('*.fcs'))[0]
+    events = fcs.fcs_read(str(one))['B530-A'].to_numpy(dtype='float64')
+    row = fcs.fcs_summary([str(one)], channels=['B530-A'], show=False).iloc[0]
+    assert row['B530-A gMFI'] == pytest.approx(10 ** np.log10(events).mean())
+    assert row['B530-A median'] == pytest.approx(np.median(events))
+    assert row['B530-A log SD'] == pytest.approx(np.log10(events).std(ddof=1))
+    assert row['B530-A % nonpositive'] == 0
+
+
+def test_summary_lifts_extra_keywords_and_refuses_a_missing_channel(plate):
+    out = fcs.fcs_summary(str(plate), keywords={'Events declared': '$TOT'}, show=False)
+    assert (out['Events declared'] == '200').all()
+    with pytest.raises(ValueError, match=r"has no channel\(s\) \['PE-A'\]"):
+        fcs.fcs_summary(str(plate), channels=['PE-A'], show=False)
+
+
+def test_summary_says_so_when_it_finds_nothing(tmp_path):
+    with pytest.raises(ValueError, match='No FCS files found'):
+        fcs.fcs_summary(str(tmp_path), show=False)
+
+
+# --------------------------------------------------------------------------- #
+# fcs_glitch()
+# --------------------------------------------------------------------------- #
+def _wells(n=20, **overrides):
+    """n ordinary wells, then one row per override of {WellID: (scatter, events)}."""
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({'WellID': [f'W{i:02d}' for i in range(n)],
+                       'FSC-A median': rng.normal(2.6e6, 3e4, n),
+                       'Events': rng.integers(9000, 11000, n)})
+    extra = pd.DataFrame([{'WellID': well, 'FSC-A median': scatter, 'Events': events}
+                          for well, (scatter, events) in overrides.items()])
+    return pd.concat([df, extra], ignore_index=True)
+
+
+def test_glitch_flags_inflated_scatter_with_a_collapsed_count():
+    out = fcs.fcs_glitch(_wells(glitched=(5.6e6, 30)), show=False)
+    assert out.set_index('WellID').loc['glitched', 'Verdict'] == 'glitch'
+    assert (out[out['WellID'] != 'glitched']['Verdict'] == 'clean').all()
+
+
+@pytest.mark.parametrize('well, scatter, events', [
+    ('big_cells', 5.6e6, 10000),   # scatter inflated, but the well still filled up
+    ('seeded_thin', 2.6e6, 30),    # emptied, but the scatter it did record is ordinary
+])
+def test_glitch_asks_for_both_halves_of_the_signature(well, scatter, events):
+    out = fcs.fcs_glitch(_wells(**{well: (scatter, events)}), show=False)
+    assert out.set_index('WellID').loc[well, 'Verdict'] == 'clean'
+
+
+def test_glitch_will_not_judge_a_well_with_too_few_events():
+    """1 event gives a scatter median of 1 number, which can read high or low by luck."""
+    out = fcs.fcs_glitch(_wells(barely_there=(2.4e6, 1)), show=False).set_index('WellID')
+    assert out.loc['barely_there', 'Verdict'] == 'too few events'
+    assert (out['Verdict'] == 'clean').sum() == 20
+
+
+def test_glitch_reads_its_thresholds_off_each_group_separately():
+    """A scatter ordinary for one group is inflated against a group that runs dimmer."""
+    low = _wells(10, odd=(3.0e6, 20)).assign(Source='low')
+    high = _wells(10).assign(Source='high')
+    high['FSC-A median'] = high['FSC-A median'] * 1.3          # ~3.4e6, so 'odd' fits right in
+    both = pd.concat([low, high], ignore_index=True)
+
+    grouped = fcs.fcs_glitch(both, group='Source', show=False)
+    assert (grouped[grouped['WellID'] == 'odd']['Verdict'] == 'glitch').all()
+    pooled = fcs.fcs_glitch(both, show=False)
+    assert (pooled[pooled['WellID'] == 'odd']['Verdict'] == 'clean').all()
+
+
+def test_glitch_reports_the_margin_it_judged_on():
+    out = fcs.fcs_glitch(_wells(glitched=(5.6e6, 30)), show=False).set_index('WellID')
+    assert out.loc['glitched', 'Scatter z'] > 5
+    assert out.loc['glitched', 'Events ratio'] < 0.01
+    assert abs(out.loc['W00', 'Scatter z']) < 5
+
+
+def test_glitch_leaves_a_group_alone_when_its_scatter_does_not_vary():
+    """A MAD of 0 gives no scale to divide by, so nothing is called against it."""
+    flat = pd.DataFrame({'WellID': list('abcd'), 'FSC-A median': [2.6e6] * 4,
+                         'Events': [10000, 10000, 10000, 20]})
+    out = fcs.fcs_glitch(flat, show=False)
+    assert (out['Scatter z'] == 0).all()
+    assert (out['Verdict'] == 'clean').all()
+
+
+def test_glitch_names_the_columns_it_cannot_find():
+    with pytest.raises(ValueError, match="No 'FSC-A median' column"):
+        fcs.fcs_glitch(pd.DataFrame({'Events': [1, 2]}), show=False)
+
+
+# --------------------------------------------------------------------------- #
+# viewer_manifest()
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def run(tmp_path):
+    """2 specimens of 12 wells, written the way NovoExpress lays a run out."""
+    rng = np.random.default_rng(3)
+    for specimen in ('Plate 1', 'Plate 2'):
+        (tmp_path / specimen).mkdir()
+        for i in range(1, 13):
+            df = pd.DataFrame({'FSC-A': rng.normal(2.6e6, 1e5, 120).astype('float32'),
+                               'B530-A': (10 ** rng.normal(4.7, 0.2, 120)).astype('float32')})
+            fcs.fcs_write(df, str(tmp_path / specimen / f'Sample{i}.fcs'),
+                          keywords={'$SRC': specimen, '$SMNO': f'Sample{i}'})
+    return tmp_path
+
+
+def test_manifest_takes_a_subfolder_for_the_specimen(run):
+    out = fcs.viewer_manifest(str(run), show=False)
+    assert len(out) == 24
+    assert list(out.columns) == ['Specimen', 'Sample', 'File', 'Path']
+    assert set(out['Specimen']) == {'Plate 1', 'Plate 2'}
+    assert out.loc[0, 'Sample'] == 'Sample1'
+
+
+def test_manifest_sorts_samples_in_human_order(run):
+    out = fcs.viewer_manifest(str(run), show=False)
+    plate1 = list(out.loc[out['Specimen'] == 'Plate 1', 'Sample'])
+    assert plate1 == [f'Sample{i}' for i in range(1, 13)]  # not Sample1, Sample10, Sample11
+
+
+def test_manifest_names_the_directory_when_the_files_sit_loose_in_it(run):
+    out = fcs.viewer_manifest(str(run / 'Plate 1'), show=False)
+    assert set(out['Specimen']) == {'Plate 1'}
+    assert len(out) == 12
+
+
+def test_manifest_takes_files_a_glob_and_a_list(run):
+    one = fcs.viewer_manifest(str(run / 'Plate 1' / 'Sample3.fcs'), show=False)
+    assert list(one['Sample']) == ['Sample3'] and list(one['Specimen']) == ['Plate 1']
+    globbed = fcs.viewer_manifest(str(run / 'Plate 2' / 'Sample1*.fcs'), show=False)
+    assert list(globbed['Sample']) == ['Sample1', 'Sample10', 'Sample11', 'Sample12']
+    listed = fcs.viewer_manifest([str(run / 'Plate 1'), str(run / 'Plate 2')], show=False)
+    assert len(listed) == 24
+
+
+def test_manifest_lists_a_file_handed_in_twice_only_once(run):
+    path = str(run / 'Plate 1' / 'Sample3.fcs')
+    assert len(fcs.viewer_manifest([path, path], show=False)) == 1
+
+
+@pytest.mark.parametrize('bad, error', [
+    ('{tmp}/empty', ValueError),            # a directory holding no .fcs file
+    ('{tmp}/Plate 1/Sample99.fcs', FileNotFoundError),
+    ('{tmp}/Plate 1/*.nope', ValueError),
+])
+def test_manifest_says_so_when_it_finds_nothing(run, bad, error):
+    (run / 'empty').mkdir()
+    with pytest.raises(error):
+        fcs.viewer_manifest(bad.format(tmp=run), show=False)
+
+
+# --------------------------------------------------------------------------- #
+# viewer_gates()
+# --------------------------------------------------------------------------- #
+def _gate_file(path, payload):
+    path.write_text(json.dumps(payload))
+    return str(path)
+
+
+def test_gates_read_one_object_and_a_list_from_the_same_file(tmp_path):
+    one = _gate_file(tmp_path / 'solo.json', {'P1': {'pts': [[0, 0]]}})
+    assert [g['name'] for g in fcs.viewer_gates(one)] == ['solo']
+    pair = _gate_file(tmp_path / 'pair.json', [{'name': 'normal'}, {'name': 'bubble'}])
+    assert [g['name'] for g in fcs.viewer_gates(pair)] == ['normal', 'bubble']
+
+
+def test_gates_read_several_files_in_the_order_given(tmp_path):
+    a = _gate_file(tmp_path / 'a.json', {'name': 'first'})
+    b = _gate_file(tmp_path / 'b.json', {'name': 'second'})
+    assert [g['name'] for g in fcs.viewer_gates([a, b])] == ['first', 'second']
+    assert fcs.viewer_gates([a, b])[0]['file'] == os.path.abspath(a)
+
+
+def test_gates_name_an_unnamed_gate_for_its_file_and_position(tmp_path):
+    pair = _gate_file(tmp_path / 'run.json', [{}, {}])
+    assert [g['name'] for g in fcs.viewer_gates(pair)] == ['run 1', 'run 2']
+
+
+def test_gates_without_a_file_are_no_gates():
+    assert fcs.viewer_gates() == [] and fcs.viewer_gates([]) == []
+
+
+def test_gates_refuse_what_is_not_a_gate(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fcs.viewer_gates(str(tmp_path / 'missing.json'))
+    bad = _gate_file(tmp_path / 'bad.json', ['not a gate'])
+    with pytest.raises(ValueError, match='not a gate object'):
+        fcs.viewer_gates(bad)
+
+
+# --------------------------------------------------------------------------- #
+# nct_gates() and nct_to_gate()
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def stained(tmp_path):
+    """One well carrying the $PnS stains a NovoCyte export writes, which a .nct is read against."""
+    rng = np.random.default_rng(7)
+    df = pd.DataFrame({'FSC-H': rng.normal(3.5e6, 3e5, 40).astype('float32'),
+                       'SSC-H': rng.normal(6e5, 5e4, 40).astype('float32'),
+                       'FSC-A': rng.normal(2.6e6, 2e5, 40).astype('float32'),
+                       'R660-H': (10 ** rng.normal(3.5, 0.2, 40)).astype('float32'),
+                       'B530-A': (10 ** rng.normal(4.7, 0.2, 40)).astype('float32'),
+                       'Y586-A': (10 ** rng.normal(4.2, 0.2, 40)).astype('float32'),
+                       'Y615-A': (10 ** rng.normal(4.0, 0.2, 40)).astype('float32')})
+    file = tmp_path / 'stained.fcs'
+    fcs.fcs_write(df, str(file), originals={'R660-H': 'APC-H', 'B530-A': 'FITC-A',
+                                            'Y586-A': 'PE-A', 'Y615-A': 'PE-Texas Red-A'})
+    return str(file)
+
+
+@pytest.fixture
+def template(tmp_path, novo_template):
+    return novo_template(tmp_path / 'normal.nct', TEMPLATE_GATES)
+
+
+def test_nct_lists_every_gate_with_the_plot_it_is_drawn_on(template):
+    out = fcs.nct_gates(template, show=False)
+    assert list(out['Name']) == ['P1', 'Singlet', 'Doublet', 'APC- (Singlet)', 'EGFP+', 'mCherry+']
+    assert list(out['Label']) == ['P1', 'P2', 'P4', 'P3', 'M6', 'M7']
+    assert list(out['Parent']) == ['All', 'P1', 'P1', 'Singlet', 'APC- (Singlet)', 'APC- (Singlet)']
+
+
+def test_nct_reads_each_plot_its_channels_stains_and_scales(template):
+    out = fcs.nct_gates(template, show=False).set_index('Name')
+    p3 = out.loc['APC- (Singlet)']
+    assert (p3['X'], p3['Y']) == ('FSC-H', 'RL1-H')
+    assert (p3['X dye'], p3['Y dye']) == ('FSC', 'APC')
+    assert (p3['X scale'], p3['Y scale']) == ('linear', 'logicle')
+    assert out.loc['EGFP+', 'X scale'] == 'log'
+
+
+def test_nct_gives_a_polygon_its_vertices_and_a_marker_its_lower_bound(template):
+    out = fcs.nct_gates(template, show=False).set_index('Name')
+    assert out.loc['P1', 'Points'] == [[1e6, 1e5], [6e6, 1e5], [6e6, 2e6], [1e6, 2e6]]
+    assert out.loc['P1', 'Range'] is None
+    assert out.loc['EGFP+', 'Points'] is None
+    assert out.loc['EGFP+', 'Range'][0] == pytest.approx(25000.0)
+
+
+def test_nct_leaves_out_the_population_that_draws_nothing(template):
+    assert 'All' not in set(fcs.nct_gates(template, show=False)['Name'])
+
+
+def test_nct_prints_a_line_per_gate(template, capsys):
+    fcs.nct_gates(template)
+    printed = capsys.readouterr().out
+    assert '6 gate(s) in normal.nct' in printed
+    assert ('APC- (Singlet) [P3] of Singlet: FSC-H x RL1-H (linear, logicle), '
+            '4 point(s)') in printed
+    assert 'EGFP+ [M6] of APC- (Singlet): BL1-A x Count (log, linear), 25,000 and up' in printed
+
+
+def test_nct_to_gate_names_the_detector_each_channel_is(template, stained):
+    gate = fcs.nct_to_gate(template, stained)
+    assert gate['channels'] == {'time': 'Time', 'fsc_a': 'FSC-H', 'ssc_a': 'SSC-H',
+                                'fsc_h': 'FSC-A', 'apc_h': 'R660-H', 'b530': 'B530-A',
+                                'y615': 'Y586-A'}
+
+
+def test_nct_to_gate_takes_the_three_gates_novoexpress_labels_p1_p2_and_p3(template, stained):
+    gate = fcs.nct_to_gate(template, stained)
+    assert gate['nct']['gates'] == {'P1': 'P1 [P1]', 'P2': 'Singlet [P2]',
+                                    'P3': 'APC- (Singlet) [P3]'}
+    assert gate['P2']['pts'] == [[1e6, 5e5], [6e6, 4e6], [6e6, 6e6], [1e6, 1.5e6]]
+    assert gate['nct']['scales']['P3'] == ['linear', 'logicle']   # the viewer draws log10 instead
+
+
+def test_nct_to_gate_takes_the_markers_lower_bounds_as_the_thresholds(template, stained):
+    thresholds = fcs.nct_to_gate(template, stained)['thresholds_raw']
+    assert thresholds['b530'] == pytest.approx(25000.0)
+    assert thresholds['y615'] == pytest.approx(21000.0)
+
+
+def test_nct_to_gate_names_the_gate_for_its_file_or_for_what_it_is_told(template, stained):
+    assert fcs.nct_to_gate(template, stained)['name'] == 'normal'
+    assert fcs.nct_to_gate(template, stained, name='bubble')['name'] == 'bubble'
+
+
+def test_nct_to_gate_walks_the_hierarchy_when_the_plots_are_named_otherwise(tmp_path,
+                                                                           novo_template, stained):
+    renamed = [dict(g, label=f"Plot{i}") for i, g in enumerate(TEMPLATE_GATES)]
+    path = novo_template(tmp_path / 'other.nct', renamed)
+    gate = fcs.nct_to_gate(path, stained)
+    assert gate['nct']['gates'] == {'P1': 'P1 [Plot0]', 'P2': 'Singlet [Plot1]',
+                                    'P3': 'APC- (Singlet) [Plot3]'}
+
+
+def test_nct_to_gate_refuses_a_template_without_three_polygons(tmp_path, novo_template, stained):
+    path = novo_template(tmp_path / 'thin.nct', TEMPLATE_GATES[:2])
+    with pytest.raises(ValueError, match='2 polygon gate'):
+        fcs.nct_to_gate(path, stained)
+
+
+def test_nct_to_gate_says_so_when_the_sample_carries_no_such_stain(template, tmp_path):
+    df = pd.DataFrame({'FSC-H': np.ones(5, 'float32'), 'SSC-H': np.ones(5, 'float32'),
+                       'FSC-A': np.ones(5, 'float32'), 'B530-A': np.ones(5, 'float32')})
+    plain = tmp_path / 'unstained.fcs'
+    fcs.fcs_write(df, str(plain), originals={'B530-A': 'FITC-A'})
+    with pytest.raises(ValueError, match="no channel of unstained.fcs is stained 'APC-H'"):
+        fcs.nct_to_gate(template, str(plain))
+
+
+def test_gates_read_a_template_beside_a_json_file(template, stained, tmp_path):
+    other = _gate_file(tmp_path / 'saved.json', {'name': 'saved'})
+    out = fcs.viewer_gates([template, other], sample=stained)
+    assert [g['name'] for g in out] == ['normal', 'saved']
+    assert out[0]['channels']['apc_h'] == 'R660-H'
+    assert out[0]['file'] == os.path.abspath(template)
+
+
+def test_gates_ask_for_a_sample_before_reading_a_template(template):
+    with pytest.raises(ValueError, match='needs a sample of the run'):
+        fcs.viewer_gates(template)
+
+
+# --------------------------------------------------------------------------- #
+# viewer_assign()
+# --------------------------------------------------------------------------- #
+def _manifest(specimens=2, samples=3):
+    return pd.DataFrame([{'Specimen': f'Plate {s + 1}', 'Sample': f'Sample{i + 1}',
+                          'File': f'Sample{i + 1}.fcs', 'Path': f'/run/Plate {s + 1}/Sample{i + 1}.fcs'}
+                         for s in range(specimens) for i in range(samples)])
+
+
+@pytest.mark.parametrize('gates', [[], [{'name': 'only'}]])
+def test_assign_gives_one_gate_to_everything_whatever_the_mapping_says(gates):
+    out = fcs.viewer_assign(_manifest(), gates, mapping='per_sample', show=False)
+    assert set(out['Gate']) == {0 if gates else -1}
+
+
+def test_assign_sends_the_flagged_wells_to_the_second_gate():
+    manifest = _manifest(specimens=1, samples=4)
+    verdicts = dict(zip(manifest['Path'], ['clean', 'glitch', 'clean', 'too few events']))
+    out = fcs.viewer_assign(manifest, [{'name': 'normal'}, {'name': 'bubble'}],
+                            mapping='normal_bubble', verdicts=verdicts, show=False)
+    assert list(out['Gate']) == [0, 1, 0, 1]  # anything but 'clean' is gated as a bubble
+    assert list(out['Verdict']) == ['clean', 'glitch', 'clean', 'too few events']
+
+
+def test_assign_asks_for_a_verdict_per_sample():
+    with pytest.raises(ValueError, match='fcs_glitch'):
+        fcs.viewer_assign(_manifest(), [{'name': 'a'}, {'name': 'b'}],
+                          mapping='normal_bubble', verdicts={}, show=False)
+
+
+def test_assign_walks_the_list_over_the_specimens_and_starts_over():
+    out = fcs.viewer_assign(_manifest(specimens=3, samples=2), [{'name': 'a'}, {'name': 'b'}],
+                            mapping='per_specimen', show=False)
+    assert list(out['Gate']) == [0, 0, 1, 1, 0, 0]
+
+
+def test_assign_walks_the_list_over_the_samples_within_each_specimen():
+    out = fcs.viewer_assign(_manifest(specimens=2, samples=3), [{'name': 'a'}, {'name': 'b'}],
+                            mapping='per_sample', show=False)
+    assert list(out['Gate']) == [0, 1, 0, 0, 1, 0]  # the count starts over at the next specimen
+
+
+def test_assign_refuses_a_mapping_it_does_not_know():
+    with pytest.raises(ValueError, match='Unknown gate mapping'):
+        fcs.viewer_assign(_manifest(), [{'name': 'a'}, {'name': 'b'}], mapping='per_plate')
+
+
+def test_assign_takes_an_empty_run():
+    out = fcs.viewer_assign(fcs.viewer_manifest([], show=False), [{'name': 'a'}], show=False)
+    assert len(out) == 0 and 'Gate' in out.columns
+
+
+# --------------------------------------------------------------------------- #
+# viewer_html() and the server it is served by
+# --------------------------------------------------------------------------- #
+def test_viewer_page_is_bundled_and_draws_the_seven_panels():
+    page = open(fcs.viewer_html()).read()
+    assert page.startswith('<!DOCTYPE html>')
+    for key in ("key: 'time'", "key: 'p1'", "key: 'p2'", "key: 'p3'",
+                "key: 'quad'", "key: 'hb'", "key: 'hy'"):
+        assert key in page
+
+
+@pytest.fixture
+def served(tmp_path, run):
+    """the viewer's server, on a port the operating system picks, in its own thread."""
+    manifest = fcs.viewer_assign(fcs.viewer_manifest(str(run), show=False),
+                                 [{'name': 'only'}], show=False)
+    session = {'gates': [{'name': 'only'}], 'mapping': 'per_specimen', 'out': str(tmp_path),
+               'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
+                            'file': row['File'], 'gate': 0, 'verdict': None}
+                           for i, (_, row) in enumerate(manifest.iterrows())]}
+    handler = fcs._viewer_handler(session, list(manifest['Path']), b'<!DOCTYPE html>page',
+                                  str(tmp_path), show=False)
+    httpd = socketserver.ThreadingTCPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f'http://127.0.0.1:{httpd.server_address[1]}', tmp_path, manifest
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def _get(url):
+    with urllib.request.urlopen(url) as res:
+        return res.status, res.read()
+
+
+def test_server_hands_out_the_page_the_run_and_the_files(served):
+    url, _, manifest = served
+    assert _get(url + '/')[1] == b'<!DOCTYPE html>page'
+    session = json.loads(_get(url + '/session.json')[1])
+    assert len(session['samples']) == len(manifest)
+    assert session['samples'][0]['specimen'] == 'Plate 1'
+    sample = _get(url + '/fcs/0')[1]
+    assert sample[:6] == b'FCS3.1'
+    assert len(sample) == os.path.getsize(manifest.loc[0, 'Path'])
+
+
+@pytest.mark.parametrize('route', ['/fcs/9999', '/fcs/../secret', '/anything-else'])
+def test_server_serves_nothing_but_the_run_it_was_given(served, route):
+    url, _, _ = served
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _get(url + route)
+    assert err.value.code == 404
+
+
+def _post(url, body, kind='application/json'):
+    request = urllib.request.Request(url, data=body, headers={'Content-Type': kind},
+                                     method='POST')
+    with urllib.request.urlopen(request) as res:
+        return res.status, json.loads(res.read())
+
+
+def test_server_writes_the_gates_and_the_results_the_page_saves(served):
+    url, out, _ = served
+    status, body = _post(url + '/gates?name=gates.json', b'{"name": "only"}')
+    assert status == 200 and body['path'] == str(out / 'gates.json')
+    assert json.loads((out / 'gates.json').read_text())['name'] == 'only'
+    _post(url + '/results?name=results.csv', b'Sample,Events\nSample1,120\n', 'text/csv')
+    assert (out / 'results.csv').read_text().startswith('Sample,Events')
+
+
+def test_server_keeps_a_saved_file_inside_the_folder_it_was_given(served):
+    url, out, _ = served
+    _, body = _post(url + '/gates?name=' + urllib.parse.quote('../../escaped.json'), b'{}')
+    assert body['path'] == str(out / 'escaped.json')
+    assert (out / 'escaped.json').is_file()
+
+
+def test_server_refuses_a_gates_file_that_is_not_json(served):
+    url, out, _ = served
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(url + '/gates?name=bad.json', b'not json at all')
+    assert err.value.code == 400
+    assert not (out / 'bad.json').exists()

@@ -10,8 +10,22 @@ Usage:
 - ncf_events(): retrieve one sample's event matrix from a NovoCyte .ncf file as a dataframe
 
 [FCS file generation]
+- fcs_read(): read an FCS 3.0/3.1 list-mode file into an event dataframe
 - fcs_write(): write an event dataframe to an FCS 3.1 file
 - ncf_to_fcs(): convert every sample holding data in a NovoCyte .ncf file to FCS 3.1 files
+
+[Flow cytometry QC]
+- fcs_summary(): summarize a set of FCS files into 1 row per file
+- fcs_glitch(): flag the wells of a run whose FSC/SSC trigger glitched
+
+[Flow cytometry viewer]
+- viewer(): open the gating viewer on a sample, a plate, or a whole run
+- viewer_manifest(): list the FCS files of a run as 1 row per sample
+- viewer_gates(): read gate file(s) into the list of gates the viewer applies
+- nct_gates(): list the gates a NovoExpress .nct template draws
+- nct_to_gate(): turn a NovoExpress .nct template into 1 gate the viewer opens with
+- viewer_assign(): pick the gate every sample of a run opens with
+- viewer_html(): path to the gating viewer page bundled with edms
 
 [Flow cytometry plots]
 - offset_summary(): draw a half-offset distribution of a flow channel beside its summary statistic,
@@ -31,17 +45,27 @@ Operator's Guide (Table 20); the original name is kept in $PnS.
 '''
 # Import packages
 import array
+import glob
+import http.server as server
+import json
 import math
 import os
 import re
+import socketserver
 import sqlite3
 import sys
+import threading
+import urllib.parse
+import webbrowser
+from importlib import resources
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from . import nrbf
 from ..gen import io
 from ..gen import plot as p
+from ..gen import tidy
 
 # Detector renaming: BL1 -> B530 (488 nm, 530/30; FITC/GFP),
 #                    YL2 -> Y615 (561 nm, 615/20; PE-Texas Red/mCherry)
@@ -146,6 +170,110 @@ def _rename_channel(name: str, mapping: dict) -> str:
     return name
 
 # FCS file generation
+def fcs_read(file: str, channels: list=None) -> pd.DataFrame:
+    ''' 
+    fcs_read(): read an FCS 3.0/3.1 list-mode file into an event dataframe
+
+    Parameters:
+    file (str): input file path (.fcs)
+    channels (list, optional): channel names to keep, in the order given (Default: None; all of them)
+
+    Dependencies: array, os, sys, numpy, & pandas
+
+    Note: the TEXT keywords land in df.attrs['keywords'] and the $PnS detector names, where the
+          file carries them, in df.attrs['originals'] as fcs_write() expects them back.
+    '''
+    kv, data_start, data_end = _fcs_text(file)
+    with open(file, 'rb') as handle:
+        if kv.get('$MODE', 'L') != 'L':
+            raise ValueError(f"{os.path.basename(file)}: $MODE {kv.get('$MODE')!r} is not list mode")
+
+        par, tot = int(kv['$PAR']), int(kv['$TOT'])
+        names = [kv.get(f'$P{i}N', f'P{i}') for i in range(1, par + 1)]
+        dtype = _fcs_dtype(kv, par, os.path.basename(file))
+
+        handle.seek(data_start)
+        raw = handle.read(data_end - data_start + 1)
+
+    want = tot * par * dtype.itemsize
+    if len(raw) < want:
+        raise ValueError(f'{os.path.basename(file)}: DATA holds {len(raw)} bytes, '
+                         f'expected {want} for {tot} events x {par} parameters')
+    events = np.frombuffer(raw[:want], dtype=dtype).reshape(tot, par)
+
+    df = pd.DataFrame(events, columns=names, copy=True)
+    df.attrs['keywords'] = kv
+    df.attrs['originals'] = {names[i - 1]: kv[f'$P{i}S'] for i in range(1, par + 1)
+                             if kv.get(f'$P{i}S') and kv[f'$P{i}S'] != names[i - 1]}
+    if channels is not None:
+        missing = [c for c in channels if c not in df.columns]
+        if missing:
+            raise ValueError(f'{os.path.basename(file)} has no channel(s) {missing}; '
+                             f'it holds {list(df.columns)}')
+        attrs = df.attrs
+        df = df[list(channels)]
+        df.attrs = attrs
+    return df
+
+def _fcs_text(file: str) -> tuple:
+    '''
+    _fcs_text(): read 1 FCS file's TEXT keywords, leaving its DATA segment on disk
+
+    Parameters:
+    file (str): input file path (.fcs)
+
+    Dependencies: os
+
+    Note: returns (keywords, DATA start, DATA end). Offsets past 8 digits are written as 0
+          in HEADER, so those come from $BEGINDATA/$ENDDATA instead.
+    '''
+    with open(file, 'rb') as handle:
+        header = handle.read(58)
+        if not header.startswith(b'FCS3'):
+            raise ValueError(f'{os.path.basename(file)} is not an FCS 3.x file')
+        text_start, text_end, data_start, data_end = (int(header[i:i + 8]) for i in (10, 18, 26, 34))
+        handle.seek(text_start)
+        text = handle.read(text_end - text_start + 1).decode('latin1')
+
+    delim = text[0]
+    fields = text[1:].split(delim)
+    kv = dict(zip(fields[0::2], fields[1::2]))
+    if data_start == 0:
+        data_start, data_end = int(kv['$BEGINDATA']), int(kv['$ENDDATA'])
+    return kv, data_start, data_end
+
+def _fcs_dtype(kv: dict, par: int, name: str) -> np.dtype:
+    ''' 
+    _fcs_dtype(): resolve the numpy dtype one FCS file's DATA segment is stored in
+
+    Parameters:
+    kv (dict): the file's TEXT keywords
+    par (int): # of parameters
+    name (str): file name, for error messages
+
+    Dependencies: numpy
+
+    Note: FCS allows a different $PnB per parameter, which numpy cannot read as one matrix;
+          a file that uses it is refused rather than read wrongly.
+    '''
+    order = '<' if kv.get('$BYTEORD', '1,2,3,4').startswith('1') else '>'
+    widths = {kv.get(f'$P{i}B') for i in range(1, par + 1)}
+    if len(widths) != 1:
+        raise ValueError(f'{name}: mixed $PnB widths {sorted(widths)} are not supported')
+    bits = widths.pop()
+
+    datatype = kv.get('$DATATYPE', 'F').upper()
+    if datatype in ('F', 'D'):
+        expected = {'F': '32', 'D': '64'}[datatype]
+        if bits not in (expected, None):
+            raise ValueError(f'{name}: $DATATYPE {datatype} with $PnB {bits}, expected {expected}')
+        return np.dtype(order + ('f4' if datatype == 'F' else 'f8'))
+    if datatype == 'I':
+        if bits not in ('8', '16', '32', '64'):
+            raise ValueError(f'{name}: $DATATYPE I with $PnB {bits} is not a whole number of bytes')
+        return np.dtype(order + 'u' + str(int(bits) // 8))
+    raise ValueError(f'{name}: $DATATYPE {datatype!r} is not supported (F, D & I are)')
+
 def fcs_write(df: pd.DataFrame, file: str, keywords: dict=None, originals: dict=None):
     ''' 
     fcs_write(): write an event dataframe to an FCS 3.1 file
@@ -323,6 +451,666 @@ def _slug(text) -> str:
     Dependencies: re
     '''
     return re.sub(r'[^A-Za-z0-9._-]+', '_', str(text or '').strip()).strip('_') or 'sample'
+
+# Flow cytometry QC
+# Channel statistics fcs_summary() measures, as {suffix: function over 1 channel's events}
+def _chan_gmfi(v: np.ndarray) -> float:
+    pos = v[v > 0]
+    return float(10 ** np.log10(pos).mean()) if pos.size else np.nan
+
+def _chan_log_sd(v: np.ndarray) -> float:
+    pos = v[v > 0]
+    return float(np.log10(pos).std(ddof=1)) if pos.size > 1 else np.nan
+
+CHAN_STATS = {'gMFI': _chan_gmfi,
+              'median': lambda v: float(np.median(v)) if v.size else np.nan,
+              'log SD': _chan_log_sd,
+              '% nonpositive': lambda v: float(100 * (v <= 0).mean()) if v.size else np.nan}
+
+# TEXT keywords fcs_summary() lifts into columns, as {column: keyword}
+SUMMARY_KEYWORDS = {'WellID': '$WELLID', 'SampleName': '$SMNO', 'Source': '$SRC',
+                    'Date': '$DATE', 'BTIM': '$BTIM', 'ETIM': '$ETIM', 'Volume': '$VOL'}
+
+def fcs_summary(files, channels: list=None, stats: list=None, keywords: dict=None,
+                show: bool=True) -> pd.DataFrame:
+    ''' 
+    fcs_summary(): summarize a set of FCS files into 1 row per file
+
+    Parameters:
+    files (str | list): directory holding .fcs files (searched recursively), glob pattern,
+                        or list of file paths
+    channels (list, optional): channels to measure (Default: None; every channel but Time)
+    stats (list, optional): CHAN_STATS keys to measure per channel
+                            (Default: None; all of them, i.e., gMFI, median, log SD & % nonpositive)
+    keywords (dict, optional): further {column: TEXT keyword} to lift into columns, added to
+                               SUMMARY_KEYWORDS (Default: None)
+    show (bool, optional): print a line per file read (Default: True)
+
+    Dependencies: glob, os, numpy, pandas, & fcs_read()
+
+    Note: an FCS file exported from a gating program holds only the events inside the gate, so
+          'Events' counts the gated population rather than everything the cytometer recorded.
+    '''
+    if isinstance(files, str):
+        paths = (sorted(glob.glob(os.path.join(files, '**', '*.fcs'), recursive=True))
+                 if os.path.isdir(files) else sorted(glob.glob(files)))
+    else:
+        paths = list(files)
+    if not paths:
+        raise ValueError(f'No FCS files found in {files!r}')
+
+    stats = list(CHAN_STATS) if stats is None else list(stats)
+    unknown = [s for s in stats if s not in CHAN_STATS]
+    if unknown:
+        raise ValueError(f'Unknown stat(s) {unknown}; CHAN_STATS holds {list(CHAN_STATS)}')
+    lift = {**SUMMARY_KEYWORDS, **(keywords or {})}
+
+    rows = []
+    for path in paths:
+        df = fcs_read(path)
+        kv = df.attrs['keywords']
+        cols = [c for c in df.columns if c != 'Time'] if channels is None else list(channels)
+        missing = [c for c in cols if c not in df.columns]
+        if missing:
+            raise ValueError(f'{os.path.basename(path)} has no channel(s) {missing}')
+
+        row = {'File': path, **{col: kv.get(key) for col, key in lift.items()},
+               'Events': len(df)}
+        for chan in cols:
+            values = df[chan].to_numpy(dtype='float64')
+            for stat in stats:
+                row[f'{chan} {stat}'] = CHAN_STATS[stat](values)
+        rows.append(row)
+        if show:
+            print(f'  read {os.path.basename(path)}  {len(df)} events x {len(cols)} channel(s)')
+
+    out = pd.DataFrame(rows)
+    if show:
+        print(f'{len(out)} file(s) summarized')
+    return out
+
+def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str='Events',
+               group: str | list=None, mad_k: float=5, events_frac: float=0.5,
+               min_events: int=10, show: bool=True) -> pd.DataFrame:
+    ''' 
+    fcs_glitch(): flag the wells of a run whose FSC/SSC trigger glitched
+
+    Parameters:
+    df (dataframe | str): 1 row per well (or file path), as fcs_summary() returns
+    scatter (str, optional): scatter channel statistic column (Default: 'FSC-A median')
+    events (str, optional): event count column (Default: 'Events')
+    group (str | list, optional): column(s) whose wells are judged against each other
+                                  (Default: None; the whole table is 1 group)
+    mad_k (float, optional): how many robust SDs above its group's scatter a well sits before it
+                             counts as inflated (Default: 5)
+    events_frac (float, optional): the fraction of its group's median event count a well must fall
+                                   under to count as emptied (Default: 0.5)
+    min_events (int, optional): fewest events a well needs before its scatter statistic means
+                                anything; under it the well is judged pd.NA (Default: 10)
+    show (bool, optional): print the flagged & unjudged wells (Default: True)
+
+    Dependencies: numpy, pandas, & io
+
+    Note: when the trigger glitches, every event records a huge scatter pulse, so a scatter gate
+          still admits some of them while a doublet gate throws out nearly everything, and the few
+          events that survive are coincidences that read about twice as bright. The two halves of
+          that signature are what this flags, and it asks for both: a well of genuinely larger
+          cells keeps its event count, and a well that was simply seeded thin keeps its scatter.
+          A well that is empty for any other reason is therefore not flagged; check 'Events' for
+          those. The thresholds are read off each group rather than set in instrument units, so
+          every group needs enough good wells to speak for it.
+
+          'Verdict' reads 'glitch', 'clean', or 'too few events' for a well under min_events,
+          whose scatter statistic rests on too few events to read either way. Only the first is
+          a diagnosis, but neither of the other two is usable, so keep what the run can stand
+          behind: df[df['Verdict'] == 'clean'].
+    '''
+    df = io.get(pt=df) if isinstance(df, str) else df.copy()
+    for col in (scatter, events):
+        if col not in df.columns:
+            raise ValueError(f'No {col!r} column; the table holds {list(df.columns)}')
+
+    keys = [group] if isinstance(group, str) else list(group or [])
+    parts = ([part for _, part in df.groupby(keys, observed=True, dropna=False)] if keys
+             else [df])
+
+    df['Scatter z'] = np.nan
+    df['Events ratio'] = np.nan
+    for part in parts:
+        logs = np.log10(part[scatter].where(part[scatter] > 0))
+        centre = logs.median()
+        scale = 1.4826 * (logs - centre).abs().median() # MAD, to a normal SD
+        df.loc[part.index, 'Scatter z'] = (logs - centre) / scale if scale > 0 else 0.0
+        median_events = part[events].median()
+        df.loc[part.index, 'Events ratio'] = (part[events] / median_events
+                                              if median_events > 0 else np.nan)
+
+    glitched = (df['Scatter z'] > mad_k) & (df['Events ratio'] < events_frac)
+    df['Verdict'] = np.where(df[events] < min_events, 'too few events',
+                             np.where(glitched, 'glitch', 'clean'))
+
+    if show:
+        def name(row):
+            return row.get('WellID') or row.get('SampleName') or row.get('File')
+        flagged = df[df['Verdict'] == 'glitch']
+        print(f'{len(flagged)} of {len(df)} well(s) flagged as an FSC/SSC trigger glitch')
+        for _, row in flagged.iterrows():
+            print(f"  {name(row)}: scatter z = {row['Scatter z']:.1f}, "
+                  f"{100 * row['Events ratio']:.1f}% of its group's events")
+        unjudged = df[df['Verdict'] == 'too few events']
+        if len(unjudged):
+            print(f'{len(unjudged)} well(s) under {min_events} events, too few to judge either way')
+            for _, row in unjudged.iterrows():
+                print(f"  {name(row)}: {int(row[events])} event(s)")
+    return df
+
+# Flow cytometry viewer
+# How a list of gates is spread over the samples of a run
+GATE_MAPPINGS = ('normal_bubble', 'per_specimen', 'per_sample')
+
+# How a NovoExpress plot axis is scaled, by NovoCyte.ExpClass.Transform
+NCT_TRANSFORMS = {1: 'linear', 2: 'log', 3: 'logicle'}
+
+# Which of the viewer's 2 readout thresholds a .nct marker feeds, by what the marker is named
+NCT_MARKERS = {'b530': ('EGFP', 'GFP', 'FITC', 'AF488', 'Alexa Fluor 488'),
+               'y615': ('mCherry', 'RFP', 'DsRed', 'PE-Texas Red', 'PE')}
+
+def nct_gates(file: str, show: bool=True) -> pd.DataFrame:
+    '''
+    nct_gates(): list the gates a NovoExpress .nct template draws
+
+    Parameters:
+    file (str): input file path (.nct)
+    show (bool, optional): print 1 line per gate (Default: True)
+
+    Dependencies: os, pandas, & nrbf
+
+    Note: 1 row per gate, in the order the template holds them, with the plot it is drawn on:
+          Name & Label as NovoExpress shows them ('APC- (Singlet)' drawn on plot 'P3'), Parent
+          the population it cuts, X & Y the channels of its plot as NovoExpress names them
+          (BL1-A, RL1-H), Dye the stain each of those carries, Scale their transforms, and
+          Points the polygon's vertices in channel units (a marker gets Range instead).
+    '''
+    stream = nrbf.read(file)
+    objs = stream.objects
+    dyes = {}
+    for obj in objs.values():
+        if isinstance(obj, dict) and obj.get('__class__') == 'NovoCyte.ExpClass.FLChannel':
+            cid = nrbf.resolve(obj['members']['_id'], objs, depth=3)
+            dye = nrbf.resolve(obj['members']['_dye'], objs)
+            if dye and isinstance(cid, dict):
+                dyes.setdefault(cid.get('value__'), dye)
+
+    rows = []
+    for oid, obj in objs.items():
+        if not (isinstance(obj, dict) and obj.get('__class__') == 'NovoCyte.ExpClass.Gate'):
+            continue
+        gate = obj['members']
+        draw_ref = gate.get('_drawObject')
+        if not (isinstance(draw_ref, dict) and '__ref__' in draw_ref):
+            continue                                        # the root 'All' population draws nothing
+        draw = objs[draw_ref['__ref__']]
+        shape = draw['__class__'].rsplit('.', 1)[-1]
+        members = draw['members']
+        plot = objs[members['DrawObject+_plot']['__ref__']]['members']
+        parent = plot.get('_gate')
+        x, y = (_nct_axis(objs, plot[side], dyes) for side in ('_axisX', '_axisY'))
+        row = {'Name': nrbf.resolve(gate['_name'], objs),
+               'Label': nrbf.resolve(members['DrawObject+name'], objs), 'Shape': shape,
+               'Parent': (nrbf.resolve(objs[parent['__ref__']]['members']['_name'], objs)
+                          if isinstance(parent, dict) and '__ref__' in parent else None),
+               'X': x['param'], 'Y': y['param'], 'X dye': x['dye'], 'Y dye': y['dye'],
+               'X scale': x['scale'], 'Y scale': y['scale'],
+               'Points': _nct_points(objs, members.get('_pointArray')), 'Range': None, 'id': oid}
+        if row['Points'] is None and 'DrawLine+_startDataPoint' in members:
+            start = nrbf.resolve(members['DrawLine+_startDataPoint'], objs, depth=3)
+            end = nrbf.resolve(members['DrawLine+_endDataPoint'], objs, depth=3)
+            if isinstance(start, dict) and isinstance(end, dict):
+                row['Range'] = [start.get('x'), end.get('x')]
+        rows.append(row)
+
+    out = pd.DataFrame(rows, columns=['Name', 'Label', 'Shape', 'Parent', 'X', 'Y', 'X dye',
+                                      'Y dye', 'X scale', 'Y scale', 'Points', 'Range', 'id'])
+    if show:
+        print(f'{len(out)} gate(s) in {os.path.basename(file)}')
+        for _, row in out.iterrows():
+            drawn = (f'{len(row["Points"])} point(s)' if row['Points']
+                     else f'{row["Range"][0]:,.0f} and up' if row['Range'] else row['Shape'])
+            print(f'  {row["Name"]} [{row["Label"]}] of {row["Parent"]}: '
+                  f'{row["X"]} x {row["Y"]} ({row["X scale"]}, {row["Y scale"]}), {drawn}')
+    return out
+
+def _nct_axis(objs: dict, ref, dyes: dict) -> dict:
+    '''
+    _nct_axis(): the channel, stain and scale of 1 NovoExpress plot axis
+
+    Parameters:
+    objs (dict): the template's object table
+    ref: the NovoCyte.ExpClass.PlotAxis reference to read
+    dyes (dict): {FLChannelID: stain} the template was set up with
+
+    Dependencies: nrbf
+    '''
+    if not (isinstance(ref, dict) and '__ref__' in ref):
+        return {'param': None, 'dye': None, 'scale': None}
+    axis = objs[ref['__ref__']]['members']
+    par = axis.get('_parameter')
+    if not (isinstance(par, dict) and '__ref__' in par):
+        return {'param': None, 'dye': None, 'scale': None}
+    par = objs[par['__ref__']]['members']
+    cid = nrbf.resolve(par['_flChannelID'], objs, depth=3)
+    transform = nrbf.resolve(axis['_transform'], objs, depth=3)
+    return {'param': nrbf.resolve(par['_name'], objs),
+            'dye': dyes.get(cid.get('value__') if isinstance(cid, dict) else None),
+            'scale': NCT_TRANSFORMS.get(transform.get('value__') if isinstance(transform, dict)
+                                        else None)}
+
+def _nct_points(objs: dict, ref) -> list:
+    '''
+    _nct_points(): the vertices of 1 NovoExpress polygon, in channel units
+
+    Parameters:
+    objs (dict): the template's object table
+    ref: the List<PointF> reference to read
+
+    Dependencies: nrbf
+    '''
+    if not (isinstance(ref, dict) and '__ref__' in ref):
+        return None
+    held = objs[ref['__ref__']]['members']
+    items = nrbf.resolve(held['_items'], objs, depth=4)[:held['_size']]
+    return [[p['x'], p['y']] for p in items if isinstance(p, dict) and 'x' in p]
+
+def nct_to_gate(file: str, sample: str, name: str=None) -> dict:
+    '''
+    nct_to_gate(): turn a NovoExpress .nct template into 1 gate the viewer opens with
+
+    Parameters:
+    file (str): input file path (.nct)
+    sample (str): path to 1 .fcs file of the run, whose $PnS stains say which detector
+                  each of the template's channels is
+    name (str, optional): what to call the gate (Default: None; the template's file name)
+
+    Dependencies: os, & nrbf
+
+    Note: the viewer draws 3 gates, so this takes the template's polygons labelled P1, P2 and
+          P3 - NovoExpress's own plot names - and, where the template has them, the markers
+          named for a stain in NCT_MARKERS as the 2 readout thresholds. Short of those labels
+          it walks the hierarchy instead, taking the first polygon of the root population and
+          the first polygon of each one after it.
+    '''
+    gates = nct_gates(file, show=False)
+    drawn = gates[gates['Points'].apply(lambda pts: bool(pts) and len(pts) >= 3)]
+    picked = {}
+    for key in ('P1', 'P2', 'P3'):
+        match = drawn[drawn['Label'] == key]
+        if len(match):
+            picked[key] = match.iloc[0]
+    if len(picked) < 3:                                     # no P1/P2/P3 labels: walk the hierarchy
+        picked, parent = {}, None
+        for key in ('P1', 'P2', 'P3'):
+            match = drawn[drawn['Parent'] == parent] if parent else drawn[drawn['Parent'].isin(
+                [None, 'All'] + [n for n in drawn['Name'] if n not in set(drawn['Parent'])])]
+            if not len(match):
+                break
+            picked[key] = match.iloc[0]
+            parent = match.iloc[0]['Name']
+    if len(picked) < 3:
+        raise ValueError(f'{os.path.basename(file)} holds {len(drawn)} polygon gate(s); '
+                         f'the viewer needs 3 (P1, P2 and P3)')
+
+    kv, _, _ = _fcs_text(sample)
+    par = int(kv['$PAR'])
+    names = [kv.get(f'$P{i}N', f'P{i}') for i in range(1, par + 1)]
+    stains = [kv.get(f'$P{i}S') for i in range(1, par + 1)]
+    channel = lambda row, side: _nct_channel(row[f'{side} dye'], row[side], names, stains,
+                                             os.path.basename(file), os.path.basename(sample))
+
+    p1, p2, p3 = picked['P1'], picked['P2'], picked['P3']
+    out = {'description': f'Gates read from {os.path.basename(file)}',
+           'name': name or os.path.splitext(os.path.basename(file))[0],
+           'channels': {'time': 'Time', 'fsc_a': channel(p1, 'X'), 'ssc_a': channel(p1, 'Y'),
+                        'fsc_h': channel(p2, 'Y'), 'apc_h': channel(p3, 'Y')},
+           'axis_log10_min': 1.5,
+           'P1': {'x': 'fsc_a', 'y': 'ssc_a', 'pts': p1['Points']},
+           'P2': {'x': 'fsc_a', 'y': 'fsc_h', 'pts': p2['Points']},
+           'P3': {'x': 'fsc_a', 'y': 'apc_h', 'y_log': True, 'pts': p3['Points']},
+           'thresholds_raw': {},
+           'nct': {'gates': {k: f"{v['Name']} [{v['Label']}]" for k, v in picked.items()},
+                   'scales': {k: [v['X scale'], v['Y scale']] for k, v in picked.items()}}}
+    markers = gates[gates['Range'].notna()]
+    for key, words in NCT_MARKERS.items():
+        for _, row in markers.iterrows():
+            if any(word.lower() in str(row['Name']).lower() for word in words):
+                out['channels'][key] = channel(row, 'X')
+                out['thresholds_raw'][key] = row['Range'][0]
+                break
+    for key in ('fsc_a', 'ssc_a', 'fsc_h', 'apc_h'):
+        if not out['channels'][key]:
+            raise ValueError(f'{os.path.basename(file)}: no channel of '
+                             f'{os.path.basename(sample)} carries the stain the {key} axis '
+                             f'of its gates is drawn on')
+    return out
+
+def _nct_channel(dye: str, param: str, names: list, stains: list, template: str,
+                 sample: str) -> str:
+    '''
+    _nct_channel(): the FCS channel 1 NovoExpress plot axis measures
+
+    Parameters:
+    dye (str): the stain the template's channel carries ('APC', 'FSC')
+    param (str): the template's own name for it ('RL1-H', 'FSC-A')
+    names (list): the sample's $PnN channel names, in order
+    stains (list): the sample's $PnS stain names, in the same order
+    template (str): the template's file name, for the error message
+    sample (str): the sample's file name, for the error message
+
+    Dependencies: none
+
+    Note: NovoExpress names a detector by laser and position (RL1-H) while its FCS export names
+          it by laser and emission wavelength (R660-H), so the two meet at the stain: the
+          template says RL1 carries APC and the sample's $PnS says R660-H is the APC one.
+    '''
+    if not param:
+        return None
+    suffix = '-' + param.rsplit('-', 1)[-1] if '-' in param else ''
+    if dye in ('FSC', 'SSC'):
+        return dye + suffix if dye + suffix in names else None
+    if not dye:
+        return param if param in names else None
+    want = (dye + suffix).lower()
+    for name, stain in zip(names, stains):
+        if stain and stain.lower() == want:
+            return name
+    raise ValueError(f'{template} draws on {param} ({dye}) but no channel of {sample} is '
+                     f'stained {dye + suffix!r}; it has '
+                     f'{[s for s in stains if s] or "no $PnS stain names"}')
+
+def viewer_manifest(pt: str | list, show: bool=True) -> pd.DataFrame:
+    '''
+    viewer_manifest(): list the FCS files of a run as 1 row per sample
+
+    Parameters:
+    pt (str | list): .fcs file, directory holding .fcs files (searched recursively),
+                     glob pattern, or list of any of those
+    show (bool, optional): print the specimens found (Default: True)
+
+    Dependencies: glob, os, pandas, & tidy
+
+    Note: a specimen is the folder a sample sits in, relative to the directory handed in, which
+          is how NovoExpress writes a plate out ('.../Plate 1/Sample3.fcs'). Files handed in
+          one by one, or sitting loose in the directory, take that directory's name instead.
+    '''
+    items = [pt] if isinstance(pt, str) else list(pt or [])
+    rows = []
+    for item in items:
+        if os.path.isdir(item):
+            root = os.path.abspath(item)
+            paths = sorted(glob.glob(os.path.join(root, '**', '*.fcs'), recursive=True))
+            if not paths:
+                raise ValueError(f'No FCS files found in {item!r}')
+            for path in paths:
+                folder = os.path.dirname(os.path.relpath(path, root))
+                rows.append({'Specimen': folder or os.path.basename(root),
+                             'Sample': os.path.splitext(os.path.basename(path))[0],
+                             'File': os.path.basename(path), 'Path': path})
+        else:
+            paths = sorted(glob.glob(item)) if any(c in item for c in '*?[') else [item]
+            if not paths:
+                raise ValueError(f'No FCS files found in {item!r}')
+            for path in paths:
+                if not os.path.isfile(path):
+                    raise FileNotFoundError(f'No such FCS file: {path}')
+                rows.append({'Specimen': os.path.basename(os.path.dirname(os.path.abspath(path))),
+                             'Sample': os.path.splitext(os.path.basename(path))[0],
+                             'File': os.path.basename(path), 'Path': os.path.abspath(path)})
+
+    out = pd.DataFrame(rows, columns=['Specimen', 'Sample', 'File', 'Path'])
+    if len(out):
+        out = out.drop_duplicates(subset='Path')
+        order = sorted(range(len(out)), key=lambda i: (tidy.natural_key(out['Specimen'].iloc[i]),
+                                                       tidy.natural_key(out['Sample'].iloc[i])))
+        out = out.iloc[order].reset_index(drop=True)
+    if show:
+        print(f'{len(out)} sample(s) in {out["Specimen"].nunique() if len(out) else 0} specimen(s)')
+        for specimen, part in out.groupby('Specimen', sort=False):
+            print(f'  {specimen}: {len(part)} sample(s)')
+    return out
+
+def viewer_gates(gates: str | list=None, sample: str=None) -> list:
+    '''
+    viewer_gates(): read gate file(s) into the list of gates the viewer applies
+
+    Parameters:
+    gates (str | list, optional): gate .json file(s), as the viewer saves them, and/or
+                                  NovoExpress .nct template(s) (Default: None)
+    sample (str, optional): path to 1 .fcs file of the run, which a .nct needs to say which
+                            detector each of its channels is (Default: None)
+
+    Dependencies: json, os, & nct_to_gate()
+
+    Note: a gate file holding a list contributes every gate in it, so 1 file can carry the pair
+          that 'normal_bubble' needs. A gate without a 'name' is named for its position.
+    '''
+    files = [gates] if isinstance(gates, str) else list(gates or [])
+    out = []
+    for file in files:
+        if not os.path.isfile(file):
+            raise FileNotFoundError(f'No such gate file: {file}')
+        if os.path.splitext(file)[1].lower() == '.nct':
+            if not sample:
+                raise ValueError(f'{os.path.basename(file)} is a NovoExpress template, which '
+                                 f'needs a sample of the run to say which detector each of its '
+                                 f'channels is; name the files with -i, or hand viewer_gates() '
+                                 f'one as sample')
+            gate = nct_to_gate(file, sample)
+            gate['file'] = os.path.abspath(file)
+            out.append(gate)
+            continue
+        with open(file) as handle:
+            loaded = json.load(handle)
+        for gate in (loaded if isinstance(loaded, list) else [loaded]):
+            if not isinstance(gate, dict):
+                raise ValueError(f'{os.path.basename(file)} holds {type(gate).__name__}, '
+                                 f'not a gate object')
+            gate = dict(gate)
+            stem = os.path.splitext(os.path.basename(file))[0]
+            gate.setdefault('name', stem if not isinstance(loaded, list)
+                            else f'{stem} {len(out) + 1}')
+            gate['file'] = os.path.abspath(file)
+            out.append(gate)
+    return out
+
+def viewer_assign(manifest: pd.DataFrame, gates: list, mapping: str='normal_bubble',
+                  verdicts: dict=None, show: bool=True) -> pd.DataFrame:
+    '''
+    viewer_assign(): pick the gate every sample of a run opens with
+
+    Parameters:
+    manifest (dataframe): 1 row per sample, as viewer_manifest() returns
+    gates (list): gates to spread over the samples, as viewer_gates() returns
+    mapping (str, optional): how to spread them (Default: 'normal_bubble')
+                             'normal_bubble': gate 1 to the clean wells & gate 2 to the wells
+                                              fcs_glitch() flagged (i.e., the bubbles)
+                             'per_specimen': 1 gate per specimen, in order, starting over at the
+                                             end of the list
+                             'per_sample': 1 gate per sample, in order within each specimen,
+                                           starting over at the end of the list
+    verdicts (dict, optional): {file path: fcs_glitch() verdict}, needed by 'normal_bubble'
+                               (Default: None)
+    show (bool, optional): print how many samples each gate took (Default: True)
+
+    Dependencies: pandas & fcs_glitch()
+
+    Note: 1 gate (or none) goes to every sample whatever the mapping says. The viewer opens on
+          these and the user may still re-gate a sample, or every sample, by hand.
+    '''
+    if mapping not in GATE_MAPPINGS:
+        raise ValueError(f'Unknown gate mapping {mapping!r}; pick one of {list(GATE_MAPPINGS)}')
+    out = manifest.copy()
+    if not len(out):
+        out['Gate'] = pd.Series(dtype='int64')
+        return out
+    if len(gates) < 2:
+        out['Gate'] = 0 if gates else -1
+        return out
+
+    if mapping == 'normal_bubble':
+        verdicts = verdicts or {}
+        missing = [path for path in out['Path'] if path not in verdicts]
+        if missing:
+            raise ValueError(f"'normal_bubble' needs an fcs_glitch() verdict per sample; "
+                             f'{len(missing)} are missing, starting with '
+                             f'{os.path.basename(missing[0])}')
+        out['Verdict'] = [verdicts[path] for path in out['Path']]
+        out['Gate'] = (out['Verdict'] != 'clean').astype(int)
+    elif mapping == 'per_specimen':
+        ordinal = {name: i for i, name in enumerate(out['Specimen'].drop_duplicates())}
+        out['Gate'] = [ordinal[name] % len(gates) for name in out['Specimen']]
+    else: # per_sample, counted again within every specimen
+        out['Gate'] = out.groupby('Specimen', sort=False).cumcount() % len(gates)
+
+    if show:
+        for i, gate in enumerate(gates):
+            print(f"  {gate.get('name', f'gate {i + 1}')}: {int((out['Gate'] == i).sum())} sample(s)")
+    return out
+
+def viewer_html() -> str:
+    '''
+    viewer_html(): path to the gating viewer page bundled with edms
+
+    Dependencies: importlib.resources
+    '''
+    path = resources.files('edms.resources').joinpath('viewer/fcs_viewer.html')
+    with resources.as_file(path) as real:
+        return str(real)
+
+def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: bool):
+    '''
+    _viewer_handler(): build the request handler viewer() serves the page & the run with
+
+    Parameters:
+    session (dict): what the page reads on load (specimens, samples, gates & their assignment)
+    paths (list): every sample's file path, indexed as session names them
+    page (bytes): the viewer page
+    out (str): directory the page's Save buttons write into
+    show (bool): print a line per request
+    '''
+    class Handler(server.BaseHTTPRequestHandler):
+
+        def _send(self, code: int, body: bytes, kind: str):
+            self.send_response(code)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            route = urllib.parse.urlparse(self.path).path
+            if route in ('/', '/index.html'):
+                return self._send(200, page, 'text/html; charset=utf-8')
+            if route == '/session.json':
+                return self._send(200, json.dumps(session).encode(), 'application/json')
+            if route.startswith('/fcs/'):
+                try:
+                    i = int(route[len('/fcs/'):])
+                    path = paths[i]
+                except (ValueError, IndexError):
+                    return self._send(404, b'no such sample', 'text/plain')
+                with open(path, 'rb') as handle:
+                    return self._send(200, handle.read(), 'application/octet-stream')
+            return self._send(404, b'not found', 'text/plain')
+
+        def do_POST(self):
+            route = urllib.parse.urlparse(self.path).path
+            if route not in ('/gates', '/results'):
+                return self._send(404, b'not found', 'text/plain')
+            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            name = os.path.basename(urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query).get('name', [''])[0])
+            name = name or ('gates.json' if route == '/gates' else 'gating_results.csv')
+            path = os.path.join(out, name)
+            if route == '/gates': # refuse anything that is not the gate file it claims to be
+                try:
+                    json.loads(body.decode())
+                except ValueError:
+                    return self._send(400, b'not valid JSON', 'text/plain')
+            with open(path, 'wb') as handle:
+                handle.write(body)
+            print(f'Wrote {path}')
+            return self._send(200, json.dumps({'path': path}).encode(), 'application/json')
+
+        def log_message(self, fmt, *args):
+            if show:
+                sys.stderr.write(f'  {fmt % args}\n')
+
+    return Handler
+
+def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='normal_bubble',
+           out: str=None, port: int=0, browser: bool=True, show: bool=True):
+    '''
+    viewer(): open the gating viewer on a sample, a plate, or a whole run
+
+    Parameters:
+    pt (str | list, optional): .fcs file, directory holding .fcs files (searched recursively),
+                               glob pattern, or list of any of those (Default: None; the page
+                               opens empty & the files are chosen in the browser)
+    gates (str | list, optional): gate .json file(s) and/or NovoExpress .nct template(s) the
+                                  samples open with (Default: None)
+    gate_mapping (str, optional): how a list of gates is spread over the samples
+                                  (Default: 'normal_bubble'; see viewer_assign())
+    out (str, optional): directory the page's Save buttons write into (Default: None; the
+                         directory handed in, else the working directory)
+    port (int, optional): port to serve on (Default: 0; a free one the operating system picks)
+    browser (bool, optional): open the page in a browser (Default: True)
+    show (bool, optional): print the run & the requests the page makes (Default: True)
+
+    Dependencies: http.server, json, os, socketserver, sys, threading, urllib, webbrowser,
+                  pandas, viewer_manifest(), viewer_gates(), viewer_assign(), fcs_summary(),
+                  fcs_glitch(), & viewer_html()
+
+    Note: the page runs in the browser & the server only hands it the files, so nothing leaves
+          this machine. It serves on 127.0.0.1 until Ctrl-C.
+    '''
+    manifest = viewer_manifest(pt, show=show) if pt else pd.DataFrame(
+        columns=['Specimen', 'Sample', 'File', 'Path'])
+    loaded = viewer_gates(gates, sample=manifest['Path'].iloc[0] if len(manifest) else None)
+
+    verdicts = None
+    if gate_mapping == 'normal_bubble' and len(loaded) > 1 and len(manifest):
+        if show:
+            print(f'Reading {len(manifest)} file(s) to tell the bubbles from the clean wells...')
+        summary = fcs_summary(list(manifest['Path']), channels=['FSC-A'], stats=['median'],
+                              show=False)
+        summary = summary.merge(manifest[['Path', 'Specimen']], left_on='File', right_on='Path')
+        summary = fcs_glitch(summary, group='Specimen', show=show)
+        verdicts = dict(zip(summary['File'], summary['Verdict']))
+    manifest = viewer_assign(manifest, loaded, mapping=gate_mapping, verdicts=verdicts, show=show)
+
+    first = pt[0] if isinstance(pt, (list, tuple)) and pt else pt
+    out = out or (first if isinstance(first, str) and os.path.isdir(first) else os.getcwd())
+    os.makedirs(out, exist_ok=True)
+
+    session = {'gates': loaded, 'mapping': gate_mapping, 'out': os.path.abspath(out),
+               'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
+                            'file': row['File'], 'gate': int(row['Gate']),
+                            'verdict': row.get('Verdict')}
+                           for i, (_, row) in enumerate(manifest.iterrows())]}
+    with open(viewer_html(), 'rb') as handle:
+        page = handle.read()
+
+    handler = _viewer_handler(session, list(manifest['Path']), page, os.path.abspath(out), show)
+    with socketserver.ThreadingTCPServer(('127.0.0.1', port), handler) as httpd:
+        httpd.daemon_threads = True
+        url = f'http://127.0.0.1:{httpd.server_address[1]}/'
+        print(f'Gating viewer on {url} (Ctrl-C to stop)')
+        if browser:
+            threading.Timer(0.3, webbrowser.open, args=(url,)).start()
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print('\nGating viewer stopped')
 
 # Flow cytometry plots
 # 1 extra metric panel's settings; a spec overrides what it names & the rest fall back here

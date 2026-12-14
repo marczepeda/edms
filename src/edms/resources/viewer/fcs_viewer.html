@@ -1,0 +1,1100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EDMS flow gating viewer</title>
+<style>
+:root{
+  --ink:#1B2733; --muted:#566676; --paper:#F7F9FA; --rail:#E9EFF2; --line:#C7D2D9; --accent:#0F7C8C; --accent-ink:#0A5663;
+  --warn-bg:#FFF1CF; --warn-ink:#7A4A00; --bub:#C0392B;
+  font-family:"Avenir Next","Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif; color:var(--ink);
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);font-size:14px;line-height:1.4;font-variant-numeric:tabular-nums}
+button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.app{display:grid;grid-template-columns:340px 1fr;min-height:100vh}
+aside{background:var(--rail);border-right:1px solid var(--line);padding:16px 16px 40px;overflow-y:auto;max-height:100vh;position:sticky;top:0}
+main{padding:20px 24px 60px;min-width:0}
+h1{font-size:19px;margin:0 0 2px;font-weight:650;letter-spacing:-.01em}
+.sub{color:var(--muted);margin:0 0 14px;font-size:13px}
+details{border-top:1px solid var(--line);padding:10px 0}
+summary{cursor:pointer;font-weight:600;list-style:none;display:flex;justify-content:space-between;align-items:center}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"+";color:var(--muted);font-weight:400;font-size:18px;line-height:1}
+details[open]>summary::after{content:"\2212"}
+.row{display:grid;grid-template-columns:104px 1fr;gap:8px;align-items:center;margin:8px 0}
+.row label,.lab{color:var(--muted);font-size:13px}
+select,input[type=number],input[type=text]{width:100%;padding:5px 7px;border:1px solid var(--line);border-radius:4px;background:#fff}
+input[type=range]{width:100%;accent-color:var(--accent)}
+.rng{display:grid;grid-template-columns:104px 1fr 56px;gap:8px;align-items:center;margin:8px 0}
+.rng output{font-size:12px;color:var(--muted);text-align:right}
+button{border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:4px;padding:6px 10px;cursor:pointer}
+button.ghost{background:transparent;color:var(--accent-ink)}
+button:hover{filter:brightness(1.07)}
+button:disabled{opacity:.45;cursor:default;filter:none}
+button.small{padding:3px 8px;font-size:12px}
+.btns{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.note{font-size:12px;color:var(--muted);margin:6px 0}
+.drop{border:1.5px dashed var(--accent);border-radius:6px;padding:14px;text-align:center;background:#fff}
+.drop.over{background:#DDF1F3}
+.drop strong{display:block;margin-bottom:6px}
+.tree{margin:10px 0 0;max-height:46vh;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:5px}
+.spec{font-size:12px;font-weight:650;color:var(--muted);padding:6px 9px 3px;position:sticky;top:0;background:#fff;border-bottom:1px solid var(--line)}
+.samp{display:grid;grid-template-columns:1fr auto;gap:6px;align-items:center;padding:4px 9px;cursor:pointer;border-left:3px solid transparent}
+.samp:hover{background:#F2F7F8}
+.samp.cur{background:#DDF1F3;border-left-color:var(--accent)}
+.samp .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.samp .tags{font-size:11px;color:var(--muted);display:flex;gap:4px;align-items:center}
+.pill{border-radius:9px;padding:0 6px;background:var(--rail);font-size:11px}
+.pill.bub{background:#F8D7D3;color:var(--bub)}
+.pill.ovr{background:#FFF1CF;color:var(--warn-ink)}
+.banner{background:var(--warn-bg);color:var(--warn-ink);border-radius:4px;padding:8px 10px;margin:0 0 14px;font-size:13px;display:none}
+.banner.show{display:block}
+.empty{max-width:620px;margin:10vh auto;text-align:left}
+.empty h2{font-size:25px;margin:0 0 8px;letter-spacing:-.01em}
+.applybar{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:5px;padding:8px 10px;margin:0 0 14px}
+.applybar label{display:flex;gap:7px;align-items:center;cursor:pointer;font-weight:600}
+.applybar span{color:var(--muted);font-weight:400;font-size:13px}
+.applybar .sp{margin-left:auto}
+.hier{margin:0 0 16px;border:1px solid var(--line);border-radius:6px;background:#fff;padding:6px 4px;max-width:900px}
+.hrow{display:grid;grid-template-columns:minmax(150px,1fr) 90px 100px 100px 120px;gap:10px;align-items:center;padding:4px 10px;font-size:13px;border-bottom:1px solid #E5EBEF}
+.hrow:last-child{border-bottom:none}
+.hrow.hd{color:var(--muted);font-size:12px}
+.hrow span.n{text-align:right}
+.hbar{height:6px;background:#DCE4E9;border-radius:3px;overflow:hidden}
+.hbar i{display:block;height:100%;background:var(--accent)}
+.plots{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:18px}
+.plots canvas{width:100%;height:auto;display:block;background:#fff;border:1px solid var(--line);border-radius:4px;touch-action:none}
+.plots .miss{display:flex;align-items:center;justify-content:center;text-align:center;background:#fff;border:1px dashed var(--line);border-radius:4px;color:var(--muted);font-size:13px;padding:20px;min-height:200px}
+.tablewrap{margin-top:26px;overflow-x:auto}
+table{border-collapse:collapse;font-size:12.5px;min-width:100%}
+th,td{padding:5px 9px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+tr.cur td{background:#E3F1F3}
+tbody tr{cursor:pointer}
+th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top:0}
+.toolbar{display:flex;gap:8px;margin:0 0 8px;align-items:center;flex-wrap:wrap}
+.toolbar h3{margin:0 auto 0 0;font-size:15px}
+.hint{font-size:12px;color:var(--muted);margin:0 0 10px}
+.prog{height:5px;background:#DCE4E9;border-radius:3px;overflow:hidden;margin:6px 0}
+.prog i{display:block;height:100%;background:var(--accent);width:0}
+@media(max-width:900px){.app{grid-template-columns:1fr}aside{position:static;max-height:none}}
+@media print{aside,.toolbar button,.hint,.applybar{display:none!important}.app{display:block}}
+</style>
+</head>
+<body>
+<div class="app">
+<aside>
+  <h1>EDMS flow gating viewer</h1>
+  <p class="sub" id="srcNote">Runs in this tab; nothing is uploaded.</p>
+
+  <div class="drop" id="drop">
+    <strong>Add FCS files</strong>
+    <div class="btns" style="justify-content:center">
+      <button class="small" id="pickFolder">Choose a folder</button>
+      <button class="small ghost" id="pickFiles">Choose files</button>
+    </div>
+    <span class="note">or drop .fcs files here. A folder keeps its subfolders as specimens.</span>
+    <input type="file" id="folderPicker" webkitdirectory directory multiple hidden>
+    <input type="file" id="filePicker" accept=".fcs" multiple hidden>
+  </div>
+  <div class="row" style="grid-template-columns:1fr;margin-top:10px"><input type="text" id="filter" placeholder="Filter samples"></div>
+  <div class="tree" id="tree"></div>
+
+  <details open id="secGate"><summary>Gates</summary>
+    <div class="row"><label for="gateSel">Gate</label><select id="gateSel"></select></div>
+    <p class="note" id="gateNote"></p>
+    <div class="btns">
+      <button class="small ghost" id="autoFit">Auto-fit to this sample</button>
+      <button class="small ghost" id="resetOne">Drop this sample's own gate</button>
+    </div>
+    <div class="btns"><button class="small ghost" id="resetAll">Drop every sample's own gate</button></div>
+  </details>
+
+  <details id="secCh"><summary>Channels</summary>
+    <p class="note">Set once for every sample. P3 is drawn on the APC channel, so the plot shows what the APC− gate keeps.</p>
+    <div class="row"><label for="chTime">Time</label><select id="chTime"></select></div>
+    <div class="row"><label for="chFscA">FSC-A</label><select id="chFscA"></select></div>
+    <div class="row"><label for="chSscA">SSC-A</label><select id="chSscA"></select></div>
+    <div class="row"><label for="chFscH">FSC-H</label><select id="chFscH"></select></div>
+    <div class="row"><label for="chApcH">APC-H</label><select id="chApcH"></select></div>
+    <div class="row"><label for="chB530">B530-A</label><select id="chB530"></select></div>
+    <div class="row"><label for="chY615">Y615-A</label><select id="chY615"></select></div>
+  </details>
+
+  <details id="secThr"><summary>Positive lines</summary>
+    <p class="note">The crosshair on the B530 × Y615 plot and the line on each histogram are the same pair of numbers. Drag either, or type a raw value.</p>
+    <div class="row"><label for="nB530">B530-A</label><input type="number" id="nB530" step="any"></div>
+    <div class="row"><label for="nY615">Y615-A</label><input type="number" id="nY615" step="any"></div>
+  </details>
+
+  <details id="secAx"><summary>Axes</summary>
+    <p class="note">Axes are part of the gate, so every sample using it is drawn on the same scale.</p>
+    <div class="btns"><button class="small ghost" id="axFit">Set axes from this sample</button></div>
+    <div class="row"><label for="lo">Log axis start (10^)</label><input type="number" id="lo" step="0.1" value="1.5"></div>
+  </details>
+
+  <details id="secDisp"><summary>Display</summary>
+    <div class="rng"><label for="dot">Dot size</label><input type="range" id="dot" min="0.8" max="5" step="0.1" value="2"><output id="dotO"></output></div>
+    <div class="rng"><label for="maxPts">Dots drawn</label><input type="range" id="maxPts" min="5000" max="120000" step="5000" value="60000"><output id="maxPtsO"></output></div>
+    <div class="row"><label for="dens">Density colors</label><input type="checkbox" id="dens" checked></div>
+    <div class="row"><label for="bins">Histogram bins</label><input type="number" id="bins" value="120" min="20" max="400"></div>
+  </details>
+
+  <details open id="secExp"><summary>Save</summary>
+    <div class="btns">
+      <button id="dlGates">Save gates (JSON)</button>
+      <button id="dlCsv" class="ghost">Save results (CSV)</button>
+    </div>
+    <div class="btns">
+      <button id="ldGates" class="ghost">Load gates (JSON)</button>
+      <button id="dlPng" class="ghost">Plots (PNG)</button>
+      <input type="file" id="gatePicker" accept=".json" hidden>
+    </div>
+    <p class="note" id="saveNote">Saved gates reload with <code>edms fcs viewer -g</code>.</p>
+  </details>
+</aside>
+
+<main id="main">
+  <div class="banner" id="banner"></div>
+  <div class="empty" id="empty">
+    <h2>Choose a folder of FCS files to start</h2>
+    <p>Every sample is drawn on the same seven plots: all events against time, the P1 gate on FSC-A × SSC-A, P2 on FSC-A × FSC-H inside P1, P3 on FSC-A × APC-H inside P2, and then the P3 population on B530-A × Y615-A with a histogram of each.</p>
+    <p>Drag a gate's corners to change it. The box above the plots says whether that edit lands on this one sample or on every sample sharing the gate.</p>
+    <p class="note">From a shell: <code>edms fcs viewer -i &lt;folder&gt; -g gates.json -gm per_specimen</code>.</p>
+  </div>
+  <div id="work" hidden>
+    <div class="applybar">
+      <label><input type="checkbox" id="applyAll" checked> Apply edits to every sample</label>
+      <span id="applyNote"></span>
+      <span class="sp"></span>
+      <span id="curNote"></span>
+    </div>
+    <div class="hier" id="hier"></div>
+    <div class="plots" id="plots"></div>
+    <div class="tablewrap">
+      <div class="toolbar">
+        <h3>Results</h3>
+        <span class="note" id="statNote"></span>
+        <button class="small" id="computeAll">Compute every sample</button>
+        <button class="small ghost" id="cancelAll" hidden>Stop</button>
+      </div>
+      <div class="prog" id="prog" hidden><i></i></div>
+      <table id="tbl"></table>
+    </div>
+  </div>
+</main>
+</div>
+
+<script>
+'use strict';
+
+/* ---------------- the seven plots, in order ---------------- */
+const PANELS = [
+  {key: 'time', title: 'All Events',                     x: 'time',  y: 'fsc_a', pop: 'all'},
+  {key: 'p1',   title: 'All Events with P1 gate',        x: 'fsc_a', y: 'ssc_a', pop: 'all', gate: 'P1'},
+  {key: 'p2',   title: 'P1 Gate Events with P2 gate',    x: 'fsc_a', y: 'fsc_h', pop: 'P1',  gate: 'P2'},
+  {key: 'p3',   title: 'P2 Gate Events with P3 gate',    x: 'fsc_a', y: 'apc_h', pop: 'P2',  gate: 'P3', ylog: true},
+  {key: 'quad', title: 'P3 Gate Events',                 x: 'b530',  y: 'y615',  pop: 'P3',  xlog: true, ylog: true, quad: true},
+  {key: 'hb',   title: 'P3 Gate Events',                 x: 'b530',               pop: 'P3',  xlog: true, hist: true, thr: 'b530'},
+  {key: 'hy',   title: 'P3 Gate Events',                 x: 'y615',               pop: 'P3',  xlog: true, hist: true, thr: 'y615'}
+];
+const GATE_KEYS = ['P1', 'P2', 'P3'];
+const CHANNELS = ['time', 'fsc_a', 'ssc_a', 'fsc_h', 'apc_h', 'b530', 'y615'];
+const CH_LABEL = {time: 'Time', fsc_a: 'FSC-A', ssc_a: 'SSC-A', fsc_h: 'FSC-H', apc_h: 'APC-H', b530: 'B530-A', y615: 'Y615-A'};
+const CH_RE = {
+  time: [/^time$/i],
+  fsc_a: [/^FSC[-_ ]?A$/i], ssc_a: [/^SSC[-_ ]?A$/i], fsc_h: [/^FSC[-_ ]?H$/i],
+  apc_h: [/^(APC|R660|RL1)[-_ ]?H$/i, /^(APC|R660|RL1)[-_ ]?A$/i],
+  b530: [/^(B530|FITC|BL1|GFP|AF488)[-_ ]?A$/i],
+  y615: [/^(Y615|PE[-_ ]?Texas[-_ ]?Red|mCherry|YL2|CF594)[-_ ]?A$/i]
+};
+
+const state = {
+  samples: [], cur: -1, gates: [], applyAll: true, served: false, out: '',
+  ch: {}, lo: 1.5, dot: 2, maxPts: 60000, density: true, bins: 120,
+  msg: '', filter: '', stale: false, busy: null
+};
+const cache = new Map(); // id -> parsed events, newest last
+const CACHE_MAX = 8;
+
+/* ---------------- FCS parsing ---------------- */
+function parseFCS(buf, name) {
+  const dv = new DataView(buf), dec = new TextDecoder('latin1');
+  if (!/^FCS[23]\./.test(dec.decode(new Uint8Array(buf, 0, 6)))) throw new Error(name + ' is not an FCS 2.0/3.x file');
+  const num = (a, b) => parseInt(dec.decode(new Uint8Array(buf, a, b - a)).trim(), 10) || 0;
+  const ts = num(10, 18), te = num(18, 26); let ds = num(26, 34), de = num(34, 42);
+  const seg = dec.decode(new Uint8Array(buf, ts, te - ts + 1)), d = seg[0], toks = []; let acc = '';
+  for (let i = 1; i < seg.length; i++) {
+    const c = seg[i];
+    if (c === d) { if (seg[i + 1] === d) { acc += d; i++; } else { toks.push(acc); acc = ''; } } else acc += c;
+  }
+  if (acc) toks.push(acc);
+  const kw = {};
+  for (let i = 0; i + 1 < toks.length; i += 2) kw[toks[i].trim().toUpperCase()] = toks[i + 1];
+  if (!ds) ds = parseInt(kw['$BEGINDATA'], 10) || 0;
+  if (!de) de = parseInt(kw['$ENDDATA'], 10) || 0;
+  if ((kw['$MODE'] || 'L').toUpperCase() !== 'L') throw new Error(name + ': only list-mode FCS files are supported');
+  const P = parseInt(kw['$PAR'], 10), little = (kw['$BYTEORD'] || '1,2,3,4').trim().startsWith('1'), dt = (kw['$DATATYPE'] || 'F').toUpperCase();
+  const params = [];
+  for (let i = 1; i <= P; i++) params.push({
+    n: (kw['$P' + i + 'N'] || 'P' + i).trim(), s: (kw['$P' + i + 'S'] || '').trim(),
+    b: parseInt(kw['$P' + i + 'B'], 10) || 32, r: parseFloat(kw['$P' + i + 'R']) || 262144,
+    e: (kw['$P' + i + 'E'] || '0,0').split(',').map(Number)
+  });
+  let per = 0; for (const p of params) per += (dt === 'F' ? 32 : dt === 'D' ? 64 : p.b) / 8;
+  let N = parseInt(kw['$TOT'], 10); if (!N) N = Math.floor((de - ds + 1) / per);
+  const cols = params.map(() => new Float32Array(N));
+  let off = ds;
+  for (let ev = 0; ev < N; ev++) for (let p = 0; p < P; p++) {
+    const pr = params[p]; let v;
+    if (dt === 'F') { v = dv.getFloat32(off, little); off += 4; }
+    else if (dt === 'D') { v = dv.getFloat64(off, little); off += 8; }
+    else if (pr.b === 16) { v = dv.getUint16(off, little); off += 2; }
+    else if (pr.b === 32) { v = dv.getUint32(off, little); off += 4; }
+    else if (pr.b === 8) { v = dv.getUint8(off); off += 1; }
+    else throw new Error(name + ': unsupported integer width ' + pr.b);
+    if (dt !== 'F' && dt !== 'D' && pr.r > 1 && pr.r < 2147483648 && (pr.r & (pr.r - 1)) === 0) v = v & (pr.r - 1);
+    if (pr.e[0] > 0) v = Math.pow(10, pr.e[0] * v / pr.r) * (pr.e[1] || 1);
+    cols[p][ev] = v;
+  }
+  const map = {}, label = {};
+  params.forEach((pr, i) => { let nm = pr.n; while (map[nm]) nm += '_'; map[nm] = cols[i]; label[nm] = pr.s && pr.s !== nm ? nm + ' (' + pr.s + ')' : nm; });
+  const step = parseFloat(kw['$TIMESTEP']);
+  return {n: N, cols: map, chLabel: label, names: Object.keys(map), kw, timestep: isFinite(step) && step > 0 ? step : null,
+          original: Object.fromEntries(params.map(pr => [pr.n, pr.s]))};
+}
+
+/* ---------------- small helpers ---------------- */
+function $(s) { return document.querySelector(s); }
+const esc = t => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const fmtInt = n => isFinite(n) ? Math.round(n).toLocaleString('en-US') : '–';
+const pct = (a, b) => b > 0 ? (100 * a / b) : NaN;
+const fpct = v => isFinite(v) ? v.toFixed(2) + '%' : '–';
+const SUP = {'0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '-': '⁻'};
+const sup = e => String(e).split('').map(c => SUP[c] || c).join('');
+function quantile(arr, q) {
+  if (!arr.length) return NaN;
+  const a = Float32Array.from(arr).sort();
+  return a[Math.min(a.length - 1, Math.max(0, Math.floor(q * (a.length - 1))))];
+}
+function colQuantile(col, q, stride) {
+  const a = []; for (let i = 0; i < col.length; i += (stride || 1)) a.push(col[i]);
+  return quantile(a, q);
+}
+function pip(poly, x, y) {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+    if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) c = !c;
+  }
+  return c;
+}
+function fmtSI(v) {
+  const a = Math.abs(v);
+  if (a >= 1e6) return +(v / 1e6).toFixed(2) + 'M';
+  if (a >= 1e3) return +(v / 1e3).toFixed(1) + 'k';
+  return String(+v.toFixed(a < 1 ? 2 : 0));
+}
+function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
+function natKey(s) { return String(s).split(/(\d+)/).map(t => /^\d+$/.test(t) ? t.padStart(12, '0') : t.toLowerCase()).join(''); }
+function toast(msg) { state.msg = msg; clearTimeout(toast.t); toast.t = setTimeout(() => { state.msg = ''; banner(); }, 9000); banner(); }
+function banner() { const b = $('#banner'); b.textContent = state.msg; b.classList.toggle('show', !!state.msg); }
+function download(name, text, type) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], {type})); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* ---------------- samples ---------------- */
+function cur() { return state.samples[state.cur] || null; }
+function gateOf(s) { return s ? (s.override || state.gates[s.gateIdx] || state.gates[0]) : null; }
+function curGate() { return gateOf(cur()); }
+function sharing(s) { return s && !s.override ? state.samples.filter(o => !o.override && o.gateIdx === s.gateIdx) : (s ? [s] : []); }
+
+async function load(s) {
+  if (cache.has(s.id)) { const v = cache.get(s.id); cache.delete(s.id); cache.set(s.id, v); return v; }
+  let buf;
+  if (s.url) {
+    const res = await fetch(s.url);
+    if (!res.ok) throw new Error('Could not read ' + s.file + ' from the server');
+    buf = await res.arrayBuffer();
+  } else buf = await s.blob.arrayBuffer();
+  const f = parseFCS(buf, s.file);
+  cache.set(s.id, f);
+  while (cache.size > CACHE_MAX) { const k = cache.keys().next().value; if (k === (cur() || {}).id) break; cache.delete(k); }
+  return f;
+}
+
+/* ---------------- channels ---------------- */
+function detect(f) {
+  const out = {};
+  for (const key of CHANNELS) {
+    for (const re of CH_RE[key]) {
+      const hit = f.names.find(n => re.test(n) || re.test(f.original[n] || ''));
+      if (hit) { out[key] = hit; break; }
+    }
+    if (!out[key]) out[key] = null;
+  }
+  return out;
+}
+
+/* ---------------- gates ---------------- */
+const T = (v, log) => log ? Math.log10(Math.max(v, Math.pow(10, state.lo))) : v;
+function panelLog(p, which) { return which === 'x' ? !!p.xlog : !!p.ylog; }
+function emptyGate(name) {
+  return {name: name || 'Gate 1', channels: {}, P1: {pts: []}, P2: {pts: []}, P3: {pts: []},
+          thr: {b530: 1000, y615: 1000}, axes: {}};
+}
+function panelOf(key) { return PANELS.find(p => p.key === key); }
+function gatePanel(gk) { return PANELS.find(p => p.gate === gk); }
+
+/** every event's membership in P1, P2 and P3, plus the readout statistics of P3 */
+function gateSample(f, g) {
+  const ch = state.ch, n = f.n, out = {n, keep: {}, count: {}};
+  let parent = null;
+  for (const gk of GATE_KEYS) {
+    const p = gatePanel(gk), xs = f.cols[ch[p.x]], ys = f.cols[ch[p.y]], pts = (g[gk] || {}).pts || [];
+    const mask = new Uint8Array(n);
+    let kept = 0;
+    if (!xs || !ys || pts.length < 3) { // nothing to gate on: the population passes through
+      for (let i = 0; i < n; i++) if (!parent || parent[i]) { mask[i] = 1; kept++; }
+    } else {
+      const poly = pts.map(q => [T(q[0], p.xlog), T(q[1], p.ylog)]);
+      let x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30;
+      for (const q of poly) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); y0 = Math.min(y0, q[1]); y1 = Math.max(y1, q[1]); }
+      for (let i = 0; i < n; i++) {
+        if (parent && !parent[i]) continue;
+        const a = T(xs[i], p.xlog), b = T(ys[i], p.ylog);
+        if (a < x0 || a > x1 || b < y0 || b > y1 || !pip(poly, a, b)) continue;
+        mask[i] = 1; kept++;
+      }
+    }
+    out.keep[gk] = mask; out.count[gk] = kept; parent = mask;
+  }
+  out.count.all = n;
+  const p3 = out.keep.P3, B = ch.b530 ? f.cols[ch.b530] : null, Y = ch.y615 ? f.cols[ch.y615] : null;
+  const q = {bp: 0, yp: 0, both: 0, neither: 0, bOnly: 0, yOnly: 0};
+  let lb = 0, nb = 0, ly = 0, ny = 0;
+  for (let i = 0; i < n; i++) {
+    if (!p3[i]) continue;
+    const b = B ? B[i] > g.thr.b530 : false, y = Y ? Y[i] > g.thr.y615 : false;
+    if (b) q.bp++; if (y) q.yp++;
+    if (b && y) q.both++; else if (b) q.bOnly++; else if (y) q.yOnly++; else q.neither++;
+    if (B && B[i] > 0) { lb += Math.log10(B[i]); nb++; }
+    if (Y && Y[i] > 0) { ly += Math.log10(Y[i]); ny++; }
+  }
+  out.q = q;
+  out.gmfi = {b530: nb ? Math.pow(10, lb / nb) : NaN, y615: ny ? Math.pow(10, ly / ny) : NaN};
+  return out;
+}
+
+function statsRow(s, f, r) {
+  const g = gateOf(s), c = r.count;
+  return {
+    'Specimen': s.specimen, 'Sample': s.sample, 'Events': r.n,
+    'P1 events': c.P1, 'P1 % of all': pct(c.P1, r.n),
+    'P2 events': c.P2, 'P2 % of P1': pct(c.P2, c.P1),
+    'P3 events': c.P3, 'P3 % of P2': pct(c.P3, c.P2),
+    'B530+ % of P3': pct(r.q.bp, c.P3), 'Y615+ % of P3': pct(r.q.yp, c.P3),
+    'B530+Y615+ % of P3': pct(r.q.both, c.P3),
+    'B530-A gMFI': r.gmfi.b530, 'Y615-A gMFI': r.gmfi.y615,
+    'Gate': s.override ? g.name + ' (this sample)' : g.name, 'File': s.file
+  };
+}
+
+/* ---------------- auto-fit ---------------- */
+function hull(pts) {
+  pts = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], up = [];
+  for (const p of pts) { while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (up.length >= 2 && cross(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+  up.pop(); lo.pop(); return lo.concat(up);
+}
+/** the densest blob of FSC-A x SSC-A, as a polygon of at most 14 corners */
+function fitP1(f) {
+  const ch = state.ch, A = f.cols[ch.fsc_a], S = f.cols[ch.ssc_a];
+  if (!A || !S) throw new Error('FSC-A and SSC-A are needed to fit P1.');
+  const xmin = Math.max(0, colQuantile(A, 0.02)), xmax = colQuantile(A, 0.998), ymin = Math.max(0, colQuantile(S, 0.005) * 0.5), ymax = colQuantile(S, 0.998);
+  if (!(xmax > xmin) || !(ymax > ymin)) throw new Error('FSC-A and SSC-A do not spread out enough to fit P1.');
+  const B = 64, h = new Int32Array(B * B);
+  for (let i = 0; i < f.n; i++) {
+    const a = A[i], s = S[i];
+    if (a < xmin || a > xmax || s < ymin || s > ymax) continue;
+    h[Math.min(B - 1, ((s - ymin) / (ymax - ymin) * B) | 0) * B + Math.min(B - 1, ((a - xmin) / (xmax - xmin) * B) | 0)]++;
+  }
+  const hs = new Float32Array(B * B);
+  for (let y = 0; y < B; y++) for (let x = 0; x < B; x++) {
+    let sum = 0, cnt = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx >= 0 && yy >= 0 && xx < B && yy < B) { sum += h[yy * B + xx]; cnt++; }
+    }
+    hs[y * B + x] = sum / cnt;
+  }
+  let pk = 0; for (let i = 1; i < hs.length; i++) if (hs[i] > hs[pk]) pk = i;
+  if (!hs[pk]) throw new Error('No events to fit P1 on.');
+  const cut = 0.08 * hs[pk], seen = new Uint8Array(B * B), stack = [pk], keep = [];
+  seen[pk] = 1;
+  while (stack.length) {
+    const c = stack.pop(); keep.push(c);
+    const x = c % B, y = (c / B) | 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= B || yy >= B) continue;
+      const j = yy * B + xx; if (!seen[j] && hs[j] > cut) { seen[j] = 1; stack.push(j); }
+    }
+  }
+  const pts = [];
+  for (const c of keep) {
+    const x = c % B, y = (c / B) | 0;
+    const X0 = xmin + x / B * (xmax - xmin), X1 = xmin + (x + 1) / B * (xmax - xmin);
+    const Y0 = ymin + y / B * (ymax - ymin), Y1 = ymin + (y + 1) / B * (ymax - ymin);
+    pts.push([X0, Y0], [X1, Y0], [X0, Y1], [X1, Y1]);
+  }
+  let hl = hull(pts);
+  const cx = hl.reduce((a, p) => a + p[0], 0) / hl.length, cy = hl.reduce((a, p) => a + p[1], 0) / hl.length;
+  hl = hl.map(p => [cx + (p[0] - cx) * 1.06, cy + (p[1] - cy) * 1.06]);
+  const step = Math.max(1, Math.ceil(hl.length / 14));
+  return hl.filter((_, i) => i % step === 0);
+}
+/** the FSC-H ~ FSC-A diagonal of the P1 events, as a band 2 robust SDs wide */
+function fitP2(f, inP1) {
+  const ch = state.ch, A = f.cols[ch.fsc_a], H = f.cols[ch.fsc_h];
+  if (!A || !H) throw new Error('FSC-A and FSC-H are needed to fit P2.');
+  const idx = []; for (let i = 0; i < f.n; i++) if (inP1[i]) idx.push(i);
+  if (idx.length < 50) throw new Error('Too few events inside P1 to fit P2.');
+  const fit = ids => {
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const i of ids) { sx += A[i]; sy += H[i]; sxx += A[i] * A[i]; sxy += A[i] * H[i]; }
+    const m = ids.length, slope = (m * sxy - sx * sy) / (m * sxx - sx * sx);
+    return [slope, (sy - slope * sx) / m];
+  };
+  const med = a => { const s = Float64Array.from(a).sort(); return s[s.length >> 1]; };
+  let ids = idx, [sl, ic] = fit(ids), m0 = 0, sd = 1;
+  for (let it = 0; it < 4; it++) {
+    const res = idx.map(i => H[i] - (sl * A[i] + ic));
+    m0 = med(res); sd = 1.4826 * med(res.map(v => Math.abs(v - m0)));
+    ids = idx.filter((i, k) => Math.abs(res[k] - m0) < 3 * sd);
+    [sl, ic] = fit(ids);
+  }
+  const res = idx.map(i => H[i] - (sl * A[i] + ic));
+  m0 = med(res); sd = 1.4826 * med(res.map(v => Math.abs(v - m0)));
+  let x0 = 1e30, x1 = -1e30;
+  for (const i of idx) { x0 = Math.min(x0, A[i]); x1 = Math.max(x1, A[i]); }
+  const half = 2 * sd, line = x => sl * x + ic + m0;
+  return [[x0, line(x0) - half], [x1, line(x1) - half], [x1, line(x1) + half], [x0, line(x0) + half]];
+}
+/** the APC-negative box: every P2 event under the APC-H bulk */
+function fitP3(f, inP2) {
+  const ch = state.ch, A = f.cols[ch.fsc_a], C = f.cols[ch.apc_h];
+  if (!A || !C) throw new Error('FSC-A and APC-H are needed to fit P3.');
+  const a = [], c = [];
+  for (let i = 0; i < f.n; i++) if (inP2[i]) { a.push(A[i]); c.push(C[i]); }
+  if (a.length < 20) throw new Error('Too few events inside P2 to fit P3.');
+  const x0 = quantile(a, 0.001) * 0.9, x1 = quantile(a, 0.999) * 1.1;
+  const y1 = Math.max(quantile(c, 0.9) * 1.6, Math.pow(10, state.lo + 0.5)), y0 = Math.pow(10, state.lo);
+  return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+}
+function autoFit(f, g) {
+  g.P1 = {pts: fitP1(f)};
+  const r1 = gateSample(f, g);
+  g.P2 = {pts: fitP2(f, r1.keep.P1)};
+  const r2 = gateSample(f, g);
+  g.P3 = {pts: fitP3(f, r2.keep.P2)};
+  const ch = state.ch;
+  for (const k of ['b530', 'y615']) if (ch[k]) g.thr[k] = Math.max(colQuantile(f.cols[ch[k]], 0.5, 3), Math.pow(10, state.lo));
+  fitAxes(f, g);
+}
+function fitAxes(f, g) {
+  const ch = state.ch;
+  g.axes = g.axes || {};
+  for (const p of PANELS) {
+    const ax = {};
+    for (const [which, key] of [['x', p.x], ['y', p.y]]) {
+      if (!key) continue;
+      const col = ch[key] ? f.cols[ch[key]] : null, log = panelLog(p, which);
+      if (!col) { ax[which + '0'] = 0; ax[which + '1'] = 1; continue; }
+      if (log) {
+        let m = 0; for (let i = 0; i < col.length; i += 3) if (col[i] > m) m = col[i];
+        ax[which + '0'] = state.lo; ax[which + '1'] = Math.max(state.lo + 1, Math.log10(Math.max(m, 10)) + 0.15);
+      } else {
+        const scale = key === 'time' ? (f.timestep || 1) : 1;
+        const lo = Math.min(0, colQuantile(col, 0.001, 3) * scale), hi = colQuantile(col, 0.999, 3) * scale;
+        ax[which + '0'] = lo; ax[which + '1'] = hi > lo ? hi + (hi - lo) * 0.05 : lo + 1;
+      }
+    }
+    g.axes[p.key] = ax;
+  }
+}
+
+/* ---------------- plotting ---------------- */
+const LW = 460, LH = 420, DPR = 2, ML = 68, MR = 14, MT = 34, MB = 52;
+const JET = Array.from({length: 40}, (_, i) => { const t = i / 39, c = x => Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4 * t - x)))); return `rgb(${c(3)},${c(2)},${c(1)})`; });
+function drawPlot(canvas, cfg) {
+  canvas.width = LW * DPR; canvas.height = LH * DPR;
+  const ctx = canvas.getContext('2d'); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, LW, LH);
+  const pw = LW - ML - MR, ph = LH - MT - MB;
+  const tx = v => (T(v, cfg.xa.log) - cfg.xa.min) / (cfg.xa.max - cfg.xa.min);
+  const ty = v => (T(v, cfg.ya.log) - cfg.ya.min) / (cfg.ya.max - cfg.ya.min);
+  const X = v => ML + tx(v) * pw, Y = v => MT + (1 - ty(v)) * ph;
+  ctx.save(); ctx.beginPath(); ctx.rect(ML, MT, pw, ph); ctx.clip();
+  if (cfg.hist) cfg.hist({ctx, X, Y, pw, ph});
+  else {
+    const {xs, ys, idx} = cfg.pts, m = idx ? idx.length : xs.length, stride = Math.max(1, Math.ceil(m / state.maxPts));
+    const px = [], py = [];
+    for (let k = 0; k < m; k += stride) {
+      const i = idx ? idx[k] : k, a = X(xs[i] * (cfg.xscale || 1)), b = Y(ys[i] * (cfg.yscale || 1));
+      if (a >= ML && a <= ML + pw && b >= MT && b <= MT + ph) { px.push(a); py.push(b); }
+    }
+    const r = state.dot / 2, B = 64, cnt = new Uint16Array(B * B);
+    const bin = k => Math.min(B - 1, ((py[k] - MT) / ph * B) | 0) * B + Math.min(B - 1, ((px[k] - ML) / pw * B) | 0);
+    let zmax = 1;
+    if (state.density) {
+      for (let k = 0; k < px.length; k++) { const c = ++cnt[bin(k)]; if (c > zmax) zmax = c; }
+      const lv = JET.length, buckets = Array.from({length: lv}, () => []);
+      for (let k = 0; k < px.length; k++) { const z = cnt[bin(k)]; buckets[z <= 1 ? 0 : Math.min(lv - 1, Math.floor(Math.log(z) / Math.log(Math.max(zmax, 2)) * (lv - 1)))].push(k); }
+      for (let l = 0; l < lv; l++) { ctx.fillStyle = JET[l]; for (const k of buckets[l]) ctx.fillRect(px[k] - r, py[k] - r, 2 * r, 2 * r); }
+    } else { ctx.fillStyle = '#1D6FA3'; for (let k = 0; k < px.length; k++) ctx.fillRect(px[k] - r, py[k] - r, 2 * r, 2 * r); }
+  }
+  ctx.restore();
+  ctx.strokeStyle = '#1B2733'; ctx.lineWidth = 1; ctx.strokeRect(ML, MT, pw, ph);
+  ctx.fillStyle = '#1B2733'; ctx.font = '12px "Avenir Next","Segoe UI",Roboto,Arial,sans-serif';
+  const ticks = a => {
+    const out = [];
+    if (a.log) { for (let e = Math.ceil(a.min); e <= Math.floor(a.max); e++) out.push([e, '10' + sup(e)]); }
+    else { const st = niceStep((a.max - a.min) / 5); for (let v = Math.ceil(a.min / st) * st; v <= a.max + 1e-9; v += st) out.push([v, fmtSI(v)]); }
+    return out;
+  };
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (const [v, l] of ticks(cfg.xa)) {
+    const x = ML + (v - cfg.xa.min) / (cfg.xa.max - cfg.xa.min) * pw;
+    if (x < ML - 1 || x > ML + pw + 1) continue;
+    ctx.beginPath(); ctx.moveTo(x, MT + ph); ctx.lineTo(x, MT + ph + 4); ctx.stroke(); ctx.fillText(l, x, MT + ph + 6);
+  }
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (const [v, l] of ticks(cfg.ya)) {
+    const y = MT + (1 - (v - cfg.ya.min) / (cfg.ya.max - cfg.ya.min)) * ph;
+    if (y < MT - 1 || y > MT + ph + 1) continue;
+    ctx.beginPath(); ctx.moveTo(ML - 4, y); ctx.lineTo(ML, y); ctx.stroke(); ctx.fillText(l, ML - 7, y);
+  }
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.font = '13px "Avenir Next","Segoe UI",Roboto,Arial,sans-serif';
+  ctx.fillText(cfg.xlabel, ML + pw / 2, LH - 20);
+  ctx.save(); ctx.translate(16, MT + ph / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(cfg.ylabel, 0, 0); ctx.restore();
+  ctx.font = '600 13px "Avenir Next","Segoe UI",Roboto,Arial,sans-serif'; ctx.fillText(cfg.title, ML + pw / 2, 9);
+  ctx.save(); ctx.beginPath(); ctx.rect(ML, MT, pw, ph); ctx.clip();
+  if (cfg.overlay) cfg.overlay({ctx, X, Y, pw, ph});
+  ctx.restore();
+  canvas._cfg = Object.assign({}, cfg, {X, Y, pw, ph, inv: (mx, my) => {
+    const fx = (mx - ML) / pw, fy = 1 - (my - MT) / ph;
+    const ax = cfg.xa.min + fx * (cfg.xa.max - cfg.xa.min), ay = cfg.ya.min + fy * (cfg.ya.max - cfg.ya.min);
+    return [cfg.xa.log ? Math.pow(10, ax) : ax, cfg.ya.log ? Math.pow(10, ay) : ay];
+  }});
+}
+function tag(ctx, text, x, y, align, base) {
+  ctx.save(); ctx.font = '600 13px "Avenir Next","Segoe UI",Roboto,Arial,sans-serif'; ctx.textAlign = align; ctx.textBaseline = base;
+  const lines = text.split('\n'), w = Math.max(...lines.map(l => ctx.measureText(l).width)) + 8, h = lines.length * 16 + 4;
+  const bx = align === 'left' ? x - 4 : align === 'right' ? x - w + 4 : x - w / 2, by = base === 'top' ? y - 2 : y - h + 2;
+  ctx.fillStyle = 'rgba(255,255,255,.82)'; ctx.fillRect(bx, by, w, h); ctx.fillStyle = '#1B2733';
+  lines.forEach((l, i) => ctx.fillText(l, x, base === 'top' ? y + 16 * i : y - 16 * (lines.length - 1 - i)));
+  ctx.restore();
+}
+
+/* ---------------- one panel's drawing instructions ---------------- */
+function buildPanel(p, f, g, r) {
+  const ch = state.ch, ax = (g.axes && g.axes[p.key]) || {};
+  const xcol = ch[p.x] ? f.cols[ch[p.x]] : null;
+  if (!xcol) return {missing: CH_LABEL[p.x] + ' is not set'};
+  const xscale = p.x === 'time' ? (f.timestep || 1) : 1, yscale = p.y === 'time' ? (f.timestep || 1) : 1;
+  const xlab = (ch[p.x] || CH_LABEL[p.x]) + (p.x === 'time' && f.timestep ? ' (s)' : '');
+  const parent = p.pop === 'all' ? null : r.keep[p.pop];
+  const idx = []; for (let i = 0; i < f.n; i++) if (!parent || parent[i]) idx.push(i);
+  const xa = {log: !!p.xlog, min: ax.x0, max: ax.x1};
+  if (!isFinite(xa.min) || !isFinite(xa.max) || xa.max <= xa.min) { xa.min = p.xlog ? state.lo : 0; xa.max = p.xlog ? state.lo + 4 : 1; }
+
+  if (p.hist) {
+    const bins = state.bins, counts = new Float64Array(bins), lo = xa.min, hi = xa.max;
+    let tot = 0, pos = 0;
+    for (const i of idx) {
+      const v = T(xcol[i], true); tot++;
+      if (xcol[i] > g.thr[p.thr]) pos++;
+      if (v < lo || v >= hi) continue;
+      counts[Math.floor((v - lo) / (hi - lo) * bins)]++;
+    }
+    let mode = 0; for (const c of counts) if (c > mode) mode = c;
+    const vals = Array.from(counts, c => mode ? 100 * c / mode : 0);
+    const cen = i => Math.pow(10, lo + (i + 0.5) * (hi - lo) / bins);
+    return {kind: p.key, title: p.title, xlabel: xlab, ylabel: '% of mode', thr: p.thr,
+      xa, ya: {log: false, min: 0, max: 105},
+      hist: ({ctx, X, Y}) => {
+        ctx.beginPath(); ctx.moveTo(X(Math.pow(10, lo)), Y(0));
+        for (let i = 0; i < bins; i++) ctx.lineTo(X(cen(i)), Y(vals[i]));
+        ctx.lineTo(X(Math.pow(10, hi)), Y(0)); ctx.closePath();
+        ctx.globalAlpha = 0.22; ctx.fillStyle = '#1D6FA3'; ctx.fill(); ctx.globalAlpha = 1;
+        ctx.strokeStyle = '#1D6FA3'; ctx.lineWidth = 1.8; ctx.stroke();
+      },
+      overlay: ({ctx, X}) => {
+        const x = X(g.thr[p.thr]);
+        ctx.strokeStyle = '#000'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(x, MT); ctx.lineTo(x, MT + LH); ctx.stroke();
+        tag(ctx, '+\n' + fpct(pct(pos, tot)), LW - MR - 6, MT + 6, 'right', 'top');
+        tag(ctx, fmtInt(tot) + ' events', ML + 6, MT + 6, 'left', 'top');
+      }};
+  }
+
+  const ycol = ch[p.y] ? f.cols[ch[p.y]] : null;
+  if (!ycol) return {missing: CH_LABEL[p.y] + ' is not set'};
+  const ya = {log: !!p.ylog, min: ax.y0, max: ax.y1};
+  if (!isFinite(ya.min) || !isFinite(ya.max) || ya.max <= ya.min) { ya.min = p.ylog ? state.lo : 0; ya.max = p.ylog ? state.lo + 4 : 1; }
+  const ylab = (ch[p.y] || CH_LABEL[p.y]) + (p.y === 'time' && f.timestep ? ' (s)' : '');
+  const spec = {kind: p.key, title: p.title, xlabel: xlab, ylabel: ylab, xa, ya, xscale, yscale,
+                pts: {xs: xcol, ys: ycol, idx: Int32Array.from(idx)}};
+
+  if (p.gate) {
+    const pts = (g[p.gate] || {}).pts || [], kept = r.count[p.gate], of = idx.length;
+    spec.gate = p.gate;
+    spec.overlay = ({ctx, X, Y}) => {
+      if (pts.length >= 3) {
+        ctx.strokeStyle = '#000'; ctx.lineWidth = 1.8; ctx.beginPath();
+        pts.forEach((q, i) => i ? ctx.lineTo(X(q[0]), Y(q[1])) : ctx.moveTo(X(q[0]), Y(q[1])));
+        ctx.closePath(); ctx.stroke();
+        ctx.fillStyle = '#fff';
+        pts.forEach(q => { ctx.beginPath(); ctx.arc(X(q[0]), Y(q[1]), 4, 0, 7); ctx.fill(); ctx.stroke(); });
+      }
+      tag(ctx, p.gate + (pts.length >= 3 ? '' : ' (no gate)') + '\n' + fmtInt(kept) + ' · ' + fpct(pct(kept, of)),
+          LW - MR - 6, LH - MB - 6, 'right', 'bottom');
+    };
+  } else if (p.quad) {
+    const q = r.q, n = Math.max(r.count.P3, 1);
+    spec.quad = true;
+    spec.overlay = ({ctx, X, Y}) => {
+      const vx = X(g.thr.b530), hy = Y(g.thr.y615);
+      ctx.strokeStyle = '#000'; ctx.lineWidth = 1.6; ctx.beginPath();
+      ctx.moveTo(vx, MT); ctx.lineTo(vx, MT + LH); ctx.moveTo(ML, hy); ctx.lineTo(ML + LW, hy); ctx.stroke();
+      const L = ML + 6, R = LW - MR - 6, Tp = MT + 6, Bt = LH - MB - 6;
+      tag(ctx, 'B530− Y615+\n' + fpct(100 * q.yOnly / n), L, Tp, 'left', 'top');
+      tag(ctx, 'B530+ Y615+\n' + fpct(100 * q.both / n), R, Tp, 'right', 'top');
+      tag(ctx, 'B530− Y615−\n' + fpct(100 * q.neither / n), L, Bt, 'left', 'bottom');
+      tag(ctx, 'B530+ Y615−\n' + fpct(100 * q.bOnly / n), R, Bt, 'right', 'bottom');
+    };
+  } else {
+    spec.overlay = ({ctx}) => tag(ctx, fmtInt(idx.length) + ' events', LW - MR - 6, MT + 6, 'right', 'top');
+  }
+  return spec;
+}
+
+/* ---------------- editing a gate ---------------- */
+/** run fn on the gate object the edit should land on, honouring the apply-to-all box */
+function edit(fn) {
+  const s = cur(); if (!s) return;
+  if (state.applyAll) {
+    if (s.override) { s.override = null; toast('This sample is back on the shared gate; the edit applies to every sample using it.'); }
+    fn(state.gates[s.gateIdx] || state.gates[0]);
+  } else {
+    if (!s.override) s.override = JSON.parse(JSON.stringify(gateOf(s)));
+    fn(s.override);
+  }
+  markStale();
+  schedule();
+}
+function markStale() { if (state.samples.length > 1) { state.stale = true; } }
+
+/* ---------------- interaction ---------------- */
+function attach(canvas) {
+  const pos = e => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * LW, (e.clientY - r.top) / r.height * LH]; };
+  let drag = null;
+  const hitVertex = (cfg, g, mx, my) => {
+    const pts = (g[cfg.gate] || {}).pts || [];
+    return pts.findIndex(q => Math.hypot(cfg.X(q[0]) - mx, cfg.Y(q[1]) - my) < 9);
+  };
+  canvas.addEventListener('pointerdown', e => {
+    const cfg = canvas._cfg, g = curGate(); if (!cfg || !g) return;
+    const [mx, my] = pos(e);
+    if (cfg.gate) {
+      const hit = hitVertex(cfg, g, mx, my);
+      if (hit >= 0 && !e.shiftKey && e.button !== 2) { drag = {type: 'vertex', gate: cfg.gate, i: hit}; canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
+    } else if (cfg.quad) {
+      if (Math.abs(cfg.X(g.thr.b530) - mx) < 7) drag = {type: 'thr', k: 'b530', axis: 'x'};
+      else if (Math.abs(cfg.Y(g.thr.y615) - my) < 7) drag = {type: 'thr', k: 'y615', axis: 'y'};
+      if (drag) { canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
+    } else if (cfg.thr) {
+      if (Math.abs(cfg.X(g.thr[cfg.thr]) - mx) < 7) { drag = {type: 'thr', k: cfg.thr, axis: 'x'}; canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
+    }
+  });
+  canvas.addEventListener('pointermove', e => {
+    const cfg = canvas._cfg, g = curGate(); if (!cfg || !g) return;
+    const [mx, my] = pos(e);
+    if (!drag) {
+      let c = 'default';
+      if (cfg.gate && hitVertex(cfg, g, mx, my) >= 0) c = 'grab';
+      else if (cfg.quad) c = Math.abs(cfg.X(g.thr.b530) - mx) < 7 ? 'ew-resize' : Math.abs(cfg.Y(g.thr.y615) - my) < 7 ? 'ns-resize' : 'default';
+      else if (cfg.thr && Math.abs(cfg.X(g.thr[cfg.thr]) - mx) < 7) c = 'ew-resize';
+      canvas.style.cursor = c; return;
+    }
+    const [vx, vy] = cfg.inv(mx, my);
+    if (drag.type === 'vertex') edit(gg => { gg[drag.gate].pts[drag.i] = [vx, vy]; });
+    else edit(gg => { gg.thr[drag.k] = Math.max(Math.pow(10, state.lo), drag.axis === 'x' ? vx : vy); });
+  });
+  const end = () => { if (drag) { drag = null; schedule(); } };
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+  canvas.addEventListener('dblclick', e => {
+    const cfg = canvas._cfg, g = curGate(); if (!cfg || !cfg.gate || !g) return;
+    const pts = (g[cfg.gate] || {}).pts || []; if (pts.length < 3) return;
+    const [mx, my] = pos(e); let best = -1, bd = 1e9;
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      const axp = cfg.X(a[0]), ayp = cfg.Y(a[1]), bxp = cfg.X(b[0]), byp = cfg.Y(b[1]);
+      const t = Math.max(0, Math.min(1, ((mx - axp) * (bxp - axp) + (my - ayp) * (byp - ayp)) / (((bxp - axp) ** 2 + (byp - ayp) ** 2) || 1)));
+      const d = Math.hypot(axp + t * (bxp - axp) - mx, ayp + t * (byp - ayp) - my);
+      if (d < bd) { bd = d; best = i; }
+    }
+    if (best >= 0 && bd < 12) { const v = cfg.inv(mx, my); edit(gg => gg[cfg.gate].pts.splice(best + 1, 0, v)); }
+  });
+  canvas.addEventListener('contextmenu', e => {
+    const cfg = canvas._cfg, g = curGate(); if (!cfg || !cfg.gate || !g) return;
+    const [mx, my] = pos(e), hit = hitVertex(cfg, g, mx, my);
+    if (hit >= 0 && (g[cfg.gate].pts || []).length > 3) { e.preventDefault(); edit(gg => gg[cfg.gate].pts.splice(hit, 1)); }
+  });
+}
+
+/* ---------------- rendering ---------------- */
+let rafId = 0, drawing = null;
+function schedule() { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; render(); }); }
+function render() {
+  const s = cur();
+  $('#empty').hidden = !!s; $('#work').hidden = !s;
+  renderTree(); banner();
+  if (!s) return;
+  const f = cache.get(s.id);
+  if (!f) { loadCurrent(); return; }
+  const g = gateOf(s), r = gateSample(f, g);
+  s.stats = statsRow(s, f, r);
+
+  $('#curNote').textContent = s.specimen + ' · ' + s.sample + ' · ' + fmtInt(f.n) + ' events';
+  const share = sharing(s);
+  $('#applyNote').textContent = s.override
+    ? 'This sample has its own gate; ticking the box puts it back on “' + (state.gates[s.gateIdx] || {}).name + '”.'
+    : (state.applyAll ? 'Edits change “' + g.name + '”, used by ' + share.length + ' sample(s).'
+                      : 'Edits give this sample a gate of its own; “' + g.name + '” stays as it is.');
+
+  // the hierarchy
+  const c = r.count, hrow = (name, ev, pp, pt, bar) =>
+    `<div class="hrow"><span>${esc(name)}</span><span class="n">${fmtInt(ev)}</span><span class="n">${pp}</span><span class="n">${pt}</span><span class="hbar"><i style="width:${Math.max(0, Math.min(100, bar))}%"></i></span></div>`;
+  $('#hier').innerHTML =
+    '<div class="hrow hd"><span>Population</span><span class="n">Events</span><span class="n">% of parent</span><span class="n">% of all</span><span></span></div>' +
+    hrow('All events', f.n, '100.00%', '100.00%', 100) +
+    hrow('P1', c.P1, fpct(pct(c.P1, f.n)), fpct(pct(c.P1, f.n)), pct(c.P1, f.n)) +
+    hrow('P2', c.P2, fpct(pct(c.P2, c.P1)), fpct(pct(c.P2, f.n)), pct(c.P2, f.n)) +
+    hrow('P3', c.P3, fpct(pct(c.P3, c.P2)), fpct(pct(c.P3, f.n)), pct(c.P3, f.n));
+
+  // the seven plots
+  const host = $('#plots');
+  if (host.childElementCount !== PANELS.length) {
+    host.innerHTML = '';
+    PANELS.forEach(p => { const cv = document.createElement('canvas'); cv.dataset.key = p.key; host.appendChild(cv); attach(cv); });
+  }
+  PANELS.forEach((p, i) => {
+    const spec = buildPanel(p, f, g, r);
+    let el = host.children[i];
+    if (spec.missing) {
+      if (el.tagName !== 'DIV') { const d = document.createElement('div'); d.className = 'miss'; host.replaceChild(d, el); el = d; }
+      el.textContent = p.title + ': ' + spec.missing;
+    } else {
+      if (el.tagName !== 'CANVAS') { const cv = document.createElement('canvas'); host.replaceChild(cv, el); attach(cv); el = cv; }
+      el.dataset.key = p.key; drawPlot(el, spec);
+    }
+  });
+
+  renderTable(); syncUI();
+}
+function renderTree() {
+  const host = $('#tree'), q = state.filter.toLowerCase();
+  const show = state.samples.filter(s => !q || (s.specimen + ' ' + s.sample).toLowerCase().includes(q));
+  let html = '', last = null;
+  for (const s of show) {
+    if (s.specimen !== last) { html += `<div class="spec">${esc(s.specimen)}</div>`; last = s.specimen; }
+    const tags = [];
+    if (s.verdict && s.verdict !== 'clean') tags.push(`<span class="pill bub">${esc(s.verdict)}</span>`);
+    if (s.override) tags.push('<span class="pill ovr">own gate</span>');
+    else if (state.gates.length > 1) tags.push(`<span class="pill">${esc((state.gates[s.gateIdx] || {}).name || '')}</span>`);
+    html += `<div class="samp ${s.id === (cur() || {}).id ? 'cur' : ''}" data-id="${s.id}"><span class="nm" title="${esc(s.file)}">${esc(s.sample)}</span><span class="tags">${tags.join('')}</span></div>`;
+  }
+  host.innerHTML = html || `<div class="spec">${state.samples.length ? 'No samples match' : 'No samples yet'}</div>`;
+}
+function renderTable() {
+  const rows = state.samples.map(s => s.stats).filter(Boolean);
+  const done = rows.length, all = state.samples.length;
+  $('#statNote').textContent = state.busy ? `reading ${state.busy.done} of ${all}…`
+    : state.stale && done > 1 ? `${done} of ${all} samples, gates have changed since` : `${done} of ${all} samples`;
+  if (!rows.length) { $('#tbl').innerHTML = ''; return; }
+  const cols = Object.keys(rows[0]);
+  const order = state.samples.filter(s => s.stats);
+  $('#tbl').innerHTML = '<thead><tr>' + cols.map(c => `<th>${esc(c)}</th>`).join('') + '</tr></thead><tbody>' +
+    order.map(s => {
+      const r = s.stats;
+      return `<tr class="${s.id === (cur() || {}).id ? 'cur' : ''}" data-id="${s.id}">` + cols.map(c => {
+        const v = r[c];
+        return `<td>${typeof v === 'string' ? esc(v) : (/events$|^Events$/.test(c) ? fmtInt(v) : (isFinite(v) ? (/gMFI/.test(c) ? Math.round(v).toLocaleString('en-US') : v.toFixed(2)) : '–'))}</td>`;
+      }).join('') + '</tr>';
+    }).join('') + '</tbody>';
+}
+function syncUI() {
+  const s = cur(), g = curGate();
+  $('#applyAll').checked = state.applyAll;
+  $('#resetOne').disabled = !s || !s.override;
+  $('#resetAll').disabled = !state.samples.some(x => x.override);
+  const sel = $('#gateSel');
+  sel.innerHTML = state.gates.map((x, i) => `<option value="${i}">${esc(x.name)}</option>`).join('');
+  if (s) sel.value = String(s.gateIdx);
+  sel.disabled = state.gates.length < 2;
+  $('#gateNote').textContent = state.gates.length < 2 ? 'One gate for every sample.'
+    : `${state.gates.length} gates; this sample opened on “${(state.gates[s.gateIdx] || {}).name}”.`;
+  if (g) {
+    for (const [id, k] of [['nB530', 'b530'], ['nY615', 'y615']]) {
+      const el = $('#' + id);
+      if (document.activeElement !== el) el.value = Math.round(g.thr[k]);
+    }
+  }
+  const f = s ? cache.get(s.id) : null;
+  if (f && $('#chFscA').dataset.sig !== f.names.join('|')) {
+    const map = {chTime: 'time', chFscA: 'fsc_a', chSscA: 'ssc_a', chFscH: 'fsc_h', chApcH: 'apc_h', chB530: 'b530', chY615: 'y615'};
+    const opts = '<option value="">None</option>' + f.names.map(n => `<option value="${esc(n)}">${esc(f.chLabel[n])}</option>`).join('');
+    for (const id in map) { const el = $('#' + id); el.innerHTML = opts; el.value = state.ch[map[id]] || ''; }
+    $('#chFscA').dataset.sig = f.names.join('|');
+  }
+  $('#computeAll').disabled = !!state.busy;
+  $('#cancelAll').hidden = !state.busy;
+  $('#prog').hidden = !state.busy;
+  if (state.busy) $('#prog').firstElementChild.style.width = (100 * state.busy.done / state.samples.length) + '%';
+}
+
+/* ---------------- loading ---------------- */
+async function loadCurrent() {
+  const s = cur(); if (!s || drawing === s.id) return;
+  drawing = s.id;
+  try {
+    const f = await load(s);
+    if (!Object.keys(state.ch).length) state.ch = detect(f);
+    if (!state.gates.length) {
+      const g = emptyGate('Auto');
+      state.gates = [g];
+      state.samples.forEach(x => { x.gateIdx = 0; });
+      try { autoFit(f, g); } catch (e) { toast(e.message); }
+    } else if (!curGate().axes || !Object.keys(curGate().axes).length) fitAxes(f, curGate());
+  } catch (e) { toast(e.message); }
+  drawing = null;
+  schedule();
+}
+function addSamples(list) {
+  const seen = new Set(state.samples.map(s => s.specimen + '/' + s.file));
+  for (const s of list) if (!seen.has(s.specimen + '/' + s.file)) { state.samples.push(s); seen.add(s.specimen + '/' + s.file); }
+  state.samples.sort((a, b) => natKey(a.specimen).localeCompare(natKey(b.specimen)) || natKey(a.sample).localeCompare(natKey(b.sample)));
+  state.samples.forEach((s, i) => { if (s.gateIdx == null) s.gateIdx = 0; s.order = i; });
+  if (state.cur < 0 && state.samples.length) state.cur = 0;
+  schedule();
+}
+function fromFiles(files) {
+  let id = state.samples.length + Date.now();
+  return [...files].filter(f => /\.fcs$/i.test(f.name)).map(f => {
+    const rel = (f.webkitRelativePath || '').split('/').filter(Boolean);
+    const specimen = rel.length > 2 ? rel.slice(1, -1).join('/') : (rel.length === 2 ? rel[0] : 'Samples');
+    return {id: String(id++), specimen, sample: f.name.replace(/\.fcs$/i, ''), file: f.name, blob: f, gateIdx: 0, override: null, stats: null, verdict: null};
+  });
+}
+
+/* ---------------- every sample's statistics ---------------- */
+async function computeAll() {
+  if (state.busy) return;
+  const token = {done: 0, stop: false};
+  state.busy = token; syncUI();
+  for (const s of state.samples) {
+    if (token.stop) break;
+    const held = cache.has(s.id);
+    try {
+      const f = await load(s);
+      s.stats = statsRow(s, f, gateSample(f, gateOf(s)));
+      if (!held) cache.delete(s.id); // read for the table only: do not fill the cache with it
+    } catch (e) { s.stats = null; toast(e.message); }
+    token.done++;
+    if (token.done % 4 === 0) { renderTable(); syncUI(); await new Promise(r => setTimeout(r, 0)); }
+  }
+  state.busy = null; state.stale = token.stop;
+  const s = cur(); if (s && !cache.has(s.id)) await load(s);
+  schedule();
+}
+
+/* ---------------- gates in and out ---------------- */
+function gatesJson() {
+  const out = state.gates.map(g => ({
+    description: 'Gates from the EDMS flow gating viewer', name: g.name,
+    channels: Object.assign({}, state.ch), axis_log10_min: state.lo,
+    P1: {x: 'fsc_a', y: 'ssc_a', pts: g.P1.pts}, P2: {x: 'fsc_a', y: 'fsc_h', pts: g.P2.pts},
+    P3: {x: 'fsc_a', y: 'apc_h', y_log: true, pts: g.P3.pts},
+    thresholds_raw: {b530: g.thr.b530, y615: g.thr.y615}, axes: g.axes
+  }));
+  state.samples.filter(s => s.override).forEach(s => {
+    const g = s.override;
+    out.push({description: 'Gates from the EDMS flow gating viewer', name: g.name + ' · ' + s.specimen + ' · ' + s.sample,
+      specimen: s.specimen, sample: s.sample, channels: Object.assign({}, state.ch), axis_log10_min: state.lo,
+      P1: {x: 'fsc_a', y: 'ssc_a', pts: g.P1.pts}, P2: {x: 'fsc_a', y: 'fsc_h', pts: g.P2.pts},
+      P3: {x: 'fsc_a', y: 'apc_h', y_log: true, pts: g.P3.pts},
+      thresholds_raw: {b530: g.thr.b530, y615: g.thr.y615}, axes: g.axes});
+  });
+  return JSON.stringify(out.length === 1 ? out[0] : out, null, 1);
+}
+function readGate(raw, i) {
+  const g = emptyGate(raw.name || 'Gate ' + (i + 1));
+  for (const gk of GATE_KEYS) if (raw[gk] && Array.isArray(raw[gk].pts)) g[gk] = {pts: raw[gk].pts.map(p => p.slice())};
+  if (raw.thresholds_raw) Object.assign(g.thr, raw.thresholds_raw);
+  if (raw.axes) g.axes = raw.axes;
+  g.channels = raw.channels || {};
+  return g;
+}
+function loadGates(text) {
+  const raw = JSON.parse(text), list = Array.isArray(raw) ? raw : [raw];
+  if (!list.length) throw new Error('That gates file is empty.');
+  const shared = [], per = [];
+  list.forEach((x, i) => (x.specimen && x.sample ? per : shared).push([x, i]));
+  state.gates = (shared.length ? shared : [[list[0], 0]]).map(([x, i]) => readGate(x, i));
+  const f = cur() ? cache.get(cur().id) : null;
+  const names = f ? new Set(f.names) : null;
+  const ch = list[0].channels || {};
+  for (const k of CHANNELS) if (ch[k] && (!names || names.has(ch[k]))) state.ch[k] = ch[k];
+  if (isFinite(list[0].axis_log10_min)) state.lo = list[0].axis_log10_min;
+  state.samples.forEach(s => { s.override = null; if (s.gateIdx >= state.gates.length) s.gateIdx = 0; });
+  for (const [x, i] of per) {
+    const s = state.samples.find(y => y.specimen === x.specimen && y.sample === x.sample);
+    if (s) s.override = readGate(x, i);
+  }
+  markStale();
+}
+async function save(kind, name, body, type) {
+  if (state.served) {
+    try {
+      const res = await fetch(kind + '?name=' + encodeURIComponent(name), {method: 'POST', headers: {'Content-Type': type}, body});
+      if (!res.ok) throw new Error(await res.text());
+      toast('Saved to ' + (await res.json()).path);
+      return;
+    } catch (e) { toast('Could not save on the server (' + e.message + '); downloading instead.'); }
+  }
+  download(name, body, type);
+}
+function resultsCsv() {
+  const rows = state.samples.map(s => s.stats).filter(Boolean);
+  if (!rows.length) return '';
+  const cols = Object.keys(rows[0]);
+  return [cols.join(',')].concat(rows.map(r => cols.map(c => {
+    const v = r[c];
+    return typeof v === 'string' ? '"' + v.replace(/"/g, '""') + '"' : (isFinite(v) ? (Number.isInteger(v) ? v : v.toFixed(4)) : '');
+  }).join(','))).join('\n');
+}
+function exportPng() {
+  const cs = [...document.querySelectorAll('#plots canvas')]; if (!cs.length) return;
+  const cols = Math.min(4, cs.length), rows = Math.ceil(cs.length / cols), w = LW * DPR, h = LH * DPR;
+  const out = document.createElement('canvas'); out.width = w * cols; out.height = h * rows + 60;
+  const c = out.getContext('2d');
+  c.fillStyle = '#fff'; c.fillRect(0, 0, out.width, out.height);
+  c.fillStyle = '#1B2733'; c.font = '600 30px "Avenir Next","Segoe UI",Arial,sans-serif'; c.textBaseline = 'middle';
+  c.fillText(cur().specimen + ' · ' + cur().sample, 20, 30);
+  cs.forEach((cv, i) => c.drawImage(cv, (i % cols) * w, 60 + Math.floor(i / cols) * h, w, h));
+  out.toBlob(b => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+    a.download = cur().specimen.replace(/\W+/g, '_') + '_' + cur().sample + '_gating.png'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  });
+}
+
+/* ---------------- start ---------------- */
+async function session() {
+  let s;
+  try {
+    const res = await fetch('session.json');
+    if (!res.ok) return false;
+    s = await res.json();
+  } catch (e) { return false; }
+  state.served = true; state.out = s.out || '';
+  $('#srcNote').textContent = 'Served by edms; the files stay on this machine.';
+  $('#saveNote').textContent = 'Save writes into ' + (s.out || 'the working directory') + '.';
+  if (Array.isArray(s.gates) && s.gates.length) {
+    state.gates = s.gates.map((g, i) => readGate(g, i));
+    const ch = s.gates[0].channels || {};
+    for (const k of CHANNELS) if (ch[k]) state.ch[k] = ch[k];
+    if (isFinite(s.gates[0].axis_log10_min)) state.lo = s.gates[0].axis_log10_min;
+  }
+  addSamples((s.samples || []).map(x => ({
+    id: 's' + x.index, specimen: x.specimen, sample: x.sample, file: x.file,
+    url: 'fcs/' + x.index, gateIdx: Math.max(0, x.gate), override: null, stats: null, verdict: x.verdict
+  })));
+  return true;
+}
+function init() {
+  const drop = $('#drop');
+  $('#pickFolder').addEventListener('click', () => $('#folderPicker').click());
+  $('#pickFiles').addEventListener('click', () => $('#filePicker').click());
+  for (const id of ['folderPicker', 'filePicker']) {
+    $('#' + id).addEventListener('change', () => { addSamples(fromFiles($('#' + id).files)); $('#' + id).value = ''; });
+  }
+  ['dragenter', 'dragover'].forEach(ev => window.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => window.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+  window.addEventListener('drop', e => { const fs = [...(e.dataTransfer ? e.dataTransfer.files : [])]; if (fs.length) addSamples(fromFiles(fs)); });
+
+  $('#tree').addEventListener('click', e => {
+    const el = e.target.closest('[data-id]'); if (!el) return;
+    state.cur = state.samples.findIndex(s => s.id === el.dataset.id); schedule();
+  });
+  $('#tbl').addEventListener('click', e => {
+    const tr = e.target.closest('tr[data-id]'); if (!tr) return;
+    state.cur = state.samples.findIndex(s => s.id === tr.dataset.id); schedule();
+  });
+  $('#filter').addEventListener('input', () => { state.filter = $('#filter').value.trim(); renderTree(); });
+  $('#applyAll').addEventListener('change', () => { state.applyAll = $('#applyAll').checked; schedule(); });
+  $('#gateSel').addEventListener('change', () => {
+    const s = cur(); if (!s) return;
+    s.gateIdx = +$('#gateSel').value; s.override = null; markStale(); schedule();
+  });
+  $('#resetOne').addEventListener('click', () => { const s = cur(); if (s) { s.override = null; markStale(); schedule(); } });
+  $('#resetAll').addEventListener('click', () => { state.samples.forEach(s => { s.override = null; }); markStale(); schedule(); });
+  $('#autoFit').addEventListener('click', () => {
+    const s = cur(), f = s && cache.get(s.id); if (!f) return;
+    try { edit(g => autoFit(f, g)); } catch (e) { toast(e.message); }
+  });
+  $('#axFit').addEventListener('click', () => {
+    const s = cur(), f = s && cache.get(s.id); if (!f) return;
+    edit(g => fitAxes(f, g));
+  });
+  const chMap = {chTime: 'time', chFscA: 'fsc_a', chSscA: 'ssc_a', chFscH: 'fsc_h', chApcH: 'apc_h', chB530: 'b530', chY615: 'y615'};
+  for (const id in chMap) $('#' + id).addEventListener('change', () => { state.ch[chMap[id]] = $('#' + id).value || null; markStale(); schedule(); });
+  for (const [id, k] of [['nB530', 'b530'], ['nY615', 'y615']]) {
+    $('#' + id).addEventListener('input', () => { const v = parseFloat($('#' + id).value); if (v > 0) edit(g => { g.thr[k] = v; }); });
+  }
+  $('#lo').addEventListener('input', () => { const v = parseFloat($('#lo').value); if (isFinite(v)) { state.lo = v; schedule(); } });
+  $('#dot').addEventListener('input', () => { state.dot = parseFloat($('#dot').value); $('#dotO').textContent = state.dot.toFixed(1); schedule(); });
+  $('#maxPts').addEventListener('input', () => { state.maxPts = parseInt($('#maxPts').value, 10); $('#maxPtsO').textContent = fmtSI(state.maxPts); schedule(); });
+  $('#dens').addEventListener('change', () => { state.density = $('#dens').checked; schedule(); });
+  $('#bins').addEventListener('input', () => { const v = parseInt($('#bins').value, 10); if (v >= 20) { state.bins = Math.min(400, v); schedule(); } });
+  $('#computeAll').addEventListener('click', computeAll);
+  $('#cancelAll').addEventListener('click', () => { if (state.busy) state.busy.stop = true; });
+  $('#dlGates').addEventListener('click', () => { if (state.gates.length) save('gates', 'gates.json', gatesJson(), 'application/json'); });
+  $('#dlCsv').addEventListener('click', () => {
+    const csv = resultsCsv();
+    if (!csv) { toast('No results yet. Press “Compute every sample” first.'); return; }
+    save('results', 'gating_results.csv', csv, 'text/csv');
+  });
+  $('#dlPng').addEventListener('click', exportPng);
+  $('#ldGates').addEventListener('click', () => $('#gatePicker').click());
+  $('#gatePicker').addEventListener('change', async () => {
+    try { loadGates(await $('#gatePicker').files[0].text()); toast('Gates loaded.'); }
+    catch (e) { toast(e.message); }
+    $('#gatePicker').value = ''; schedule();
+  });
+  $('#dotO').textContent = state.dot.toFixed(1);
+  $('#maxPtsO').textContent = fmtSI(state.maxPts);
+  session().then(() => schedule());
+}
+document.addEventListener('DOMContentLoaded', init);
+</script>
+</body>
+</html>

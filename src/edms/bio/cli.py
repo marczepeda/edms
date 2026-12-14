@@ -453,6 +453,7 @@ def add_subparser(subparsers, formatter_class=None):
     '''
     edms.bio.fcs:
     - ncf_to_fcs(): convert every sample holding data in a NovoCyte .ncf file to FCS 3.1 files
+    - viewer(): open the gating viewer on a sample, a plate, or a whole run
     '''
     parser_fcs = subparsers.add_parser("fcs", help="Flow cytometry standard files", description="Flow cytometry standard files", formatter_class=formatter_class)
     subparsers_fcs = parser_fcs.add_subparsers()
@@ -467,6 +468,19 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fcs_ncf.add_argument("-q", "--quiet", dest="show", action="store_false", help="Don't print a line per converted sample", default=True)
 
     parser_fcs_ncf.set_defaults(func=fcs.ncf_to_fcs)
+
+    # viewer(): open the gating viewer on a sample, a plate, or a whole run
+    parser_fcs_viewer = subparsers_fcs.add_parser("viewer", help="Open the flow gating viewer in a browser", description="Open the flow gating viewer on a sample, a plate, or a whole run. Every sample is drawn on the same seven plots (all events against time, P1 on FSC-A x SSC-A, P2 on FSC-A x FSC-H, P3 on FSC-A x APC-H, then the P3 population on B530-A x Y615-A with a histogram of each) and the gates can be dragged for 1 sample or for every sample at once.", formatter_class=formatter_class)
+
+    parser_fcs_viewer.add_argument("-i", "--pt", type=str, nargs="+", help="Input .fcs file(s), directory of .fcs files (searched recursively), or glob pattern (Default: none; choose the files in the browser)", default=None)
+    parser_fcs_viewer.add_argument("-g", "--gates", type=str, nargs="+", help="Gate file(s) the samples open with: .json as the viewer saves them, or a NovoExpress .nct template, whose P1/P2/P3 polygons and stain markers are read straight out of it. A .json holding a list contributes every gate in it", default=None)
+    parser_fcs_viewer.add_argument("-gm", "--gate_mapping", type=str, choices=list(fcs.GATE_MAPPINGS), default="normal_bubble", help="How a list of gates is spread over the samples: normal_bubble (gate 1 to the clean wells & gate 2 to the wells fcs_glitch() flagged), per_specimen (1 gate per specimen, in order, starting over at the end of the list), or per_sample (the same within each specimen). A single gate goes to every sample whatever this says.")
+    parser_fcs_viewer.add_argument("-o", "--out", type=str, help="Directory the viewer's Save buttons write into (Default: the directory given to -i, else the working directory)", default=None)
+    parser_fcs_viewer.add_argument("-p", "--port", type=int, help="Port to serve on (Default: 0; a free one the operating system picks)", default=0)
+    parser_fcs_viewer.add_argument("-nb", "--no_browser", dest="browser", action="store_false", help="Don't open a browser; just print the address", default=True)
+    parser_fcs_viewer.add_argument("-q", "--quiet", dest="show", action="store_false", help="Don't print the run & the requests the page makes", default=True)
+
+    parser_fcs_viewer.set_defaults(func=fcs.viewer)
 
     '''
     edms.bio.fastq:
