@@ -18,12 +18,16 @@ Usage:
 - fcs_summary(): summarize a set of FCS files into 1 row per file
 - fcs_glitch(): flag the wells of a run whose FSC/SSC trigger glitched
 
+[Flow cytometry x NGS]
+- ngs_pair(): pair the wells of a flow run with the NGS samples taken from them
+
 [Flow cytometry viewer]
 - viewer(): open the gating viewer on a sample, a plate, or a whole run
 - viewer_manifest(): list the FCS files of a run as 1 row per sample
 - viewer_gates(): read gate file(s) into the list of gates the viewer applies
 - nct_gates(): list the gates a NovoExpress .nct template draws
 - nct_to_gate(): turn a NovoExpress .nct template into 1 gate the viewer opens with
+- viewer_shared(): the gates of a list that are spread over a run, not a named sample's own
 - viewer_assign(): pick the gate every sample of a run opens with
 - viewer_html(): path to the gating viewer page bundled with edms
 
@@ -604,6 +608,115 @@ def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str=
                 print(f"  {name(row)}: {int(row[events])} event(s)")
     return df
 
+# Flow cytometry x NGS
+def _ngs_id_of(sample: str, ngs_ids: list) -> str | None:
+    '''Return the NGS ID an NGS sample name was built from, or None where none fits.'''
+    hits = [id for id in ngs_ids
+            if sample == id or (sample.startswith(id) and not sample[len(id)].isalnum())]
+    return max(hits, key=len) if hits else None
+
+def ngs_pair(df: pd.DataFrame | str, df_samples: pd.DataFrame | str, keys: list | str,
+             df_ngs: pd.DataFrame | str=None, sample_col: str='Sample', sep: str='-',
+             ngs_id_col: str='NGS ID', ngs_sample_col: str='fastq_file', cols: list | str=None,
+             sheet_name: str='Samples', show: bool=True) -> pd.DataFrame:
+    '''
+    ngs_pair(): pair the wells of a flow run with the NGS samples taken from them
+
+    Parameters:
+    df (dataframe | str): 1 row per well (or file path), as a NovoExpress statistics export holds it
+    df_samples (dataframe | str): NGS samples dataframe (or file path), as ngs.pcrs() consumes it:
+                                  1 row per NGS sample, holding ngs_id_col & every keys column
+    keys (list | str): df_samples column(s) that sample_col spells out, in the order it spells them
+                       (i.e., ['Cell Line Abbreviation','Virus, uL','Replicate'] for 'MTP-2.5-1')
+    df_ngs (dataframe | str, optional): 1 row per NGS sample (or file path), as
+                                        fastq.signatures_per_sample() returns; merged on ngs_id_col
+                                        (Default: None => the NGS ID alone is carried onto the well)
+    sample_col (str, optional): well name column in df (Default: 'Sample')
+    sep (str, optional): what separates the keys inside a well name (Default: '-')
+    ngs_id_col (str, optional): NGS ID column name in df_samples (Default: 'NGS ID')
+    ngs_sample_col (str, optional): sample name column in df_ngs, which holds the NGS ID followed by
+                                    whatever the sequencer added (Default: 'fastq_file')
+    cols (list | str, optional): further df_samples column(s) carried onto the well, i.e. 'Locus'
+                                 (Default: None => ngs_id_col alone)
+    sheet_name (str, optional): tab holding the NGS samples for an .xlsx df_samples (Default: 'Samples')
+    show (bool, optional): print what paired & what did not (Default: True)
+
+    Returns df with the keys parsed out of sample_col, ngs_id_col & cols from df_samples, and the
+    df_ngs columns where one was given. A well with no NGS sample keeps pd.NA in all of them.
+
+    Dependencies: pandas & io
+
+    Note: the well name is split from the right, so only the first key may hold sep itself. A name
+          that does not split into len(keys) fields, which is what a gates or control row looks
+          like, pairs with nothing rather than raising.
+
+    Note: the NGS sample name is matched to the NGS ID it starts with (the longest, where a run
+          holds an ID that is the start of another), so 'MUZ383-2001_S82_L001_R1_001.fastq' reaches
+          'MUZ383-2001'. Both tables must hold at most 1 row per NGS sample; 2 rows under 1 ID
+          raise rather than multiplying the wells.
+    '''
+    df = io.get(pt=df) if isinstance(df, str) else df.copy()
+    df.columns = [str(col).lstrip('﻿') for col in df.columns] # NovoExpress writes a BOM
+
+    df_samples = io.get(pt=df_samples) if isinstance(df_samples, str) else df_samples
+    if isinstance(df_samples, dict): # .xlsx holds 1 dataframe per tab
+        if sheet_name not in df_samples:
+            raise ValueError(f'No {sheet_name!r} tab; the file holds {list(df_samples)}')
+        df_samples = df_samples[sheet_name]
+    df_samples = df_samples.copy()
+
+    keys = [keys] if isinstance(keys, str) else list(keys)
+    cols = [] if cols is None else ([cols] if isinstance(cols, str) else list(cols))
+    cols = [col for col in dict.fromkeys([ngs_id_col] + cols) if col not in keys]
+    if sample_col not in df.columns:
+        raise ValueError(f'No {sample_col!r} column; the wells hold {list(df.columns)}')
+    missing = [col for col in keys + cols if col not in df_samples.columns]
+    if missing:
+        raise ValueError(f'No {missing} column(s); the NGS samples hold {list(df_samples.columns)}')
+    shared = df_samples.duplicated(subset=keys, keep=False)
+    if shared.any():
+        raise ValueError(f'{int(shared.sum())} NGS sample(s) share the same {keys}, so a well '
+                         f'cannot be paired with 1 of them: '
+                         f'{df_samples.loc[shared, keys + [ngs_id_col]].to_dict("records")}')
+
+    # The well name spells out the keys, so read them back out of it
+    parts = df[sample_col].astype(str).str.rsplit(sep, n=len(keys) - 1, expand=True)
+    for i, key in enumerate(keys):
+        values = parts[i] if i in parts.columns else pd.Series(pd.NA, index=df.index)
+        df[key] = (pd.to_numeric(values, errors='coerce')
+                   if pd.api.types.is_numeric_dtype(df_samples[key]) else values)
+
+    df = df.merge(df_samples[keys + cols].copy(), on=keys, how='left')
+
+    if df_ngs is not None:
+        df_ngs = io.get(pt=df_ngs) if isinstance(df_ngs, str) else df_ngs.copy()
+        if ngs_sample_col not in df_ngs.columns:
+            raise ValueError(f'No {ngs_sample_col!r} column; the NGS samples hold {list(df_ngs.columns)}')
+        ngs_ids = [str(id) for id in df_samples[ngs_id_col].dropna().unique()]
+        df_ngs[ngs_id_col] = [_ngs_id_of(str(sample), ngs_ids) for sample in df_ngs[ngs_sample_col]]
+        stray = df_ngs[df_ngs[ngs_id_col].isna()][ngs_sample_col].tolist()
+        df_ngs = df_ngs.dropna(subset=[ngs_id_col])
+        shared = df_ngs.duplicated(subset=[ngs_id_col], keep=False)
+        if shared.any():
+            raise ValueError(f'{int(shared.sum())} row(s) of df_ngs share an {ngs_id_col}, so a '
+                             f'well cannot be paired with 1 of them: '
+                             f'{sorted(set(df_ngs.loc[shared, ngs_id_col]))}')
+        df = df.merge(df_ngs, on=ngs_id_col, how='left')
+        if show and stray:
+            print(f'{len(stray)} NGS sample(s) match no {ngs_id_col} & are left out: {stray}')
+
+    if show:
+        paired = df[ngs_id_col].notna()
+        print(f'{int(paired.sum())} of {len(df)} well(s) paired with an NGS sample')
+        lonely = df.loc[~paired, sample_col].tolist()
+        if lonely:
+            print(f'{len(lonely)} well(s) with no NGS sample: {lonely}')
+        unused = sorted(set(df_samples[ngs_id_col].dropna().astype(str))
+                        - set(df.loc[paired, ngs_id_col].astype(str)))
+        if unused:
+            print(f'{len(unused)} NGS sample(s) with no well: {unused}')
+    return df
+
 # Flow cytometry viewer
 # How a list of gates is spread over the samples of a run
 GATE_MAPPINGS = ('normal_bubble', 'per_specimen', 'per_sample')
@@ -891,6 +1004,10 @@ def viewer_gates(gates: str | list=None, sample: str=None) -> list:
 
     Note: a gate file holding a list contributes every gate in it, so 1 file can carry the pair
           that 'normal_bubble' needs. A gate without a 'name' is named for its position.
+
+          A gate that carries a 'specimen' and a 'sample' is that one sample's own: the viewer
+          opens it on that sample alone & leaves every other sample on the shared gates, which
+          are the only ones gate_mapping spreads over the run.
     '''
     files = [gates] if isinstance(gates, str) else list(gates or [])
     out = []
@@ -921,6 +1038,18 @@ def viewer_gates(gates: str | list=None, sample: str=None) -> list:
             out.append(gate)
     return out
 
+def viewer_shared(gates: list) -> list:
+    '''
+    viewer_shared(): the gates of a list that are spread over a run, not a named sample's own
+
+    Parameters:
+    gates (list): gates, as viewer_gates() returns
+
+    Note: a gate carrying both a 'specimen' and a 'sample' belongs to that 1 sample, so it is
+          left out of the mapping & of the gate list the viewer's picker offers.
+    '''
+    return [gate for gate in gates or [] if not (gate.get('specimen') and gate.get('sample'))]
+
 def viewer_assign(manifest: pd.DataFrame, gates: list, mapping: str='normal_bubble',
                   verdicts: dict=None, show: bool=True) -> pd.DataFrame:
     '''
@@ -944,9 +1073,13 @@ def viewer_assign(manifest: pd.DataFrame, gates: list, mapping: str='normal_bubb
 
     Note: 1 gate (or none) goes to every sample whatever the mapping says. The viewer opens on
           these and the user may still re-gate a sample, or every sample, by hand.
+
+          A gate of a named sample's own is not spread over the run: viewer_shared() drops it
+          before the mapping, so 'Gate' indexes the gates that are left.
     '''
     if mapping not in GATE_MAPPINGS:
         raise ValueError(f'Unknown gate mapping {mapping!r}; pick one of {list(GATE_MAPPINGS)}')
+    gates = viewer_shared(gates)
     out = manifest.copy()
     if not len(out):
         out['Gate'] = pd.Series(dtype='int64')
@@ -1057,7 +1190,8 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
                                glob pattern, or list of any of those (Default: None; the page
                                opens empty & the files are chosen in the browser)
     gates (str | list, optional): gate .json file(s) and/or NovoExpress .nct template(s) the
-                                  samples open with (Default: None)
+                                  samples open with; a gate naming a 'specimen' and a 'sample'
+                                  opens on that sample alone (Default: None)
     gate_mapping (str, optional): how a list of gates is spread over the samples
                                   (Default: 'normal_bubble'; see viewer_assign())
     out (str, optional): directory the page's Save buttons write into (Default: None; the
@@ -1077,8 +1211,13 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
         columns=['Specimen', 'Sample', 'File', 'Path'])
     loaded = viewer_gates(gates, sample=manifest['Path'].iloc[0] if len(manifest) else None)
 
+    shared = viewer_shared(loaded) # a gate naming a specimen & sample is that sample's own
+    if show and len(shared) < len(loaded):
+        print(f'{len(loaded) - len(shared)} gate(s) belong to a named sample; '
+              f'{len(shared)} spread over the run')
+
     verdicts = None
-    if gate_mapping == 'normal_bubble' and len(loaded) > 1 and len(manifest):
+    if gate_mapping == 'normal_bubble' and len(shared) > 1 and len(manifest):
         if show:
             print(f'Reading {len(manifest)} file(s) to tell the bubbles from the clean wells...')
         summary = fcs_summary(list(manifest['Path']), channels=['FSC-A'], stats=['median'],

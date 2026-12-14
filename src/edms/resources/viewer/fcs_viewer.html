@@ -153,6 +153,10 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
       <button id="dlPng" class="ghost">Plots (PNG)</button>
       <input type="file" id="gatePicker" accept=".json" hidden>
     </div>
+    <div class="btns">
+      <button id="dlHtml" class="ghost">Save page (HTML)</button>
+    </div>
+    <div class="rng"><label for="rptScale">Page plot size</label><input type="range" id="rptScale" min="0.3" max="1" step="0.05" value="0.5"><output id="rptScaleO"></output></div>
     <p class="note" id="saveNote">Saved gates reload with <code>edms fcs viewer -g</code>.</p>
   </details>
 </aside>
@@ -1007,6 +1011,162 @@ function exportPng() {
   });
 }
 
+/* ---------------- the whole run, as one standalone page ---------------- */
+/** every sample's seven panels, drawn small, as a JPEG data URI */
+function sheetFor(f, g, r, scale) {
+  const cols = 4, rows = Math.ceil(PANELS.length / cols);
+  const w = Math.round(LW * scale), h = Math.round(LH * scale);
+  const sheet = document.createElement('canvas'), pane = document.createElement('canvas');
+  sheet.width = w * cols; sheet.height = h * rows;
+  const sc = sheet.getContext('2d');
+  sc.fillStyle = '#fff'; sc.fillRect(0, 0, sheet.width, sheet.height);
+  PANELS.forEach((p, i) => {
+    const spec = buildPanel(p, f, g, r);
+    if (spec.missing) return;
+    drawPlot(pane, spec);
+    sc.drawImage(pane, (i % cols) * w, Math.floor(i / cols) * h, w, h);
+  });
+  return sheet.toDataURL('image/jpeg', 0.78);
+}
+/** the report: the gates, every sample's statistics, and every sample's plots */
+function reportHtml(cards) {
+  const cols = Object.keys(cards[0].stats);
+  const num = c => !['Specimen', 'Sample', 'Gate', 'File'].includes(c);
+  const cell = (r, c) => {
+    const v = r[c];
+    return typeof v === 'string' ? esc(v)
+         : !isFinite(v) ? '' : (Number.isInteger(v) ? fmtInt(v) : v.toFixed(2));
+  };
+  const head = cols.map(c => `<th class="${num(c) ? 'n' : ''}">${esc(c)}</th>`).join('');
+  const body = cards.map((k, i) =>
+    `<tr data-i="${i}">` + cols.map(c =>
+      `<td class="${num(c) ? 'n' : ''}">${cell(k.stats, c)}</td>`).join('') + '</tr>').join('\n');
+  const plots = cards.map((k, i) =>
+    `<figure class="card" data-i="${i}" id="s${i}">
+       <figcaption><b>${esc(k.stats.Specimen)} · ${esc(k.stats.Sample)}</b>
+         <span>${fmtInt(k.stats.Events)} events · P3 ${fmtInt(k.stats['P3 events'])}
+         · EGFP+ ${(k.stats['B530+ % of P3'] || 0).toFixed(2)}%
+         · mCherry+ ${(k.stats['Y615+ % of P3'] || 0).toFixed(2)}%</span>
+         <span class="gt">${esc(k.stats.Gate)}</span></figcaption>
+       <img loading="lazy" alt="${esc(k.stats.Sample)} gating" src="${k.img}"></figure>`).join('\n');
+  const when = new Date().toLocaleString();
+  const gates = gatesJson();
+  const names = [...new Set(cards.map(k => k.stats.Gate))];
+  const END = '<\/script>';
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EDMS flow gating &mdash; ${esc(cards[0].stats.Specimen)}</title>
+<style>
+:root{--ink:#1B2733;--mut:#5A6B7B;--line:#D7DEE5;--bg:#F4F7F9;--acc:#1D6FA3}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15px/1.5 "Avenir Next","Segoe UI",Helvetica,Arial,sans-serif}
+header{background:#fff;border-bottom:1px solid var(--line);padding:22px 28px}
+h1{margin:0;font-size:21px}
+.sub{margin:6px 0 0;color:var(--mut);font-size:13px}
+main{padding:22px 28px;max-width:1500px;margin:0 auto}
+.bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+input[type=search]{flex:1;min-width:220px;padding:8px 11px;border:1px solid var(--line);
+  border-radius:7px;font:inherit;background:#fff}
+button{padding:8px 13px;border:1px solid var(--line);background:#fff;border-radius:7px;
+  font:inherit;cursor:pointer}button:hover{border-color:var(--acc);color:var(--acc)}
+label{color:var(--mut);font-size:13px;display:flex;gap:6px;align-items:center}
+section{background:#fff;border:1px solid var(--line);border-radius:10px;margin-bottom:22px}
+section>h2{margin:0;padding:13px 18px;font-size:14px;border-bottom:1px solid var(--line)}
+.scroll{overflow:auto;max-height:66vh}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:left}
+th{position:sticky;top:0;background:#fff;cursor:pointer;font-weight:600;z-index:1}
+th:hover{color:var(--acc)}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+tbody tr:hover{background:#F0F6FA}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(540px,1fr));gap:16px;padding:16px}
+.card{margin:0;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#fff}
+.card img{width:100%;display:block}
+figcaption{padding:9px 12px;border-bottom:1px solid var(--line);font-size:12.5px;
+  display:flex;flex-direction:column;gap:2px}
+figcaption span{color:var(--mut)}figcaption .gt{color:var(--acc)}
+.hide{display:none}
+pre{margin:0;padding:14px 18px;font-size:12px;overflow:auto;max-height:40vh}
+footer{color:var(--mut);font-size:12px;padding:0 28px 28px;max-width:1500px;margin:0 auto}
+</style></head><body>
+<header><h1>EDMS flow gating</h1>
+<p class="sub">${cards.length} sample(s) &middot; ${names.length} gate(s) &middot; saved ${esc(when)}</p></header>
+<main>
+  <div class="bar">
+    <input type="search" id="q" placeholder="Filter by specimen, sample or gate">
+    <label><input type="checkbox" id="pl" checked> Plots</label>
+    <button id="dg">Download the gates (JSON)</button>
+    <button id="dc">Download the table (CSV)</button>
+  </div>
+  <section><h2>Every sample</h2><div class="scroll">
+    <table id="t"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></section>
+  <section id="ps"><h2>Plots &mdash; all events, P1, P2, P3, then the P3 population</h2>
+    <div class="cards">${plots}</div></section>
+  <section><h2>The gates</h2><pre id="gj"></pre></section>
+</main>
+<footer>Written by the EDMS flow gating viewer. The plots are pictures; reopen the gates in the
+viewer with <code>edms fcs viewer -g &lt;the gates JSON&gt;</code> to change them.</footer>
+<script type="application/json" id="G">${JSON.stringify(JSON.parse(gates))}<\/script>
+<script>
+var G = document.getElementById('G').textContent;
+document.getElementById('gj').textContent = JSON.stringify(JSON.parse(G), null, 1);
+function dl(name, text, type){var a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([text],{type:type}));a.download=name;a.click();}
+document.getElementById('dg').onclick=function(){dl('gates.json',G,'application/json');};
+var rows=[].slice.call(document.querySelectorAll('#t tbody tr'));
+var cards=[].slice.call(document.querySelectorAll('.card'));
+document.getElementById('dc').onclick=function(){
+  var hs=[].slice.call(document.querySelectorAll('#t thead th')).map(function(h){return h.textContent;});
+  var out=[hs.join(',')];
+  rows.forEach(function(r){if(r.classList.contains('hide'))return;
+    out.push([].slice.call(r.cells).map(function(c){var v=c.textContent.replace(/,/g,'');
+      return /^[-\\d.]+$/.test(v)?v:'"'+c.textContent.replace(/"/g,'""')+'"';}).join(','));});
+  dl('gating_results.csv',out.join('\\n'),'text/csv');};
+document.getElementById('q').oninput=function(){
+  var q=this.value.toLowerCase();
+  rows.forEach(function(r){var on=!q||r.textContent.toLowerCase().indexOf(q)>-1;
+    r.classList.toggle('hide',!on);cards[+r.dataset.i].classList.toggle('hide',!on);});};
+document.getElementById('pl').onchange=function(){
+  document.getElementById('ps').classList.toggle('hide',!this.checked);};
+var dir={};
+[].slice.call(document.querySelectorAll('#t thead th')).forEach(function(th,i){
+  th.onclick=function(){
+    dir[i]=!dir[i];var s=dir[i]?1:-1;var tb=document.querySelector('#t tbody');
+    rows.sort(function(a,b){
+      var x=a.cells[i].textContent.replace(/,/g,''),y=b.cells[i].textContent.replace(/,/g,'');
+      var nx=parseFloat(x),ny=parseFloat(y);
+      if(!isNaN(nx)&&!isNaN(ny))return (nx-ny)*s;
+      return x.localeCompare(y)*s;});
+    rows.forEach(function(r){tb.appendChild(r);});};});
+${END}
+</body></html>`;
+}
+async function exportHtml() {
+  if (state.busy || !state.samples.length) return;
+  const token = {done: 0, stop: false};
+  state.busy = token; syncUI();
+  const scale = parseFloat($('#rptScale').value) || 0.5;
+  const cards = [];
+  for (const s of state.samples) {
+    if (token.stop) break;
+    const held = cache.has(s.id);
+    try {
+      const f = await load(s);
+      const g = gateOf(s), r = gateSample(f, g);
+      s.stats = statsRow(s, f, r);
+      cards.push({stats: s.stats, img: sheetFor(f, g, r, scale)});
+      if (!held) cache.delete(s.id);
+    } catch (e) { toast(s.sample + ': ' + e.message); }
+    token.done++;
+    if (token.done % 2 === 0) { renderTable(); syncUI(); await new Promise(r => setTimeout(r, 0)); }
+  }
+  state.busy = null; state.stale = token.stop;
+  const s = cur(); if (s && !cache.has(s.id)) await load(s);
+  schedule();
+  if (!cards.length) { toast('Nothing to save.'); return; }
+  save('results', 'gating_report.html', reportHtml(cards), 'text/html');
+}
+
 /* ---------------- start ---------------- */
 async function session() {
   let s;
@@ -1018,16 +1178,24 @@ async function session() {
   state.served = true; state.out = s.out || '';
   $('#srcNote').textContent = 'Served by edms; the files stay on this machine.';
   $('#saveNote').textContent = 'Save writes into ' + (s.out || 'the working directory') + '.';
+  const per = [];
   if (Array.isArray(s.gates) && s.gates.length) {
-    state.gates = s.gates.map((g, i) => readGate(g, i));
+    const shared = []; // a gate naming a specimen & sample belongs to that sample alone
+    s.gates.forEach((g, i) => (g.specimen && g.sample ? per : shared).push([g, i]));
+    state.gates = (shared.length ? shared : [[s.gates[0], 0]]).map(([g, i]) => readGate(g, i));
     const ch = s.gates[0].channels || {};
     for (const k of CHANNELS) if (ch[k]) state.ch[k] = ch[k];
     if (isFinite(s.gates[0].axis_log10_min)) state.lo = s.gates[0].axis_log10_min;
   }
   addSamples((s.samples || []).map(x => ({
     id: 's' + x.index, specimen: x.specimen, sample: x.sample, file: x.file,
-    url: 'fcs/' + x.index, gateIdx: Math.max(0, x.gate), override: null, stats: null, verdict: x.verdict
+    url: 'fcs/' + x.index, gateIdx: Math.max(0, Math.min(x.gate, state.gates.length - 1)),
+    override: null, stats: null, verdict: x.verdict
   })));
+  for (const [g, i] of per) {
+    const t = state.samples.find(y => y.specimen === g.specimen && y.sample === g.sample);
+    if (t) t.override = readGate(g, i);
+  }
   return true;
 }
 function init() {
@@ -1084,6 +1252,8 @@ function init() {
     save('results', 'gating_results.csv', csv, 'text/csv');
   });
   $('#dlPng').addEventListener('click', exportPng);
+  $('#dlHtml').addEventListener('click', exportHtml);
+  $('#rptScale').addEventListener('input', () => { $('#rptScaleO').textContent = parseFloat($('#rptScale').value).toFixed(2) + '\u00d7'; });
   $('#ldGates').addEventListener('click', () => $('#gatePicker').click());
   $('#gatePicker').addEventListener('change', async () => {
     try { loadGates(await $('#gatePicker').files[0].text()); toast('Gates loaded.'); }
@@ -1092,6 +1262,7 @@ function init() {
   });
   $('#dotO').textContent = state.dot.toFixed(1);
   $('#maxPtsO').textContent = fmtSI(state.maxPts);
+  $('#rptScaleO').textContent = parseFloat($('#rptScale').value).toFixed(2) + '\u00d7';
   session().then(() => schedule());
 }
 document.addEventListener('DOMContentLoaded', init);
