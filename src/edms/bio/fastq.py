@@ -1638,27 +1638,34 @@ def paired_regions(meta_dir: str, region1_dir: str, region2_dir: str, out_dir: s
     if return_dc: return paired_regions_dc  
 
 ### Signature
-def _signature_phred_summary(signature, alignment, read_quals, include_insertions=True, include_deletions=True):
+def _signature_event_query_positions(signature, alignment, read_quals, include_insertions=True, include_deletions=True):
     """
-    _signature_phred_summary() Return min/median/max Phred+33 qualities for bases changed in `signature`.
+    _signature_event_query_positions(): Return the read (query) positions each Signature event changed.
+
+    Returns 2 lists, parallel to `signature.snvs` & `signature.indels`: each entry holds the
+    query indexes that event touched, so an event can be scored on its own quality rather
+    than on a summary over the whole Signature.
 
     SNVs use the read base aligned to the reference position.
-    Insertions use inserted read bases.
-    Deletions read bases immediately 3' of deleted ref bases (i.e. where the read advanced but the reference did not) since there is no read base aligned to the deleted reference base.
+    Insertions use the inserted read bases.
+    Deletions use the read bases immediately 3' of the deleted ref bases (there is no read
+    base aligned to a deleted reference base).
     """
-    query_positions = []
-
     ref_blocks = alignment.aligned[0]
     query_blocks = alignment.aligned[1]
 
-    # SNVs: map ref position -> query position from aligned blocks
+    snv_positions = []
     for snv in signature.snvs:
+        hits = []
         for (rs, re), (qs, qe) in zip(ref_blocks, query_blocks):
             if rs <= snv.pos < re:
-                query_positions.append(qs + (snv.pos - rs))
+                hits.append(qs + (snv.pos - rs))
                 break
+        snv_positions.append(hits)
 
+    indel_positions = []
     for indel in signature.indels:
+        hits = []
         # Insertions: inserted query bases between aligned blocks
         if include_insertions and indel.ins and indel.dellen == 0:
             for i in range(1, len(ref_blocks)):
@@ -1668,7 +1675,7 @@ def _signature_phred_summary(signature, alignment, read_quals, include_insertion
                 curr_qs = query_blocks[i][0]
 
                 if curr_rs == prev_re and curr_rs == indel.pos:
-                    query_positions.extend(range(prev_qe, curr_qs))
+                    hits.extend(range(prev_qe, curr_qs))
                     break
 
         # Deletions: score read bases immediately 3' of deleted ref bases
@@ -1683,10 +1690,79 @@ def _signature_phred_summary(signature, alignment, read_quals, include_insertion
 
                 # Reference advanced, query did not: deletion in read
                 if prev_re == del_start and curr_rs == del_end:
-                    query_positions.extend(
-                        range(curr_qs, min(curr_qs + indel.dellen, len(read_quals)))
-                    )
+                    hits.extend(range(curr_qs, min(curr_qs + indel.dellen, len(read_quals))))
                     break
+
+        indel_positions.append(list(hits))
+
+    return snv_positions, indel_positions
+
+def _signature_event_quals(signature, alignment, read_quals, include_insertions=True, include_deletions=True):
+    """
+    _signature_event_quals(): Return the Phred+33 quality of each Signature event.
+
+    1 value per SNV & per indel, in the order they appear in `signature`. An event spanning
+    several read bases (an insertion, a deletion) takes the WORST of them, so a threshold
+    never keeps an event on the strength of its better half. An event whose bases fall off
+    the end of the read, or that could not be placed on the alignment, is given nan & is
+    treated as unfilterable (kept at every threshold), since there is no evidence to drop it on.
+
+    Parameters:
+    signature (Signature): read Signature
+    alignment: PairwiseAligner Alignment the Signature came from
+    read_quals (list): Phred+33 qualities of the read
+    include_insertions (bool, optional): score inserted bases (Default: True)
+    include_deletions (bool, optional): score the bases 3' of a deletion (Default: True)
+    """
+    snv_positions, indel_positions = _signature_event_query_positions(
+        signature=signature, alignment=alignment, read_quals=read_quals,
+        include_insertions=include_insertions, include_deletions=include_deletions)
+
+    def worst(positions):
+        vals = [read_quals[i] for i in positions if i < len(read_quals)]
+        return float(min(vals)) if vals else float('nan')
+
+    return [worst(p) for p in snv_positions], [worst(p) for p in indel_positions]
+
+def _filter_signature_by_phred(signature, snv_quals, indel_quals, min_phred: float):
+    """
+    _filter_signature_by_phred(): Drop the Signature events whose read bases are below `min_phred`.
+
+    A dropped event is read as reference at that position, which is the same call `qmask` makes
+    upstream in get_fastqs(): a base the instrument says it is unsure of should not be the reason
+    a read is held apart from WT or from its edit. Events with a nan quality are kept, since
+    nothing is known about them.
+
+    Parameters:
+    signature (Signature): read Signature
+    snv_quals (list): per-SNV quality, from _signature_event_quals()
+    indel_quals (list): per-indel quality, from _signature_event_quals()
+    min_phred (float): keep events at or above this Phred+33 score; 0 keeps everything
+    """
+    if not min_phred:
+        return signature
+
+    def keep(q):
+        return q != q or q >= min_phred      # q != q is True only for nan
+
+    return Signature(
+        snvs=tuple(snv for snv, q in zip(signature.snvs, snv_quals) if keep(q)),
+        indels=tuple(indel for indel, q in zip(signature.indels, indel_quals) if keep(q)),
+    )
+
+def _signature_phred_summary(signature, alignment, read_quals, include_insertions=True, include_deletions=True):
+    """
+    _signature_phred_summary() Return min/median/max Phred+33 qualities for bases changed in `signature`.
+
+    SNVs use the read base aligned to the reference position.
+    Insertions use inserted read bases.
+    Deletions read bases immediately 3' of deleted ref bases (i.e. where the read advanced but the reference did not) since there is no read base aligned to the deleted reference base.
+    """
+    snv_positions, indel_positions = _signature_event_query_positions(
+        signature=signature, alignment=alignment, read_quals=read_quals,
+        include_insertions=include_insertions, include_deletions=include_deletions)
+
+    query_positions = [i for positions in (snv_positions + indel_positions) for i in positions]
 
     if len(query_positions) == 0:
         return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
@@ -1697,6 +1773,74 @@ def _signature_phred_summary(signature, alignment, read_quals, include_insertion
         return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
 
     return min(vals), float(np.median(vals)), float(np.mean(vals)), max(vals), min(read_quals), float(np.median(read_quals)), float(np.mean(read_quals)), max(read_quals)
+
+def _signature_lookup(fastq_df_ref: pd.DataFrame, id_col: str, edit_col: str, signature_col: str) -> dict:
+    """
+    _signature_lookup(): Map each reference library Signature to its (edit, id), first row wins.
+
+    The exact-match search is otherwise a scan of the whole reference library per read, which is
+    paid again for every Phred threshold. The 'WT' & 'Not WT' rows are skipped: they are appended
+    copies of row 0 & carry its Signature, so they can never win the scan they are left out of.
+
+    Parameters:
+    fastq_df_ref (dataframe): reference library for this fastq file
+    id_col (str): id column name
+    edit_col (str): edit column name
+    signature_col (str): Signature column name
+    """
+    lookup = {}
+    for edit, id, id_signature in t.zip_cols(df=fastq_df_ref, cols=[edit_col, id_col, signature_col]):
+        if id in ('WT', 'Not WT') or not isinstance(id_signature, Signature):
+            continue
+        lookup.setdefault(id_signature, (edit, id))
+    return lookup
+
+def _classify_signature(signature, lookup: dict, fastq_df_ref: pd.DataFrame, id_col: str, edit_col: str,
+                        signature_col: str, cut_sites: list, ref_seq: str, cut_window: int, n_extra_nt: int) -> tuple:
+    """
+    _classify_signature(): Assign a read Signature to (id, edit, exact_match).
+
+    The same ladder count_signatures() has always walked -- exact match, then near match when
+    n_extra_nt is set, then a cut site outcome, then 'Not WT' -- pulled out so it can be walked
+    again per Phred threshold on a filtered Signature.
+
+    Parameters:
+    signature (Signature): read Signature, already filtered to the threshold being scored
+    lookup (dict): Signature -> (edit, id), from _signature_lookup()
+    fastq_df_ref (dataframe): reference library for this fastq file
+    id_col, edit_col, signature_col (str): column names
+    cut_sites (list): (id, edit, signature, cut_site, prefix) tuples
+    ref_seq (str): reference sequence
+    cut_window (int): nt either side of a cut site that counts as a cut site outcome
+    n_extra_nt (int): extra nucleotide differences allowed for a near match
+    """
+    # WT: an empty Signature, whether it started empty or lost its last event to the threshold
+    if not signature.snvs and not signature.indels:
+        return 'WT', 'WT', 'WT'
+
+    # Edit: exact Signature match in the reference library
+    hit = lookup.get(signature)
+    if hit is not None:
+        edit, id = hit
+        return id, edit, id
+
+    # Cut site outcome: indels/substitutions at a pegRNA cut site (other than the intended edit)
+    cut_site_outcome = _cut_site_outcome(signature=signature, cut_sites=cut_sites, ref_seq=ref_seq,
+                                         cut_window=cut_window) if len(cut_sites) > 0 else None
+    cut_site_id, cut_site_edit = cut_site_outcome if cut_site_outcome is not None else ("Not WT", "Not WT")
+
+    # Edit: near match (n extra nt) in the reference library
+    if n_extra_nt > 0:
+        signature_units = expand_signature_units(signature)
+        for edit, id, id_signature_units in t.zip_cols(
+                df=fastq_df_ref[(fastq_df_ref[id_col] != 'WT') & (fastq_df_ref[id_col] != 'Not WT')],
+                cols=[edit_col, id_col, f"{signature_col}_units"]):
+            if is_reference_match_with_n_extra_nt_or_less(query=signature_units,
+                                                          reference=id_signature_units,
+                                                          n_extra_nt=n_extra_nt):
+                return id, edit, cut_site_id
+
+    return cut_site_id, cut_site_edit, cut_site_id
 
 def _check_signature_frame(fastq_df_ref: pd.DataFrame, id_col: str, signature_ref_col: str, ref_seq: str):
     '''
@@ -1892,6 +2036,7 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                     df_motif5: pd.DataFrame | str=None, df_motif3: pd.DataFrame | str=None, fastq_col: str=None,  meta: pd.DataFrame | str=None, 
                     spacer_col: str='Spacer_sequence', ngRNA_spacer_col: str=None, cut_window: int=0, match_score: float = 2, mismatch_score: float = -1, open_gap_score: float = -10, extend_gap_score: float = -0.1, 
                     align_dims: tuple=(0,0), align_ckpt: int=10000, save_alignments: bool=False, return_df: bool=False, 
+                    min_phred: tuple | list | int = (0, 10, 15, 20, 25, 30), position_profile: bool=True,
                     literal_eval: bool=True, plot_suf: str=None, show: bool=False, sh: bool=False, **plot_kwargs) -> pd.DataFrame:
     ''' 
     count_signatures(): generate signatures from fastq read region alignments to WT sequence; count signatures, plot and return fastq signatures dataframe
@@ -1913,6 +2058,19 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     sequence (str, option 2): Target sequence; retrieved from 'config_key' or 'in_file' if not provided
     in_file (dataframe | str, option 3): Input file (.txt or .csv) with sequences for PrimeDesign. Format: target_name,target_sequence,aa_index (column names required)
 
+    min_phred (tuple | list | int, optional): Phred+33 thresholds to score every read at (Default: (0, 10, 15, 20, 25, 30))
+
+    Note: a read is classified by an exact match of its whole Signature, so 1 base the instrument is
+          unsure of is enough to hold it out of both 'WT' & its edit & drop it into 'Not WT'. Each
+          threshold re-scores the SAME alignments with the Signature events below it dropped (read as
+          reference, as get_fastqs()'s 'qmask' does upstream), which costs no extra alignment -- the
+          step that is ~98% of the runtime. 0 is always scored & is the unfiltered result: it keeps
+          '{out_file}', & every other threshold is written beside it as '{out_file}_Q{threshold}'.
+          Comparing them is the cheapest check that a run is not reporting sequencer error as biology:
+          if the outcome percentages move a lot between Q0 & Q20, base quality is driving them.
+
+    position_profile (bool, optional): save the per-position difference rate of each fastq file, which
+                                       is where a bad sequencing cycle shows up (Default: True)
     n_extra_nt (int, optional): number of extra nucleotide differences allowed for Signature match (Default: 0)
     df_motif5 (dataframe | str, optional): 5' motif dataframe (or file path)
     df_motif3 (dataframe | str, optional): 3' motif dataframe (or file path)
@@ -2050,6 +2208,13 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     df_ref[signature_col] = [parse_signature_literal(signature) for signature in df_ref[signature_col]]
 
     # Create output dataframe with counts and fraction from fastq files and reference dataframe
+    # Phred thresholds: 0 (unfiltered) is always scored & keeps the original filenames.
+    min_phred_ls = sorted({int(q) for q in ([min_phred] if isinstance(min_phred, (int, float)) else min_phred)} | {0})
+    extra_phred = [q for q in min_phred_ls if q > 0]
+    out_df_by_q = {q: pd.DataFrame() for q in extra_phred}
+    out_df2_by_q = {q: pd.DataFrame() for q in extra_phred}
+    position_profile_rows = []
+
     out_df = pd.DataFrame() # Individual edits
     out_df2 = pd.DataFrame() # Aggregate edits
     if n_extra_nt>0:
@@ -2339,6 +2504,11 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
         
         fastq_df_ref = pd.concat([fastq_df_ref, Not_WT_WT_df], ignore_index=True)
 
+        # Signature -> (edit, id) once per fastq file, so each threshold's exact-match search is a
+        # dict hit instead of another scan of the whole reference library per read.
+        signature_lookup = _signature_lookup(fastq_df_ref=fastq_df_ref, id_col=id_col, edit_col=edit_col,
+                                             signature_col=signature_col)
+
         # Expand Signature Units from Signature Objects in the reference dataframe
         if n_extra_nt > 0:
             fastq_df_ref[f"{signature_col}_units"] = [expand_signature_units(signature) if id != 'Not WT' and id != 'WT' else None for id,signature in t.zip_cols(df=fastq_df_ref, cols=[id_col,signature_col])]
@@ -2347,6 +2517,13 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
         print("Perform Alignments & Compute Signatures")
         if save_alignments==True: alignment_ls = []
         signature_ls = []
+        snv_quals_ls = []
+        indel_quals_ls = []
+        extra_id_ls = {q: [] for q in extra_phred}      # 1 list per threshold above 0
+        extra_edit_ls = {q: [] for q in extra_phred}
+        extra_exact_ls = {q: [] for q in extra_phred}
+        position_hits = np.zeros(len(ref_seq), dtype=np.int64)
+        position_reads = 0
         id_ls = []
         edit_ls = []
         exact_ls = []
@@ -2405,9 +2582,15 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                 if save_alignments==True: 
                     alignment_ls.append(None)
                 signature_ls.append(None)
+                snv_quals_ls.append(None)
+                indel_quals_ls.append(None)
                 id_ls.append(None)
                 edit_ls.append(None)
                 exact_ls.append(None)
+                for q in extra_phred:                   # a read with no region has no outcome at any threshold
+                    extra_id_ls[q].append(None)
+                    extra_edit_ls[q].append(None)
+                    extra_exact_ls[q].append(None)
                 read_phred_min_ls.append(None)
                 read_phred_median_ls.append(None)
                 read_phred_mean_ls.append(None)
@@ -2429,9 +2612,16 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
             
             # WT: no SNVs or indels
             if not signature.snvs and not signature.indels:
+                position_reads += 1
+                snv_quals_ls.append([])
+                indel_quals_ls.append([])
                 id_ls.append('WT')
                 edit_ls.append('WT')
                 exact_ls.append('WT')
+                for q in extra_phred:                   # nothing to drop, so WT at every threshold
+                    extra_id_ls[q].append('WT')
+                    extra_edit_ls[q].append('WT')
+                    extra_exact_ls[q].append('WT')
                 read_phred_min_ls.append(min(read_quals))
                 read_phred_median_ls.append(float(np.median(read_quals)))
                 read_phred_mean_ls.append(float(np.mean(read_quals)))
@@ -2458,41 +2648,43 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
             signature_phred_mean_ls.append(signature_phred_mean)
             signature_phred_max_ls.append(signature_phred_max)
             
-            # Edit: search for exact signature match in reference dataframe
-            found = False
-            for edit, id, id_signature in t.zip_cols(df=fastq_df_ref,cols=[edit_col, id_col, signature_col]):
-                if signature == id_signature: # Found exact match
-                    id_ls.append(id)
-                    edit_ls.append(edit)
-                    exact_ls.append(id)
-                    found = True
-                    break
+            # Per-event Phred, so a threshold can drop 1 bad base instead of the whole read
+            snv_quals, indel_quals = _signature_event_quals(signature=signature, alignment=alignment,
+                                                            read_quals=read_quals)
+            snv_quals_ls.append(snv_quals)
+            indel_quals_ls.append(indel_quals)
 
-            # Edit: search for near-match (n extra nt) in reference dataframe or cut site outcome or declare Not WT
-            if found == False:
-                # Cut site outcome: indels/substitutions at a pegRNA cut site (other than the intended edit)
-                cut_site_outcome = _cut_site_outcome(signature=signature, cut_sites=cut_sites, ref_seq=ref_seq, cut_window=cut_window) if len(cut_sites)>0 else None
-                cut_site_id, cut_site_edit = cut_site_outcome if cut_site_outcome is not None else ("Not WT", "Not WT")
+            # Per-position difference profile: a bad sequencing cycle is invisible in the outcome
+            # summary but stands out here as 1 column the whole run disagrees with the reference on.
+            position_reads += 1
+            for snv in signature.snvs:
+                if 0 <= snv.pos < len(position_hits):
+                    position_hits[snv.pos] += 1
 
-                found_w_error = False
-                if n_extra_nt>0: # Search for near match
-                    signature_units = expand_signature_units(signature) # Expand Signature Units
-                    for edit, id, id_signature_units in t.zip_cols(df=fastq_df_ref[(fastq_df_ref[id_col]!='WT') & (fastq_df_ref[id_col]!='Not WT')],
-                                                                    cols=[edit_col, id_col, f"{signature_col}_units"]):
-                        if is_reference_match_with_n_extra_nt_or_less(query=signature_units, 
-                                                                        reference=id_signature_units, 
-                                                                        n_extra_nt=n_extra_nt): # Found near match
-                            id_ls.append(id)
-                            edit_ls.append(edit)
-                            exact_ls.append(cut_site_id)
-                            found_w_error = True
-                            break
+            # Edit: exact match, else near match, else cut site outcome, else Not WT
+            id, edit, exact = _classify_signature(
+                signature=signature, lookup=signature_lookup, fastq_df_ref=fastq_df_ref, id_col=id_col,
+                edit_col=edit_col, signature_col=signature_col, cut_sites=cut_sites, ref_seq=ref_seq,
+                cut_window=cut_window, n_extra_nt=n_extra_nt)
+            id_ls.append(id)
+            edit_ls.append(edit)
+            exact_ls.append(exact)
 
-                # Cut site outcome or Not WT: no exact or near match found
-                if found_w_error == False:
-                    id_ls.append(cut_site_id)
-                    edit_ls.append(cut_site_edit)
-                    exact_ls.append(cut_site_id)
+            # The same ladder again per threshold, on the SAME alignment with the events the
+            # instrument is unsure of taken out; no read is re-aligned.
+            for q in extra_phred:
+                signature_q = _filter_signature_by_phred(signature=signature, snv_quals=snv_quals,
+                                                         indel_quals=indel_quals, min_phred=q)
+                if signature_q == signature:            # nothing dropped, so the outcome cannot change
+                    id_q, edit_q, exact_q = id, edit, exact
+                else:
+                    id_q, edit_q, exact_q = _classify_signature(
+                        signature=signature_q, lookup=signature_lookup, fastq_df_ref=fastq_df_ref,
+                        id_col=id_col, edit_col=edit_col, signature_col=signature_col,
+                        cut_sites=cut_sites, ref_seq=ref_seq, cut_window=cut_window, n_extra_nt=n_extra_nt)
+                extra_id_ls[q].append(id_q)
+                extra_edit_ls[q].append(edit_q)
+                extra_exact_ls[q].append(exact_q)
 
         # Create and save fastq_file dataframe w or w/o aligntments
         if save_alignments==True: 
@@ -2529,9 +2721,29 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                 'Signature_Phred_max': signature_phred_max_ls
             }) 
         
+        # Per-event Phred & the outcome at each threshold ride along in the SAME per-read file
+        # rather than 1 copy of it per threshold: the Signature of a read never changes, so a
+        # 2nd copy would be ~160 MB of near-duplicate for a run this size. With the per-event
+        # quality here, a threshold that is not in min_phred can still be derived downstream.
+        df_fastq['Signature_SNV_Phred'] = snv_quals_ls
+        df_fastq['Signature_Indel_Phred'] = indel_quals_ls
+        for q in extra_phred:
+            df_fastq[f'{id_col}_Q{q}'] = extra_id_ls[q]
+            df_fastq[f'{edit_col}_Q{q}'] = extra_edit_ls[q]
+            df_fastq[f'Exact_match_Q{q}'] = extra_exact_ls[q]
+
         io.save(obj=df_fastq,
                 file=os.path.join(out_dir,'Signature', f'{fastq_name}.csv'))
         memories.append(memory_timer(task=f"{fastq_name} (alignment/signature)"))
+
+        # Per-position difference rate for this fastq file
+        if position_profile and position_reads > 0:
+            for pos in range(len(position_hits)):
+                if position_hits[pos]:
+                    position_profile_rows.append({
+                        'fastq_file': fastq_file, 'position': pos, 'ref_base': ref_seq[pos],
+                        'reads': position_reads, 'count': int(position_hits[pos]),
+                        'percent': 100 * float(position_hits[pos]) / position_reads})
 
         # Add cut site outcome rows ('{edit} (ngRNA) indels' & '{edit} (ngRNA) non-indels')
         if len(cut_site_outcomes)>0:
@@ -2584,6 +2796,46 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
         del fastq_df_ref_by_id
         del fastq_df_ref_by_id_agg
 
+        # The same counts again per threshold, off the outcome columns already on df_fastq
+        for q in extra_phred:
+            id_col_q, edit_col_q = f'{id_col}_Q{q}', f'{edit_col}_Q{q}'
+            phred_by_id_q = (
+                df_fastq
+                .groupby(id_col_q, dropna=False)
+                .agg(
+                    Read_Phred_min_median=("Read_Phred_min", "median"),
+                    Read_Phred_mean_median=("Read_Phred_mean", "median"),
+                    Read_Phred_median_median=("Read_Phred_median", "median"),
+                    Read_Phred_max_median=("Read_Phred_max", "median"),
+                    Signature_Phred_min_median=("Signature_Phred_min", "median"),
+                    Signature_Phred_mean_median=("Signature_Phred_mean", "median"),
+                    Signature_Phred_median_median=("Signature_Phred_median", "median"),
+                    Signature_Phred_max_median=("Signature_Phred_max", "median"),
+                )
+                .reset_index()
+                .rename(columns={id_col_q: id_col})
+            )
+            counts_q = df_fastq[id_col_q].value_counts().reset_index()
+            counts_q.columns = [id_col, 'count']
+            by_id_q = pd.merge(left=fastq_df_ref, right=counts_q, on=id_col, how='left')
+            by_id_q[edit_col] = [id if isinstance(edit, float) else edit for edit, id in t.zip_cols(
+                df=by_id_q, cols=[edit_col, id_col])]
+            by_id_q.fillna(value={'count': 0}, inplace=True)
+            by_id_q = _count_fractions(fastq_df_ref_by=by_id_q, fastq_name=fastq_name)
+            by_id_q = pd.merge(left=by_id_q, right=phred_by_id_q, on=id_col, how='left')
+            by_id_q['fastq_file'] = [fastq_file]*len(by_id_q)
+            by_id_q['min_phred'] = q
+            out_df_by_q[q] = pd.concat([out_df_by_q[q], by_id_q], ignore_index=True)
+
+            by_id_q_agg = _aggregate_edit_outcomes(fastq_df_ref_by=by_id_q, id_col=id_col, edit_col=edit_col,
+                                                   cut_site_outcomes=cut_site_outcomes,
+                                                   edit_row={'fastq_file': [fastq_file]})
+            by_id_q_agg['min_phred'] = q
+            out_df2_by_q[q] = pd.concat([out_df2_by_q[q], by_id_q_agg], ignore_index=True)
+
+            del by_id_q
+            del by_id_q_agg
+
         # Merge Exact_match counts with reference dataframe [ID column], calculate fraction, & append to out dataframe
         if n_extra_nt>0:
             fastq_df_ref_by_exact = pd.merge(left=fastq_df_ref,right=df_fastq['Exact_match'].value_counts().reset_index(), left_on=id_col, right_on="Exact_match", how='left')
@@ -2619,6 +2871,17 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     
     io.save(obj=out_df, file=os.path.join(out_dir, out_file))
     io.save(obj=out_df2, file=os.path.join(out_dir, f"{'.'.join(out_file.split('.')[:-1])}_aggregate.{out_file.split('.')[-1]}"))
+
+    # 1 pair of count files per threshold, beside the unfiltered pair
+    out_stem, out_ext = '.'.join(out_file.split('.')[:-1]), out_file.split('.')[-1]
+    for q in extra_phred:
+        io.save(obj=out_df_by_q[q], file=os.path.join(out_dir, f"{out_stem}_Q{q}.{out_ext}"))
+        io.save(obj=out_df2_by_q[q], file=os.path.join(out_dir, f"{out_stem}_Q{q}_aggregate.{out_ext}"))
+
+    if position_profile and len(position_profile_rows) > 0:
+        io.save(obj=pd.DataFrame(position_profile_rows),
+                file=os.path.join(out_dir, '.count_signature',
+                                  f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_position_profile.csv'))
     if plot_suf is not None: 
         stack(df=out_df,x='fastq_file',y='fraction',cols=edit_col,vertical=False,
             palette_or_cmap='tab20',repeats=math.ceil(len(out_df[edit_col].unique())/20),cutoff_group='fastq_file',cutoff_value=0,legend_bbox_to_anchor=(0,-.1),legend_ncol=8,
@@ -2645,6 +2908,7 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
                     recursive: bool=False, signature_folder: str='Signature',
                     n_extra_nt: int=0, fastq_col: str=None, meta: pd.DataFrame | str=None,
                     stats: pd.DataFrame | str=None, fastq_suf: str='.fastq.gz', align_dims: tuple=(0,0),
+                    min_phred: tuple | list | int = (0, 10, 15, 20, 25, 30),
                     return_df: bool=False, literal_eval: bool=True, plot_suf: str=None, show: bool=False,
                     sh: bool=False, **plot_kwargs) -> pd.DataFrame:
     '''
@@ -2664,6 +2928,11 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
     signature_dir (dict | str): dictionary of signature dataframes (or directory with signature .csv files) from count_signatures()
     out_dir (str): directory for output files
     out_file (str): output filename
+
+    min_phred (tuple | list | int, optional): Phred+33 thresholds to recount at (Default: (0, 10, 15, 20, 25, 30)).
+                                              Read from the '{id_col}_Q{threshold}' columns count_signatures()
+                                              wrote; a threshold with no such column is skipped with a warning,
+                                              which is what happens with a 'Signature' directory from an older run.
 
     recursive (bool, optional): search 'signature_dir' recursively for 'signature_folder' directories & combine them
                                 into a single output; adds a 'signature_folder' column identifying the source
@@ -2797,6 +3066,13 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
                   'Signature_Phred_min','Signature_Phred_median','Signature_Phred_mean','Signature_Phred_max']
 
     # Create output dataframe with counts and fraction from signature dataframes and reference dataframe
+    # Phred thresholds: 0 (unfiltered) is always counted & keeps the original filenames.
+    min_phred_ls = sorted({int(q) for q in ([min_phred] if isinstance(min_phred, (int, float)) else min_phred)} | {0})
+    extra_phred = [q for q in min_phred_ls if q > 0]
+    out_df_by_q = {q: pd.DataFrame() for q in extra_phred}
+    out_df2_by_q = {q: pd.DataFrame() for q in extra_phred}
+    missing_phred_cols = set()
+
     out_df = pd.DataFrame() # Individual edits
     out_df2 = pd.DataFrame() # Aggregate edits
     if n_extra_nt>0:
@@ -2916,6 +3192,34 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
         del fastq_df_ref_by_id
         del fastq_df_ref_by_id_agg
 
+        # The same counts again per threshold, off the columns count_signatures() already wrote
+        for q in extra_phred:
+            id_col_q = f'{id_col}_Q{q}'
+            if id_col_q not in df_fastq.columns.tolist():
+                missing_phred_cols.add(q)
+                continue
+            counts_q = df_fastq[id_col_q].value_counts().reset_index()
+            counts_q.columns = [id_col, 'count']
+            by_id_q = pd.merge(left=fastq_df_ref, right=counts_q, on=id_col, how='left')
+            by_id_q[edit_col] = [id if isinstance(edit, float) else edit for edit, id in t.zip_cols(
+                df=by_id_q, cols=[edit_col, id_col])]
+            by_id_q.fillna(value={'count': 0}, inplace=True)
+            by_id_q = _count_fractions(fastq_df_ref_by=by_id_q, fastq_name=fastq_name)
+            by_id_q['fastq_file'] = [fastq_file]*len(by_id_q)
+            by_id_q['min_phred'] = q
+            out_df_by_q[q] = pd.concat([out_df_by_q[q], by_id_q], ignore_index=True)
+
+            edit_row_q = {'fastq_file': [fastq_file]}
+            if found_label is not None:
+                edit_row_q['signature_folder'] = [found_label]
+            by_id_q_agg = _aggregate_edit_outcomes(fastq_df_ref_by=by_id_q, id_col=id_col, edit_col=edit_col,
+                                                   cut_site_outcomes=cut_site_outcomes, edit_row=edit_row_q)
+            by_id_q_agg['min_phred'] = q
+            out_df2_by_q[q] = pd.concat([out_df2_by_q[q], by_id_q_agg], ignore_index=True)
+
+            del by_id_q
+            del by_id_q_agg
+
         # Merge Exact_match counts with reference dataframe [ID column], calculate fraction, & append to out dataframe
         if n_extra_nt>0:
             if 'Exact_match' not in df_fastq.columns.tolist():
@@ -2948,6 +3252,17 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
     io.save(obj=pd.DataFrame(memories, columns=['Task','Memory, MB','Time, s']),
             file=os.path.join(out_dir,'.count_signatures_dir', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_memories.csv'))
     if sh == True: io.combine(in_dir=os.path.join(out_dir,'.count_signatures_dir'), out_dir='./count_signatures_dir', out_file=f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}.log', suffixes=['.csv'])
+
+    if missing_phred_cols:
+        print(f"Warning: no '{id_col}_Q#' columns for Phred threshold(s) {sorted(missing_phred_cols)}; "
+              f"those counts were skipped. Rerun count_signatures() to write them.")
+
+    out_stem, out_ext = '.'.join(out_file.split('.')[:-1]), out_file.split('.')[-1]
+    for q in extra_phred:
+        if len(out_df_by_q[q]) == 0:
+            continue
+        io.save(obj=out_df_by_q[q], file=os.path.join(out_dir, f"{out_stem}_Q{q}.{out_ext}"))
+        io.save(obj=out_df2_by_q[q], file=os.path.join(out_dir, f"{out_stem}_Q{q}_aggregate.{out_ext}"))
 
     io.save(obj=out_df, file=os.path.join(out_dir, out_file))
     io.save(obj=out_df2, file=os.path.join(out_dir, f"{'.'.join(out_file.split('.')[:-1])}_aggregate.{out_file.split('.')[-1]}"))
