@@ -714,6 +714,152 @@ def test_glitch_names_the_columns_it_cannot_find():
 
 
 # --------------------------------------------------------------------------- #
+# ngs_pair()
+# --------------------------------------------------------------------------- #
+KEYS = ['Cell Line Abbreviation', 'Virus, uL', 'Replicate']
+
+
+@pytest.fixture
+def flow():
+    """A gates row, 3 untransduced wells, and the 3 wells that were sequenced."""
+    names = ['normal', 'MTP-0-1', 'MTP-0-2', 'MTP-0-3', 'MTP-2.5-1', 'MTP-10-1', 'MTP-40-1']
+    return pd.DataFrame({'Sample': names,
+                         'EGFP+ %': [0.0, 1.31, 1.31, 1.06, 17.34, 42.66, 48.69]})
+
+
+@pytest.fixture
+def samples():
+    """The NGS plan's Samples tab: 1 row per sequenced well."""
+    return pd.DataFrame({'NGS ID': ['MUZ383-2001', 'MUZ383-2002', 'MUZ383-2003'],
+                         'Cell Line Abbreviation': ['MTP'] * 3,
+                         'Virus, uL': [2.5, 10.0, 40.0],
+                         'Replicate': [1, 1, 1],
+                         'Locus': ['PEGO Green'] * 3})
+
+
+@pytest.fixture
+def counts():
+    """1 row per NGS sample, named the way the sequencer hands the fastq back."""
+    return pd.DataFrame({'fastq_file': [f'MUZ383-200{n}_S8{n + 1}_L001_R1_001.fastq'
+                                        for n in (1, 2, 3)],
+                         'Precise edit %': [14.8, 19.2, 19.3]})
+
+
+def test_pair_reaches_the_ngs_sample_the_well_was_taken_from(flow, samples):
+    df = fcs.ngs_pair(flow, samples, KEYS, show=False)
+    paired = df.set_index('Sample')['NGS ID']
+    assert paired['MTP-2.5-1'] == 'MUZ383-2001'
+    assert paired['MTP-10-1'] == 'MUZ383-2002'
+    assert paired['MTP-40-1'] == 'MUZ383-2003'
+
+
+def test_pair_leaves_a_well_with_no_ngs_sample_alone(flow, samples):
+    df = fcs.ngs_pair(flow, samples, KEYS, show=False)
+    assert df['NGS ID'].notna().sum() == 3
+    assert df[df['Sample'] == 'MTP-0-1']['NGS ID'].isna().all()
+    assert len(df) == len(flow) # no well is dropped, none is multiplied
+
+
+def test_pair_keeps_a_row_whose_name_spells_out_nothing(flow, samples):
+    df = fcs.ngs_pair(flow, samples, KEYS, show=False)
+    gates = df[df['Sample'] == 'normal']
+    assert len(gates) == 1
+    assert gates['NGS ID'].isna().all()
+
+
+def test_pair_reads_a_numeric_key_as_the_plan_holds_it(flow, samples):
+    df = fcs.ngs_pair(flow, samples, KEYS, show=False)
+    assert df['Virus, uL'].tolist()[4:] == [2.5, 10.0, 40.0]
+    assert pd.api.types.is_numeric_dtype(df['Virus, uL'])
+
+
+def test_pair_splits_the_name_from_the_right(samples):
+    flow = pd.DataFrame({'Sample': ['MT-P-2.5-1']}) # the cell line holds the separator
+    samples['Cell Line Abbreviation'] = ['MT-P'] * 3
+    df = fcs.ngs_pair(flow, samples, KEYS, show=False)
+    assert df['NGS ID'].tolist() == ['MUZ383-2001']
+
+
+def test_pair_carries_the_plan_columns_it_is_asked_for(flow, samples):
+    df = fcs.ngs_pair(flow, samples, KEYS, cols='Locus', show=False)
+    assert df[df['Sample'] == 'MTP-10-1']['Locus'].tolist() == ['PEGO Green']
+
+
+def test_pair_brings_the_ngs_metrics_onto_the_well(flow, samples, counts):
+    df = fcs.ngs_pair(flow, samples, KEYS, df_ngs=counts, show=False)
+    row = df[df['Sample'] == 'MTP-10-1'].iloc[0]
+    assert row['Precise edit %'] == 19.2
+    assert df[df['Sample'] == 'MTP-0-1']['Precise edit %'].isna().all()
+
+
+def test_pair_takes_the_longest_ngs_id_a_fastq_name_starts_with(samples, counts):
+    flow = pd.DataFrame({'Sample': ['MTP-2.5-1']})
+    samples.loc[len(samples)] = ['MUZ383-200', 'MTP', 99.0, 1, 'PEGO Green']
+    counts.loc[len(counts)] = ['MUZ383-200_S99_L001_R1_001.fastq', 1.0]
+    df = fcs.ngs_pair(flow, samples, KEYS, df_ngs=counts, show=False)
+    assert df['NGS ID'].tolist() == ['MUZ383-2001'] # not the shorter ID it also starts with
+    assert df['Precise edit %'].tolist() == [14.8]
+
+
+def test_pair_says_so_when_a_fastq_name_reaches_no_ngs_id(flow, samples, counts, capsys):
+    counts.loc[len(counts)] = ['MUZ999-9999_S1_L001_R1_001.fastq', 5.0]
+    fcs.ngs_pair(flow, samples, KEYS, df_ngs=counts)
+    assert 'MUZ999-9999' in capsys.readouterr().out
+
+
+def test_pair_counts_what_paired_and_what_did_not(flow, samples, capsys):
+    fcs.ngs_pair(flow, samples, KEYS)
+    out = capsys.readouterr().out
+    assert '3 of 7 well(s) paired' in out
+    assert 'MTP-0-1' in out # the wells with no NGS sample are named
+
+
+def test_pair_names_an_ngs_sample_that_reached_no_well(flow, samples, capsys):
+    samples.loc[len(samples)] = ['MUZ383-2004', 'MTP', 80.0, 1, 'PEGO Green']
+    fcs.ngs_pair(flow, samples, KEYS)
+    assert 'MUZ383-2004' in capsys.readouterr().out
+
+
+def test_pair_refuses_two_ngs_samples_that_share_a_well(flow, samples):
+    samples.loc[len(samples)] = ['MUZ383-2004', 'MTP', 40.0, 1, 'PEGO Green']
+    with pytest.raises(ValueError, match='share the same'):
+        fcs.ngs_pair(flow, samples, KEYS, show=False)
+
+
+def test_pair_refuses_two_ngs_rows_under_one_id(flow, samples, counts):
+    counts.loc[len(counts)] = ['MUZ383-2002_S83_L002_R1_001.fastq', 19.9]
+    with pytest.raises(ValueError, match='share an NGS ID'):
+        fcs.ngs_pair(flow, samples, KEYS, df_ngs=counts, show=False)
+
+
+def test_pair_names_the_columns_it_cannot_find(flow, samples):
+    with pytest.raises(ValueError, match="No 'Sample' column"):
+        fcs.ngs_pair(flow.rename(columns={'Sample': 'Well'}), samples, KEYS, show=False)
+    with pytest.raises(ValueError, match="No \\['Dose'\\] column"):
+        fcs.ngs_pair(flow, samples, ['Cell Line Abbreviation', 'Dose', 'Replicate'], show=False)
+
+
+def test_pair_strips_the_byte_order_mark_novoexpress_writes(flow, samples):
+    flow = flow.rename(columns={'Sample': '﻿Sample'})
+    assert fcs.ngs_pair(flow, samples, KEYS, show=False)['NGS ID'].notna().sum() == 3
+
+
+def test_pair_reads_the_plan_off_the_samples_tab(flow, samples, tmp_path):
+    pt = tmp_path / 'plan.xlsx'
+    with pd.ExcelWriter(pt) as writer:
+        pd.DataFrame({'Name': ['PE-REV1']}).to_excel(writer, sheet_name='Barcodes', index=False)
+        samples.to_excel(writer, sheet_name='Samples', index=False)
+    assert fcs.ngs_pair(flow, str(pt), KEYS, show=False)['NGS ID'].notna().sum() == 3
+
+
+def test_pair_says_which_tabs_the_plan_holds(flow, samples, tmp_path):
+    pt = tmp_path / 'plan.xlsx'
+    samples.to_excel(pt, sheet_name='Barcodes', index=False)
+    with pytest.raises(ValueError, match="No 'Samples' tab"):
+        fcs.ngs_pair(flow, str(pt), KEYS, show=False)
+
+
+# --------------------------------------------------------------------------- #
 # viewer_manifest()
 # --------------------------------------------------------------------------- #
 @pytest.fixture
@@ -981,6 +1127,47 @@ def test_assign_walks_the_list_over_the_samples_within_each_specimen():
     assert list(out['Gate']) == [0, 1, 0, 0, 1, 0]  # the count starts over at the next specimen
 
 
+def test_shared_leaves_out_a_gate_that_names_one_sample():
+    gates = [{'name': 'normal'}, {'name': 'bubble', 'specimen': 'Plate 1', 'sample': 'Sample62'}]
+    assert [g['name'] for g in fcs.viewer_shared(gates)] == ['normal']
+
+
+@pytest.mark.parametrize('gate', [{'name': 'half', 'specimen': 'Plate 1'},
+                                  {'name': 'half', 'sample': 'Sample1'},
+                                  {'name': 'empty', 'specimen': '', 'sample': 'Sample1'}])
+def test_shared_keeps_a_gate_that_names_only_half_a_sample(gate):
+    assert fcs.viewer_shared([gate]) == [gate] # it takes both to pick a sample out
+
+
+def test_shared_takes_no_gates():
+    assert fcs.viewer_shared([]) == [] and fcs.viewer_shared(None) == []
+
+
+def test_assign_spreads_only_the_shared_gates():
+    gates = [{'name': 'a'}, {'name': 'b'},
+             {'name': 'own', 'specimen': 'Specimen 1', 'sample': 'Sample 1'}]
+    out = fcs.viewer_assign(_manifest(specimens=2, samples=3), gates,
+                            mapping='per_sample', show=False)
+    assert list(out['Gate']) == [0, 1, 0, 0, 1, 0] # 'own' is not in the rotation
+
+
+def test_assign_puts_every_sample_on_the_1_shared_gate_beside_a_sample_gate():
+    gates = [{'name': 'normal'},
+             {'name': 'own', 'specimen': 'Specimen 1', 'sample': 'Sample 2'}]
+    out = fcs.viewer_assign(_manifest(specimens=1, samples=3), gates,
+                            mapping='per_specimen', show=False)
+    assert list(out['Gate']) == [0, 0, 0] # 1 gate is spread, so the mapping has nothing to do
+
+
+def test_gates_keep_the_sample_a_gate_names(tmp_path):
+    path = tmp_path / 'gates.json'
+    path.write_text(json.dumps([{'name': 'normal'},
+                                {'name': 'own', 'specimen': 'Plate 1', 'sample': 'Sample62'}]))
+    out = fcs.viewer_gates(str(path))
+    assert [(g.get('specimen'), g.get('sample')) for g in out] == [(None, None),
+                                                                   ('Plate 1', 'Sample62')]
+
+
 def test_assign_refuses_a_mapping_it_does_not_know():
     with pytest.raises(ValueError, match='Unknown gate mapping'):
         fcs.viewer_assign(_manifest(), [{'name': 'a'}, {'name': 'b'}], mapping='per_plate')
@@ -1000,6 +1187,20 @@ def test_viewer_page_is_bundled_and_draws_the_seven_panels():
     for key in ("key: 'time'", "key: 'p1'", "key: 'p2'", "key: 'p3'",
                 "key: 'quad'", "key: 'hb'", "key: 'hy'"):
         assert key in page
+
+
+def test_viewer_page_saves_the_whole_run_as_a_page():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="dlHtml"' in page and 'function exportHtml' in page
+    # the report it writes holds its own closing tag, which must not end the viewer's script
+    assert '<script type="application/json" id="G">' in page
+    assert page.count('</script>') == 1
+
+
+def test_viewer_page_opens_a_gate_that_names_one_sample_on_that_sample():
+    page = open(fcs.viewer_html()).read()
+    assert page.count('g.specimen && g.sample ? per : shared') == 1   # straight from session.json
+    assert page.count('x.specimen && x.sample ? per : shared') == 1   # and from a loaded file
 
 
 @pytest.fixture
