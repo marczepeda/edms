@@ -1905,6 +1905,10 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     out_dir (str): directory for output files
     out_file (str): output filename
 
+    Note: each fastq file is moved into a new '{fastq_dir}/processed' subdirectory once it has been fully counted.
+          If 'processed' already exists, 'processed1' is used instead, then 'processed2', & so on until the name is
+          free, so that fastq files from previous runs are never overwritten.
+
     config_key (str, option 1): Configuration key (FWD primer_REV primer) with 'sequence'
     sequence (str, option 2): Target sequence; retrieved from 'config_key' or 'in_file' if not provided
     in_file (dataframe | str, option 3): Input file (.txt or .csv) with sequences for PrimeDesign. Format: target_name,target_sequence,aa_index (column names required)
@@ -2051,7 +2055,20 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     if n_extra_nt>0:
         out_df3 = pd.DataFrame() # Individual edits minus extra nt differences
         out_df4 = pd.DataFrame() # Aggregate edits minus extra nt differences
-    for fastq_file in os.listdir(fastq_dir): # Iterate through fastq files
+
+    # List the fastq files before making the processed directory (so it is not listed as an input),
+    # then make 'processed' in fastq_dir; count up ('processed1', 'processed2', ...) until the name is
+    # free so that fastq files moved there by previous runs are never overwritten.
+    fastq_files = os.listdir(fastq_dir)
+    processed_dir = os.path.join(fastq_dir,'processed')
+    processed_i = 1
+    while os.path.exists(processed_dir):
+        processed_dir = os.path.join(fastq_dir,f'processed{processed_i}')
+        processed_i += 1
+    os.makedirs(processed_dir)
+    print(f'Created {processed_dir}')
+
+    for fastq_file in fastq_files: # Iterate through fastq files
         
         print(f"Processing {fastq_file}...") # Get reads
         regions = 0 # Keep track of # of reads with(out) regions
@@ -2587,6 +2604,10 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
 
         # Save memory & clear for next use
         del df_fastq
+
+        # Move the fastq file to the processed directory now that it has been fully used
+        shutil.move(os.path.join(fastq_dir,fastq_file), os.path.join(processed_dir,fastq_file))
+        print(f'Moved {fastq_file} to {processed_dir}')
 
     # Save, plot, and return
     memories.append(memory_timer(task='count_signature()'))

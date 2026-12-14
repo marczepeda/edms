@@ -795,6 +795,38 @@ def test_count_signatures_with_fastq_col_only_uses_that_fastqs_pegRNAs(tmp_path)
     assert out["ID"].tolist() == ["p1 indels", "Not WT"]           # p2's cut site is not searched for s1.fastq
 
 
+def test_count_signatures_moves_each_fastq_into_a_new_processed_folder(tmp_path):
+    lib = _cs_library()
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir()
+    for name in ("s1.fastq", "s2.fastq"):
+        _cs_write_fastq(fq_dir / name, {"wt": CS_REGION})
+
+    fastq.count_signatures(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(tmp_path / "out"), out_file='c.csv',
+                           sequence=CS_REGION)
+
+    assert sorted(p.name for p in fq_dir.iterdir()) == ["processed"]          # nothing left to re-count
+    assert sorted(p.name for p in (fq_dir / "processed").iterdir()) == ["s1.fastq", "s2.fastq"]
+
+
+def test_count_signatures_counts_up_when_processed_already_exists(tmp_path):
+    lib = _cs_library()
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir()
+    (fq_dir / "processed").mkdir()                                            # a previous run's folder
+    (fq_dir / "processed" / "s1.fastq").write_text("kept")
+    (fq_dir / "processed1").mkdir()
+    _cs_write_fastq(fq_dir / "s1.fastq", {"wt": CS_REGION})
+
+    fastq.count_signatures(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(tmp_path / "out"), out_file='c.csv',
+                           sequence=CS_REGION)
+
+    assert (fq_dir / "processed" / "s1.fastq").read_text() == "kept"          # previous run is not overwritten
+    assert (fq_dir / "processed2" / "s1.fastq").exists()
+
+
 def test_count_signatures_dir_counts_cut_site_outcomes_without_fastq_col(tmp_path):
     lib = _cs_library()
     reads = {"wt": CS_REGION, "del_peg_nick": CS_DEL_AT_PEG_NICK, "snv_peg_nick": CS_SNV_AT_PEG_NICK,
