@@ -389,3 +389,49 @@ def test_zscore_custom_out_col_and_save(tmp_path):
                      out_col="z_custom", file=str(tmp_path / "z.csv"))
     assert "z_custom" in out.columns
     assert (tmp_path / "z.csv").exists()
+
+
+# --------------------------------------------------------------------------- #
+# gmean()
+# --------------------------------------------------------------------------- #
+
+def test_gmean_hand_computed():
+    # exp(mean(log([1, 10, 100]))) = 10
+    assert st.gmean([1, 10, 100]) == pytest.approx(10.0)
+    assert st.gmean(pd.Series([2.0, 8.0])) == pytest.approx(4.0)
+
+
+def test_gmean_drops_non_positive_and_reports(capsys):
+    """The geometric mean is only defined over x > 0, so the count left out has to be visible."""
+    assert st.gmean([1, 10, 100, 0, -5, np.nan]) == pytest.approx(10.0)
+    out = capsys.readouterr().out
+    assert 'dropped 3 of 6' in out
+
+
+def test_gmean_quiet_when_asked(capsys):
+    st.gmean([1, 0], warn=False)
+    assert capsys.readouterr().out == ''
+
+
+def test_gmean_all_non_positive_is_nan(capsys):
+    assert np.isnan(st.gmean([0, -1, -2]))
+    assert 'no positive values' in capsys.readouterr().out
+
+
+def test_gmean_empty_is_nan():
+    assert np.isnan(st.gmean([], warn=False))
+
+
+def test_group_stats_gmean_and_count(capsys):
+    """group_stats() carries gmean, with gmean_n showing how many events it used."""
+    df = pd.DataFrame({'Line': ['A'] * 3 + ['B'] * 3,
+                       'PE-A': [1.0, 10.0, 100.0, 2.0, 8.0, -1.0]})
+    out = st.group_stats(df=df, group='Line', value_cols=['PE-A'],
+                         stats=['count', 'gmean', 'gmean_n'], dedupe=True)
+    out = out.set_index('Line')
+    assert out.loc['A', 'gmean_PE-A'] == pytest.approx(10.0)
+    assert out.loc['B', 'gmean_PE-A'] == pytest.approx(4.0)
+    assert out.loc['A', 'count_PE-A'] == 3 and out.loc['A', 'gmean_n_PE-A'] == 3
+    # count - gmean_n is the number the geometric mean left out.
+    assert out.loc['B', 'count_PE-A'] == 3 and out.loc['B', 'gmean_n_PE-A'] == 2
+    assert capsys.readouterr().out == ''  # Quiet per group

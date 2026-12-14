@@ -14,6 +14,10 @@ Usage:
 - fcs_write(): write an event dataframe to an FCS 3.1 file
 - ncf_to_fcs(): convert every sample holding data in a NovoCyte .ncf file to FCS 3.1 files
 
+[Fluorescence compensation]
+- spillover(): retrieve the $SPILLOVER matrix from an event dataframe as a dataframe
+- compensate(): apply a $SPILLOVER compensation matrix to an event dataframe
+
 [Flow cytometry QC]
 - fcs_summary(): summarize a set of FCS files into 1 row per file
 - fcs_glitch(): flag the wells of a run whose FSC/SSC trigger glitched
@@ -451,6 +455,96 @@ def _slug(text) -> str:
     Dependencies: re
     '''
     return re.sub(r'[^A-Za-z0-9._-]+', '_', str(text or '').strip()).strip('_') or 'sample'
+
+# Fluorescence compensation
+def spillover(df: pd.DataFrame | str, keyword: str=None) -> pd.DataFrame:
+    '''
+    spillover(): retrieve the $SPILLOVER matrix from an event dataframe as a dataframe
+
+    Parameters:
+    df (dataframe | str): event dataframe from io.read_fcs() (or file path to a .fcs file)
+    keyword (str, optional): keyword holding the matrix (Default: None; $SPILLOVER, then
+                             $COMP & SPILL, which older instruments write instead)
+
+    Dependencies: numpy, pandas, & io
+
+    Note: FCS3.1 3.3.3 writes the matrix as n, the n detector names, then the n x n values
+          row-major. Rows are the fluorochromes & columns the detectors they spill into, so
+          row i column j is the fraction of fluorochrome i that detector j reads. The returned
+          dataframe is indexed & named by those detectors. An identity matrix means the
+          instrument wrote the keyword without compensating anything.
+    '''
+    # Get dataframe from file path if needed
+    if type(df) == str: df = io.read_fcs(pt=df)
+
+    meta = {key.upper(): value for key, value in df.attrs.get('fcs', {}).items()}
+    keywords = [keyword] if keyword else ['$SPILLOVER', '$COMP', 'SPILL', '$SPILL']
+    raw = next((meta[key.upper()] for key in keywords if meta.get(key.upper())), None)
+    if raw is None:
+        raise ValueError(f"No spillover matrix in the FCS keywords; looked for {', '.join(keywords)}.")
+
+    tokens = [token.strip() for token in raw.split(',')]
+    try: n = int(tokens[0])
+    except (ValueError, IndexError): raise ValueError(f"Malformed spillover matrix (no leading detector count): {raw[:80]}")
+    if n <= 0: raise ValueError(f"Malformed spillover matrix (detector count {n}).")
+    if len(tokens) != 1 + n + n * n:
+        raise ValueError(f"Malformed spillover matrix: {n} detectors needs {1+n+n*n} comma separated "
+                         f"fields, got {len(tokens)}.")
+
+    detectors = tokens[1:1+n]
+    try: values = np.array([float(token) for token in tokens[1+n:]], dtype=np.float64).reshape(n, n)
+    except ValueError: raise ValueError(f"Malformed spillover matrix (non numeric coefficient): {raw[:80]}")
+    return pd.DataFrame(values, index=detectors, columns=detectors)
+
+def compensate(df: pd.DataFrame | str, matrix: pd.DataFrame=None, keyword: str=None,
+               file: str=None) -> pd.DataFrame:
+    '''
+    compensate(): apply a $SPILLOVER compensation matrix to an event dataframe
+
+    Parameters:
+    df (dataframe | str): event dataframe from io.read_fcs() (or file path to a .fcs file)
+    matrix (dataframe, optional): spillover matrix indexed & named by detector
+                                  (Default: None; the file's own $SPILLOVER)
+    keyword (str, optional): keyword holding the matrix when matrix is None (Default: None)
+    file (str, optional): output file path
+
+    Dependencies: numpy, pandas, io, spillover()
+
+    Note: the detectors read S x the true signal, so compensating inverts S. Only the detectors
+          the matrix names are touched; every other column (FSC, SSC, Time, the -H channels a
+          matrix over -A channels leaves out) passes through, as do df.attrs. Compensated
+          channels hold negative values, which a log axis cannot take; see offset_summary(floor).
+    '''
+    # Get dataframe from file path if needed
+    if type(df) == str: df = io.read_fcs(pt=df)
+    else: df = df.copy()
+
+    if matrix is None: matrix = spillover(df, keyword=keyword)
+    if list(matrix.index) != list(matrix.columns):
+        raise ValueError('Spillover matrix rows & columns must name the same detectors in the same order.')
+
+    detectors = [str(detector) for detector in matrix.columns]
+    missing = [detector for detector in detectors if detector not in df.columns]
+    if missing:
+        raise KeyError(f"Spillover names detector(s) the dataframe does not hold: {', '.join(missing)}")
+
+    values = matrix.to_numpy(dtype=np.float64)
+    if np.allclose(values, np.eye(len(detectors))):
+        print('Warning: the spillover matrix is the identity; the events are unchanged.')
+        if file is not None: io.save(df, file)
+        return df
+
+    try: inverse = np.linalg.inv(values)
+    except np.linalg.LinAlgError:
+        raise ValueError('Spillover matrix is singular & cannot be inverted.')
+
+    attrs = dict(df.attrs)
+    df[detectors] = df[detectors].to_numpy(dtype=np.float64) @ inverse
+    df.attrs = attrs
+    df.attrs['fcs_compensated'] = detectors
+
+    if file is not None: io.save(df, file)
+    return df
 
 # Flow cytometry QC
 # Channel statistics fcs_summary() measures, as {suffix: function over 1 channel's events}
@@ -1111,7 +1205,6 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
             httpd.serve_forever()
         except KeyboardInterrupt:
             print('\nGating viewer stopped')
-
 # Flow cytometry plots
 # 1 extra metric panel's settings; a spec overrides what it names & the rest fall back here
 _METRIC_DEFAULTS = {'x': None, 'df': None, 'axis': None, 'graph': 'bar_swarm', 'stat': 'mean',

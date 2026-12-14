@@ -192,7 +192,9 @@ def read_fcs(pt: str, transform: bool=True) -> pd.DataFrame:
 
     Note: columns are named by $PnN; FCS keywords are stored in df.attrs['fcs'],
           the version in df.attrs['fcs_version'], and per channel details ($PnN, $PnS,
-          $PnB, $PnR, $PnE, $PnG) in df.attrs['fcs_channels']. $PnG gain is not applied.
+          $PnB, $PnR, $PnE, $PnG) in df.attrs['fcs_channels']. $PnG gain is not applied,
+          and neither is $SPILLOVER compensation (see bio.fcs.compensate()). A file holding
+          more than 1 dataset ($NEXTDATA) reads its first dataset & warns about the rest.
     '''
     with open(pt,'rb') as f:
 
@@ -226,6 +228,12 @@ def read_fcs(pt: str, transform: bool=True) -> pd.DataFrame:
             smeta.pop('',None)
             meta.update(smeta)
             kw.update({key.upper(): value for key,value in smeta.items()})
+
+        # $NEXTDATA names a further dataset in the same file; the HEADER offsets name the first,
+        # so the first is what gets read & the rest are announced rather than passed over silently.
+        nextdata = _fcs_int(kw.get('$NEXTDATA'))
+        if nextdata>0:
+            print(f"Warning: $NEXTDATA/{nextdata} - the file holds more than 1 dataset & only the first was read.\nFile: {pt}")
 
         # DATA segment offsets: the HEADER holds 0 when the offsets do not fit in 8 ASCII bytes
         if data_start==0 or data_end==0:

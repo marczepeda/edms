@@ -7,6 +7,7 @@ touches the real filesystem outside pytest's temp area.
 import os
 import shlex
 import subprocess
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -1110,3 +1111,89 @@ def test_get_dir_fcs(tmp_path):
     dc = io.get_dir(str(tmp_path), suf=".fcs", recursive=True)
     assert set(dc) == {"a", os.path.join("sub", "b")}
     assert np.allclose(dc[os.path.join("sub", "b")]["X"], [3.0])
+
+
+def test_get_fcs_nextdata_reads_first_dataset_and_warns(tmp_path, capsys):
+    """A file holding more than 1 dataset reads its first and says the rest went unread."""
+    import numpy as np
+    data = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    pt = tmp_path / "multi.fcs"
+    _write_fcs(pt, "FCS3.1", "F", "1,2,3,4",
+               [{"N": "FSC-A", "B": 32}, {"N": "SSC-A", "B": 32}], data,
+               extra=(("$NEXTDATA", "98304"),))
+
+    df = io.get(str(pt))
+    out = capsys.readouterr().out
+    assert "$NEXTDATA/98304" in out and "only the first" in out
+    # The first dataset still reads in full rather than being refused outright.
+    assert df.shape == (2, 2)
+    assert np.allclose(df.values, data)
+
+
+def test_get_fcs_nextdata_zero_is_quiet(tmp_path, capsys):
+    """$NEXTDATA/0 is the ordinary single-dataset case and must not warn."""
+    import numpy as np
+    data = np.array([[1.0], [2.0]], dtype=np.float32)
+    pt = tmp_path / "single.fcs"
+    _write_fcs(pt, "FCS3.1", "F", "1,2,3,4", [{"N": "FSC-A", "B": 32}], data)
+
+    io.get(str(pt))
+    assert "$NEXTDATA" not in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# Real NovoCyte/NovoExpress export (skipped when the data is not on this machine)
+# --------------------------------------------------------------------------- #
+
+PEGO9_FCS = Path(
+    "~/Downloads/Analysis/Flow/MUZ360_361_362/flow/FCS/261202_MUZ360_D5_PEGO9/EFP/E201-1.fcs"
+).expanduser()
+
+
+def _read_fcs_minimal(path):
+    """The inline reader the PEGO9 notebook validated against NovoExpress's own gated output.
+
+    Deliberately independent of io.read_fcs(): it hardcodes what these exports are known to be
+    (FCS3.1, $DATATYPE/F, $BYTEORD/1,2,3,4, every $PnB 32) so the general reader is checked
+    against something that does not share its code.
+    """
+    import numpy as np
+
+    with open(path, "rb") as f:
+        hdr = f.read(58)
+        tb, te = int(hdr[10:18]), int(hdr[18:26])
+        f.seek(tb)
+        txt = f.read(te - tb + 1).decode("utf-8", "replace")
+        parts = txt[1:].split(txt[0])
+        kv = dict(zip(parts[0::2], parts[1::2]))
+        npar, tot = int(kv["$PAR"]), int(kv["$TOT"])
+        db, de = int(kv["$BEGINDATA"]), int(kv["$ENDDATA"])
+        f.seek(db)
+        raw = f.read(de - db + 1)
+    arr = np.frombuffer(raw, dtype="<f4", count=npar * tot).reshape(tot, npar).copy()
+    return kv, [kv[f"$P{i}N"] for i in range(1, npar + 1)], arr
+
+
+@pytest.mark.skipif(not PEGO9_FCS.exists(), reason="PEGO9 .fcs export is not on this machine")
+def test_get_fcs_matches_novoexpress_export():
+    """io.get() reproduces the notebook's inline reader on a real NovoExpress export."""
+    import numpy as np
+
+    kv, channels, arr = _read_fcs_minimal(PEGO9_FCS)
+    df = io.get(str(PEGO9_FCS))
+
+    assert list(df.columns) == channels
+    assert len(df) == int(kv["$TOT"])          # $TOT is the gated subset, not the acquired total
+    assert np.array_equal(df.to_numpy(), arr.astype(np.float64))
+    assert df.attrs["fcs"]["$TOT"] == kv["$TOT"]
+    assert df.attrs["fcs"]["$SMNO"] == kv["$SMNO"]
+
+    # The mCherry+ gate recovered from the recorded NovoExpress percentages.
+    mcherry = df["Y586-A"].to_numpy()
+    assert len(mcherry) == 5024
+    assert 100 * (mcherry > 21531.0).sum() / len(mcherry) == pytest.approx(48.4275, abs=1e-3)
+
+    # $SPILLOVER is written but is the identity, so compensation is a no-op on these files.
+    from edms.bio import fcs as bio_fcs
+    matrix = bio_fcs.spillover(df)
+    assert np.allclose(matrix.to_numpy(), np.eye(len(matrix)))

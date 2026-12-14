@@ -6,6 +6,7 @@ Description: Statistics
 
 Usage:
 [Statistics]
+- gmean(): returns the geometric mean of the positive values
 - describe(): returns descriptive statistics for numerical columns in a DataFrame
 - difference(): computes the appropriate statistical test(s) and returns the p-value(s)
 - correlation(): returns a correlation matrix
@@ -40,6 +41,35 @@ from statsmodels.stats.multitest import multipletests
 from . import io, tidy as t, plot as p
 
 # Statistics
+def gmean(values, warn: bool=True) -> float:
+    '''
+    gmean(): returns the geometric mean of the positive values
+
+    Parameters:
+    values (series | array | list): values to summarize
+    warn (bool, optional): report how many values were dropped (Default: True)
+
+    Dependencies: pandas & numpy
+
+    Note: exp(mean(log(x))) is only defined for x > 0, so non-positive & non-finite values are
+          dropped rather than taken as 0 or NaN. That makes the geometric mean a statistic over
+          a subset, which is why the dropped count is worth reading: a channel whose events are
+          mostly at or below 0 (an unstained control, or a compensated channel) returns a
+          geometric mean over the few positive events left, not over the population. Returns
+          NaN when nothing positive remains.
+    '''
+    values = pd.to_numeric(pd.Series(list(values)), errors='coerce').to_numpy(dtype=float)
+    total = len(values)
+    values = values[np.isfinite(values) & (values > 0)]
+    dropped = total - len(values)
+
+    if warn and dropped > 0:
+        print(f'Warning: dropped {dropped} of {total} non-positive or non-finite value(s) from the geometric mean.')
+    if len(values) == 0:
+        if warn: print('Warning: no positive values left; the geometric mean is NaN.')
+        return float('nan')
+    return float(np.exp(np.log(values).mean()))
+
 def describe(df: pd.DataFrame | str, cols:list=[], group:str='', file:str=None) -> pd.DataFrame:
     ''' 
     describe(): returns descriptive statistics for numerical columns in a DataFrame
@@ -468,7 +498,7 @@ def group_stats(df: pd.DataFrame | str, group, value_cols=[], stats: list=['coun
                                        (Default: []; all numeric columns not in group)
     stats (list, optional): statistics per value column (Default: ['count','mean','std'];
                             options: count, mean, median, std, var, sem, min, max, sum,
-                            or any pandas aggregation name)
+                            gmean, gmean_n, or any pandas aggregation name)
     keep_values (bool, optional): keep the original value column(s) (Default: False)
     dedupe (bool, optional): drop duplicate rows after merging (Default: False)
     ddof (int, optional): delta degrees of freedom for std, var, & sem (Default: 1)
@@ -479,7 +509,8 @@ def group_stats(df: pd.DataFrame | str, group, value_cols=[], stats: list=['coun
 
     Dependencies: pandas, numpy, & io
 
-    Note: std/var/sem return NaN for groups of 1 at ddof=1 (correct: a single observation has
+    Note: `gmean` is the geometric mean over the positive values only & `gmean_n` counts them,
+          so count - gmean_n is how many the geometric mean left out. std/var/sem return NaN for groups of 1 at ddof=1 (correct: a single observation has
           no spread). `count` is included by default so those groups are visible. Dropping the
           value columns (keep_values=False) leaves one identical row per original observation;
           set dedupe=True for one row per group. Repeated calls on the same value column
@@ -500,7 +531,9 @@ def group_stats(df: pd.DataFrame | str, group, value_cols=[], stats: list=['coun
     fns = {'count': 'count', 'mean': 'mean', 'median': 'median', 'min': 'min', 'max': 'max', 'sum': 'sum',
            'std': lambda s: s.std(ddof=ddof),
            'var': lambda s: s.var(ddof=ddof),
-           'sem': lambda s: s.std(ddof=ddof) / np.sqrt(s.count())}
+           'sem': lambda s: s.std(ddof=ddof) / np.sqrt(s.count()),
+           'gmean': lambda s: gmean(s, warn=False), # Quiet per group; gmean_n shows what it used
+           'gmean_n': lambda s: int((pd.to_numeric(s, errors='coerce') > 0).sum())}
 
     # Aggregate per group, then flatten (value_col, stat) to stat_value_col
     agg = df.groupby(group, dropna=False)[value_cols].agg(
