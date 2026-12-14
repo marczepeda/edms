@@ -483,7 +483,7 @@ def save_fig(file: str | None, fig=None, dpi: int = 0, transparent: bool = True,
     ext = name.split('.')[-1].lower()
     if ext not in ('html', 'json'):  # Save static image
         if ext != 'all':
-            plt.savefig(
+            fig.savefig( # not plt.savefig, which reaches for the current figure instead
                 fname=pt,
                 dpi=dpi if dpi > 0 else 1200,
                 bbox_inches='tight',
@@ -492,7 +492,7 @@ def save_fig(file: str | None, fig=None, dpi: int = 0, transparent: bool = True,
             )
         else:
             for fmt in ['png', 'pdf', 'svg']:
-                plt.savefig(
+                fig.savefig(
                     fname=f"{pt[:-4]}.{fmt}",
                     dpi=dpi if dpi > 0 else 1200,
                     bbox_inches='tight',

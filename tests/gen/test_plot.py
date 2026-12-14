@@ -421,6 +421,18 @@ def test_save_fig_html(tmp_path):
     plt.close(fig)
 
 
+def test_save_fig_saves_the_figure_it_is_given_not_the_current_one(tmp_path):
+    # plot.scat() hands back a figure pyplot does not manage, so plt.gcf() is a
+    # different, empty figure; saving that one wrote blank files.
+    fig = matplotlib.figure.Figure()
+    fig.add_subplot().plot([0, 1], [0, 1])
+    current = plt.figure()
+    assert plt.gcf() is not fig
+    p.save_fig(file=str(tmp_path / "plot.svg"), fig=fig, dpi=72)
+    assert "line2d" in (tmp_path / "plot.svg").read_text()
+    plt.close(current)
+
+
 def test_save_fig_none_file_is_noop(tmp_path):
     fig, ax = plt.subplots()
     ax.plot([0, 1], [0, 1])
