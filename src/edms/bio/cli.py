@@ -739,6 +739,8 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_count_signatures_group.add_argument("-S", "--sequence", help="[Required (Option 3)] Target sequence; retrieved from config_key or in_file if not provided")
     
     parser_fastq_count_signatures.add_argument("-n", "--n_extra_nt", type=int, help="Number of extra nucleotide differences allowed for Signature match (Default: 0)", default=0)
+    parser_fastq_count_signatures.add_argument("-Q", "--min_phred", type=int, nargs='+', help="Phred+33 thresholds to score every read at; Signature events below a threshold are read as reference. 0 (unfiltered) is always included and keeps the original filenames (Default: 0 10 15 20 25 30)", default=[0, 10, 15, 20, 25, 30])
+    parser_fastq_count_signatures.add_argument("-pp", "--position_profile", action=argparse.BooleanOptionalAction, help="Save the per-position difference rate of each fastq file, where a bad sequencing cycle shows up (Default: True)", default=True)
     parser_fastq_count_signatures.add_argument("-m5", "--df_motif5", help="5' motif file path", default=argparse.SUPPRESS)
     parser_fastq_count_signatures.add_argument("-m3", "--df_motif3", help="3' motif file path", default=argparse.SUPPRESS)
     parser_fastq_count_signatures.add_argument("-m", "--meta", help="Meta file path", default=argparse.SUPPRESS)
@@ -770,6 +772,7 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_count_signatures_dir.add_argument("-r", "--recursive", action="store_true", help="Search signature_dir recursively for signature folders & combine them into a single output (Default: False)", default=False)
     parser_fastq_count_signatures_dir.add_argument("-sf", "--signature_folder", help="Signature directory name to search for with -r (Default: 'Signature')", default='Signature')
     parser_fastq_count_signatures_dir.add_argument("-n", "--n_extra_nt", type=int, help="Number of extra nucleotide differences that were allowed for Signature match; >0 also writes the 'Exact_match' outputs (Default: 0)", default=0)
+    parser_fastq_count_signatures_dir.add_argument("-Q", "--min_phred", type=int, nargs='+', help="Phred+33 thresholds to recount at, read from the '{id_col}_Q#' columns count_signatures() wrote (Default: 0 10 15 20 25 30)", default=[0, 10, 15, 20, 25, 30])
     parser_fastq_count_signatures_dir.add_argument("-qc", "--fastq_col", help="Fastq column name in the annotated reference library; restricts each fastq file to the pegRNAs whose column value matches it (Default: None => every pegRNA is used for every fastq file). Cut site outcomes assigned by 'edms fastq signatures' are counted with or without this", default=None)
     parser_fastq_count_signatures_dir.add_argument("-m", "--meta", help="Meta file path", default=argparse.SUPPRESS)
     parser_fastq_count_signatures_dir.add_argument("-st", "--stats", help="'edms fastq signatures' stats file path (or a directory searched recursively for '*_stats.csv') with 'file', 'reads_total', & 'reads_processed' columns (Default: None => inferred from the signature dataframes)", default=argparse.SUPPRESS)

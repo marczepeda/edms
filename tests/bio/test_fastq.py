@@ -1265,3 +1265,193 @@ def test_signatures_per_sample_reads_file_paths(sig_counts, sig_ref, tmp_path):
     sig_ref.to_csv(ref, index=False)
     out = _per_sample(str(counts), str(ref))
     assert out.loc['s1', 'Precise edit %'] == 40.0
+
+
+# =========================================================================== #
+# count_signatures(): Phred thresholds, per-event quality & the position profile
+# =========================================================================== #
+# A read is classified by an exact match of its WHOLE Signature, so 1 base the
+# instrument is unsure of is enough to hold it out of both 'WT' & its edit. These
+# cover scoring the same alignment again with those events dropped.
+
+def _q(length, low=None):
+    """Phred+33 string of Q40, with {index: phred} overridden."""
+    quals = [40] * length
+    for i, phred in (low or {}).items():
+        quals[int(i)] = phred
+    return ''.join(chr(phred + 33) for phred in quals)
+
+
+def _cs_write_fastq_q(path, reads):
+    """reads: {name: (sequence, quality string)}"""
+    with open(path, "w") as f:
+        for name, (seq, qual) in reads.items():
+            f.write(f"@{name}\n{seq}\n+\n{qual}\n")
+
+
+def _cs_run_q(tmp_path, df_ref, reads, **kw):
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir(exist_ok=True)
+    _cs_write_fastq_q(fq_dir / "s1.fastq", reads)
+    out_dir = tmp_path / "out"
+    fastq.count_signatures(df_ref=df_ref, signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv',
+                           sequence=CS_REGION, fastq_col='fastq', **kw)
+    return pd.read_csv(out_dir / "Signature" / "s1.csv"), out_dir
+
+
+_FAR = 60                                             # far from both nicks (9 & 45), so not a cut site outcome
+_FAR_ALT = "A" if CS_REGION[_FAR] != "A" else "C"
+_INTENDED = CS_REGION[:22] + "C" + CS_REGION[23:]     # the library's A>C SNV at region index 22
+
+
+def test_signature_event_quals_scores_each_event_on_its_own_bases():
+    from Bio.Align import PairwiseAligner
+    from edms.bio.fastq import _signature_event_quals
+    from edms.bio.signature import signature_from_alignment
+
+    read = _INTENDED[:_FAR] + _FAR_ALT + _INTENDED[_FAR + 1:]
+    aligner = PairwiseAligner()
+    aligner.mode = 'global'
+    alignment = aligner.align(Seq(CS_REGION), Seq(read))[0]
+    signature = signature_from_alignment(alignment=alignment, ref_seq=CS_REGION, query_seq=read)
+
+    quals = [40] * len(read)
+    quals[_FAR] = 9
+    snv_quals, indel_quals = _signature_event_quals(signature=signature, alignment=alignment, read_quals=quals)
+
+    assert indel_quals == []
+    by_pos = dict(zip([snv.pos for snv in signature.snvs], snv_quals))
+    assert by_pos[22] == 40                            # the intended edit is called well
+    assert by_pos[_FAR] == 9                           # only the far base is not
+
+
+def test_filter_signature_by_phred_drops_only_the_events_below_it():
+    from edms.bio.fastq import _filter_signature_by_phred
+    from edms.bio.signature import SNV, Indel, Signature
+
+    signature = Signature(snvs=(SNV(pos=5, ref='A', alt='T'), SNV(pos=9, ref='C', alt='G')),
+                          indels=(Indel(pos=20, ins='', dellen=2),))
+    kept = _filter_signature_by_phred(signature, snv_quals=[40, 9], indel_quals=[38], min_phred=20)
+    assert [snv.pos for snv in kept.snvs] == [5]
+    assert len(kept.indels) == 1
+
+    assert _filter_signature_by_phred(signature, [40, 9], [38], 0) == signature      # 0 keeps everything
+    nan_kept = _filter_signature_by_phred(signature, [float('nan'), 9], [38], 20)
+    assert [snv.pos for snv in nan_kept.snvs] == [5]                                 # nan is unfilterable, so kept
+
+
+def test_a_low_quality_base_no_longer_hides_an_edit(tmp_path):
+    reads = {"edit_plus_bad_base": (_INTENDED[:_FAR] + _FAR_ALT + _INTENDED[_FAR + 1:],
+                                    _q(len(CS_REGION), {_FAR: 9}))}
+    out, _ = _cs_run_q(tmp_path, _cs_library(), reads)
+    assert out["ID"].tolist() == ["Not WT"]            # unfiltered: the extra base hides the edit
+    assert out["ID_Q20"].tolist() == ["p1"]            # Q20: the Q9 base is read as reference
+    assert out["Edit_Q20"].tolist() == ["E1"]
+    assert out["ID_Q10"].tolist() == ["p1"]
+    assert out["Signature_SNV_Phred"].tolist()[0].count('9') >= 1
+
+
+def test_a_low_quality_base_no_longer_hides_WT(tmp_path):
+    reads = {"wt_plus_bad_base": (CS_REGION[:_FAR] + _FAR_ALT + CS_REGION[_FAR + 1:],
+                                  _q(len(CS_REGION), {_FAR: 9}))}
+    out, _ = _cs_run_q(tmp_path, _cs_library(), reads)
+    assert out["ID"].tolist() == ["Not WT"]
+    assert out["ID_Q20"].tolist() == ["WT"]
+
+
+def test_a_well_called_difference_survives_every_threshold(tmp_path):
+    reads = {"wt_plus_good_base": (CS_REGION[:_FAR] + _FAR_ALT + CS_REGION[_FAR + 1:],
+                                   _q(len(CS_REGION)))}
+    out, _ = _cs_run_q(tmp_path, _cs_library(), reads)
+    assert out["ID"].tolist() == ["Not WT"]
+    for q in (10, 15, 20, 25, 30):
+        assert out[f"ID_Q{q}"].tolist() == ["Not WT"]  # Q40 base, so no threshold drops it
+
+
+def test_a_clean_read_is_unchanged_by_every_threshold(tmp_path):
+    reads = {"wt": (CS_REGION, _q(len(CS_REGION))),
+             "intended": (_INTENDED, _q(len(CS_REGION)))}
+    out, _ = _cs_run_q(tmp_path, _cs_library(), reads)
+    assert out["ID"].tolist() == ["WT", "p1"]
+    for q in (10, 20, 30):
+        assert out[f"ID_Q{q}"].tolist() == ["WT", "p1"]
+
+
+def test_a_count_file_is_written_for_each_threshold(tmp_path):
+    reads = {"edit_plus_bad_base": (_INTENDED[:_FAR] + _FAR_ALT + _INTENDED[_FAR + 1:],
+                                    _q(len(CS_REGION), {_FAR: 9}))}
+    _, out_dir = _cs_run_q(tmp_path, _cs_library(), reads, min_phred=(0, 20))
+
+    assert (out_dir / "c.csv").exists() and (out_dir / "c_aggregate.csv").exists()    # 0 keeps the plain name
+    assert (out_dir / "c_Q20.csv").exists() and (out_dir / "c_Q20_aggregate.csv").exists()
+    assert not (out_dir / "c_Q0.csv").exists()
+
+    unfiltered = pd.read_csv(out_dir / "c.csv")
+    filtered = pd.read_csv(out_dir / "c_Q20.csv")
+    assert dict(zip(unfiltered["ID"], unfiltered["count"]))["p1"] == 0
+    assert dict(zip(filtered["ID"], filtered["count"]))["p1"] == 1
+    assert (filtered["min_phred"] == 20).all()
+
+
+def test_a_single_threshold_can_be_given_as_an_int(tmp_path):
+    reads = {"wt": (CS_REGION, _q(len(CS_REGION)))}
+    _, out_dir = _cs_run_q(tmp_path, _cs_library(), reads, min_phred=20)
+    assert (out_dir / "c_Q20.csv").exists()
+    assert (out_dir / "c.csv").exists()               # 0 is always scored, even when it was not asked for
+
+
+def test_thresholds_can_be_turned_off(tmp_path):
+    reads = {"wt": (CS_REGION, _q(len(CS_REGION)))}
+    out, out_dir = _cs_run_q(tmp_path, _cs_library(), reads, min_phred=0)
+    assert [c for c in out.columns if '_Q' in c] == []
+    assert not any(p.name.startswith("c_Q") for p in out_dir.glob("c_Q*.csv"))
+
+
+def test_the_position_profile_records_the_column_the_run_disagrees_on(tmp_path):
+    bad = (CS_REGION[:_FAR] + _FAR_ALT + CS_REGION[_FAR + 1:], _q(len(CS_REGION), {_FAR: 9}))
+    reads = {f"r{i}": bad for i in range(4)}
+    _, out_dir = _cs_run_q(tmp_path, _cs_library(), reads)
+
+    profile = pd.read_csv(next((out_dir / ".count_signature").glob("*_position_profile.csv")))
+    row = profile[profile["position"] == _FAR].iloc[0]
+    assert row["count"] == 4 and row["percent"] == 100.0
+    assert row["ref_base"] == CS_REGION[_FAR]
+    assert profile["position"].tolist() == [_FAR]      # nothing else disagrees
+
+
+def test_the_position_profile_can_be_turned_off(tmp_path):
+    reads = {"wt": (CS_REGION, _q(len(CS_REGION)))}
+    _, out_dir = _cs_run_q(tmp_path, _cs_library(), reads, position_profile=False)
+    assert list((out_dir / ".count_signature").glob("*_position_profile.csv")) == []
+
+
+def test_count_signatures_dir_recounts_at_each_threshold(tmp_path):
+    reads = {"edit_plus_bad_base": (_INTENDED[:_FAR] + _FAR_ALT + _INTENDED[_FAR + 1:],
+                                    _q(len(CS_REGION), {_FAR: 9})),
+             "wt": (CS_REGION, _q(len(CS_REGION)))}
+    lib = _cs_library()
+    _, out_dir = _cs_run_q(tmp_path, lib, reads, min_phred=(0, 20))
+
+    resumed_dir = tmp_path / "resumed"
+    fastq.count_signatures_dir(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                               signature_dir=str(out_dir / "Signature"), out_dir=str(resumed_dir),
+                               out_file='c.csv', fastq_suf='.fastq', min_phred=(0, 20))
+
+    assert dict(zip(*pd.read_csv(resumed_dir / "c.csv")[["ID", "count"]].values.T))["p1"] == 0
+    assert dict(zip(*pd.read_csv(resumed_dir / "c_Q20.csv")[["ID", "count"]].values.T))["p1"] == 1
+
+
+def test_count_signatures_dir_warns_when_a_threshold_was_never_scored(tmp_path, capsys):
+    reads = {"wt": (CS_REGION, _q(len(CS_REGION)))}
+    lib = _cs_library()
+    _, out_dir = _cs_run_q(tmp_path, lib, reads, min_phred=0)      # no _Q columns written
+
+    resumed_dir = tmp_path / "resumed"
+    fastq.count_signatures_dir(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                               signature_dir=str(out_dir / "Signature"), out_dir=str(resumed_dir),
+                               out_file='c.csv', fastq_suf='.fastq', min_phred=(0, 20))
+
+    assert "Phred threshold(s) [20]" in capsys.readouterr().out
+    assert not (resumed_dir / "c_Q20.csv").exists()
+    assert (resumed_dir / "c.csv").exists()                        # the unfiltered counts still land
