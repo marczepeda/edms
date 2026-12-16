@@ -33,6 +33,7 @@ The expected figure sizes are the hand-tuned sizes from the figures this functio
 factored out of: a 2 facet column figure is 13 x 7 inches with no statistic panel,
 19.5 x 7 with one and 26 x 7 with two.
 """
+import base64
 import json
 import os
 import socketserver
@@ -1265,6 +1266,33 @@ def test_viewer_page_opens_a_gate_that_names_one_sample_on_that_sample():
     assert page.count('x.specimen && x.sample ? per : shared') == 1   # and from a loaded file
 
 
+def test_viewer_page_lets_each_panel_choose_its_own_scale():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="axRange"' in page and 'id="axScales"' in page
+    # the gate, not the panel table, has the last word on the scale its edges run in
+    assert page.count('function scaleOf(') == 1
+    assert page.count('isLog(g, p,') >= 2
+    # so nothing between PANELS and the plotting reads the panel's flag straight
+    middle = page.split('function scaleOf(')[1].split('/* ---------------- plotting')[0]
+    assert 'p.xlog' not in middle and 'p.ylog' not in middle
+
+
+def test_viewer_page_moves_and_stretches_a_whole_polygon():
+    page = open(fcs.viewer_html()).read()
+    assert "type: 'move'" in page and "type: 'scale'" in page
+    assert page.count('function hitPoly') == 0 and 'const hitPoly' in page
+    # a whole-gate drag is 1 undo step, taken as the pointer goes down
+    assert "commit((hit >= 0 ? 'stretching the ' : 'moving the ')" in page
+
+
+def test_viewer_page_saves_a_session_and_the_gated_events():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="dlSession"' in page and 'id="ldSession"' in page and 'id="dlFcs"' in page
+    assert 'function sessionJson(' in page and 'function exportFcs(' in page
+    # the mask is 1 bit an event, so the file on disk holds what the plot showed
+    assert 'function packMask(' in page
+
+
 @pytest.fixture
 def served(tmp_path, run):
     """the viewer's server, on a port the operating system picks, in its own thread."""
@@ -1524,3 +1552,153 @@ def test_server_refuses_library_calls_it_cannot_make_sense_of(served_library):
             _request(call[0], call[1], call[2])
         assert err.value.code == 400
     assert fcs.gate_list(show=False).empty
+
+
+# --------------------------------------------------------------------------- #
+# a saved session, and the gated events written back out
+# --------------------------------------------------------------------------- #
+def _session(run, out):
+    """what the page sends the server when its Save session button is pressed."""
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    return {'run': os.path.basename(str(run)), 'mapping': 'per_specimen', 'out': str(out),
+            'channels': {'fsc_a': 'FSC-A', 'b530': 'B530-A'}, 'axis_log10_min': 1.5,
+            'axis_limits': 'full',
+            'gates': [{'name': 'normal', 'P1': {'pts': [[1, 2], [3, 4], [5, 2]]}}],
+            'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
+                         'file': row['File'], 'gate': 0, 'verdict': 'clean', 'override': None}
+                        for i, (_, row) in enumerate(manifest.iterrows())]}
+
+
+def test_a_session_points_at_the_files_instead_of_copying_them(run, tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    path = fcs.session_write(_session(run, out), list(manifest['Path']), str(run))
+    assert os.path.dirname(path) == fcs.session_dir(str(run))
+    assert path.endswith(fcs.SESSION_EXT)
+    raw = json.loads(open(path).read())
+    # every path is written relative to the .fcsv, so the run folder can be moved whole
+    assert raw['samples'][0]['path'] == os.path.join('..', 'Plate 1', 'Sample1.fcs')
+    assert 'index' not in raw['samples'][0]
+    assert raw['out'] == os.path.join('..', 'out')
+    # the events stay in the FCS files, so what a session costs follows the sample count,
+    # not how long the run was: a few hundred bytes a sample whatever the files hold
+    assert os.path.getsize(path) < 1024 * len(manifest)
+    assert 'FCS3.1' not in open(path).read()
+
+
+def test_a_session_read_back_resolves_every_path(run, tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    fcs.session_write(_session(run, out), list(manifest['Path']), str(run))
+    back = fcs.session_read(str(run), show=False) # a folder takes its newest session
+    assert [x['path'] for x in back['samples']] == list(manifest['Path'])
+    assert back['out'] == str(out)
+    assert back['axis_limits'] == 'full'
+
+
+def test_a_session_drops_a_sample_whose_file_has_moved_away(run, tmp_path, capsys):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    path = fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run))
+    os.remove(manifest['Path'].iloc[0])
+    back = fcs.session_read(path, show=True)
+    assert len(back['samples']) == len(manifest) - 1
+    assert 'Sample1' in capsys.readouterr().out
+
+
+def test_sessions_are_listed_newest_first_by_their_own_names(run, tmp_path):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    for name in ('260101_000000', '261231_235959', '260615_120000'):
+        fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run), name=name)
+    found = [os.path.basename(f) for f in fcs.session_list(str(run), show=False)]
+    assert found == ['261231_235959.fcsv', '260615_120000.fcsv', '260101_000000.fcsv']
+    assert fcs.session_read(str(run), show=False)['file'].endswith('261231_235959.fcsv')
+
+
+def test_the_viewer_opens_on_a_saved_session_instead_of_reading_the_run_again(run, tmp_path,
+                                                                             monkeypatch):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    saved = _session(run, tmp_path)
+    saved['samples'][2]['override'] = {'name': 'its own', 'P1': {'pts': [[9, 9]]}}
+    saved['samples'][2]['gate'] = 0
+    path = fcs.session_write(saved, list(manifest['Path']), str(run))
+
+    seen = {}
+    def stop(state, paths, page, out, show):
+        seen.update(state=state, paths=paths, out=out)
+        raise SystemExit
+    monkeypatch.setattr(fcs, '_viewer_handler', stop)
+    monkeypatch.setattr(fcs, 'fcs_glitch', lambda *a, **k: pytest.fail('a saved session already knows'))
+    with pytest.raises(SystemExit):
+        fcs.viewer(pt=path, browser=False, show=False)
+    assert seen['state']['opened'] == os.path.basename(path)
+    assert seen['paths'] == list(manifest['Path'])
+    assert seen['out'] == str(tmp_path)
+    # the sample that was gated on its own carries its gate along, named for that sample
+    own = [g for g in seen['state']['gates'] if g.get('sample')]
+    assert len(own) == 1 and own[0]['specimen'] == 'Plate 1'
+
+
+def test_the_server_writes_and_reads_a_session(served, run):
+    url, tmp_path, manifest = served
+    status, body = _request(url + '/session', 'POST',
+                            json.dumps(_session(run, tmp_path)).encode())
+    assert status == 200 and os.path.isfile(body['path'])
+    listed = json.loads(_get(url + '/sessions.json')[1])
+    assert [x['name'] for x in listed] == [os.path.basename(body['path'])]
+    back = json.loads(_get(url + '/session/' + os.path.basename(body['path']))[1])
+    assert [x['path'] for x in back['samples']] == list(manifest['Path'])
+
+
+def test_the_gated_events_are_written_as_their_own_fcs_file(run, tmp_path):
+    source = str(run / 'Plate 1' / 'Sample1.fcs')
+    events = fcs.fcs_read(source)
+    keep = np.zeros(len(events), bool)
+    keep[::3] = True
+    out = str(tmp_path / 'gated' / 'Plate 1' / 'Sample1.fcs')
+    assert fcs.fcs_subset(source, keep, out) == int(keep.sum())
+    back = fcs.fcs_read(out)
+    assert len(back) == int(keep.sum())
+    assert list(back.columns) == list(events.columns)
+    assert np.allclose(back.to_numpy(), events[keep].to_numpy(), rtol=1e-5)
+    # the run keywords travel, so a gated file still says how much was drawn
+    assert back.attrs['keywords']['$SRC'] == 'Plate 1'
+    assert back.attrs['keywords']['$TOT'] == str(int(keep.sum())) # but not the stale counts
+
+
+def test_a_gate_that_kept_nothing_is_refused_rather_than_written(run, tmp_path):
+    source = str(run / 'Plate 1' / 'Sample1.fcs')
+    with pytest.raises(ValueError, match='kept no events'):
+        fcs.fcs_subset(source, np.zeros(120, bool), str(tmp_path / 'empty.fcs'))
+
+
+def test_the_server_lays_the_gated_files_out_the_way_the_run_is(served, run):
+    url, tmp_path, manifest = served
+    paths = list(manifest['Path'])
+    samples = []
+    for i in (0, len(paths) - 1): # 1 well from each specimen
+        n = len(fcs.fcs_read(paths[i]))
+        mask = bytearray((n + 7) // 8)
+        for ev in range(0, n, 2):
+            mask[ev >> 3] |= 1 << (ev & 7)
+        samples.append({'index': i, 'specimen': manifest['Specimen'].iloc[i],
+                        'sample': manifest['Sample'].iloc[i], 'n': n,
+                        'mask': base64.b64encode(bytes(mask)).decode()})
+    status, body = _request(url + '/export', 'POST', json.dumps(
+        {'dir': str(tmp_path / 'gated'), 'population': 'P3', 'samples': samples}).encode())
+    assert status == 200
+    assert len(body['files']) == 2 and body['events'] == sum(
+        (s['n'] + 1) // 2 for s in samples)
+    assert os.path.basename(os.path.dirname(body['files'][0])) == 'Plate_1'
+    assert os.path.basename(body['files'][0]) == 'Sample1.fcs'
+    assert os.path.dirname(os.path.dirname(body['files'][0])) == str(tmp_path / 'gated' /
+                                                                     os.path.basename(body['dir']))
+
+
+def test_the_export_refuses_a_folder_whose_parent_is_not_there(served):
+    url, tmp_path, _ = served
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _request(url + '/export', 'POST', json.dumps(
+            {'dir': str(tmp_path / 'no' / 'such' / 'place'), 'samples': []}).encode())
+    assert e.value.code == 400

@@ -64,6 +64,8 @@ Operator's Guide (Table 20); the original name is kept in $PnS.
 '''
 # Import packages
 import array
+import base64
+import datetime
 import glob
 import http.server as server
 import json
@@ -1338,6 +1340,168 @@ def library_json() -> dict:
                     'description': row['Description'], 'gate': gate})
     return {'gates': out, 'default': names, 'mapping': how, 'dir': gate_dir()}
 
+# A saved session: everything the viewer page holds except the events, which stay in the
+# .fcs files it points at. Paths are written relative to the .fcsv, so the run folder moves whole.
+SESSION_EXT = '.fcsv'
+SESSION_DIR = 'viewer'
+# what a source file's keywords must not carry into a gated copy: fcs_write() sets these itself
+_FCS_STRUCT = {'$PAR', '$TOT', '$MODE', '$DATATYPE', '$BYTEORD', '$BEGINDATA', '$ENDDATA',
+               '$BEGINANALYSIS', '$ENDANALYSIS', '$BEGINSTEXT', '$ENDSTEXT', '$NEXTDATA', '$FIL'}
+
+def session_dir(pt: str) -> str:
+    '''
+    session_dir(): the folder a run's saved sessions live in
+
+    Parameters:
+    pt (str): the run's folder, or any file inside it
+
+    Dependencies: os
+
+    Note: a run keeps its sessions in a 'viewer' subfolder of its own FCS folder, so the
+          saved session travels with the data it describes.
+    '''
+    root = pt if os.path.isdir(pt) else os.path.dirname(os.path.abspath(pt))
+    return os.path.join(os.path.abspath(root), SESSION_DIR)
+
+def session_name() -> str:
+    '''
+    session_name(): the date_time name a session is saved under
+
+    Dependencies: datetime
+    '''
+    return datetime.datetime.now().strftime('%y%m%d_%H%M%S') + SESSION_EXT
+
+def session_list(pt: str, show: bool=True) -> list:
+    '''
+    session_list(): every saved session at or under a path, newest first
+
+    Parameters:
+    pt (str): a .fcsv file, a run folder, or a folder of runs
+    show (bool, optional): print what was found (Default: True)
+
+    Dependencies: glob, os
+
+    Note: the names are date_time, so they sort chronologically; that is what orders them,
+          not the file's timestamp, which copying a folder rewrites.
+    '''
+    if os.path.isfile(pt):
+        return [os.path.abspath(pt)]
+    root = os.path.abspath(pt)
+    found = set(glob.glob(os.path.join(root, '*' + SESSION_EXT)))
+    found |= set(glob.glob(os.path.join(root, '**', SESSION_DIR, '*' + SESSION_EXT), recursive=True))
+    out = sorted(found, key=lambda f: (os.path.basename(f), f), reverse=True)
+    if show:
+        print(f'{len(out)} saved session(s) under {root}')
+        for f in out[:5]:
+            print(f'  {os.path.relpath(f, root)}')
+    return out
+
+def session_write(session: dict, paths: list, root: str, name: str=None) -> str:
+    '''
+    session_write(): write the viewer's session out as a .fcsv
+
+    Parameters:
+    session (dict): the session as the page holds it
+    paths (list): every sample's file path, indexed as the page's samples name
+    root (str): the run's folder; the file lands in its 'viewer' subfolder
+    name (str, optional): file name (Default: None; date_time.fcsv)
+
+    Dependencies: json, os, session_dir(), & session_name()
+
+    Note: each sample's path is stored relative to the .fcsv, and so is the out folder, so
+          the run folder can be moved or copied whole & still open.
+    '''
+    folder = session_dir(root)
+    os.makedirs(folder, exist_ok=True)
+    name = os.path.basename(name or session_name())
+    if not name.endswith(SESSION_EXT):
+        name += SESSION_EXT
+    path = os.path.join(folder, name)
+
+    out = dict(session)
+    out['description'] = 'Session of the EDMS flow gating viewer'
+    out['saved'] = datetime.datetime.now().isoformat(timespec='seconds')
+    for sample in out.get('samples', []):
+        i = sample.pop('index', None)
+        if isinstance(i, int) and 0 <= i < len(paths):
+            sample['path'] = os.path.relpath(paths[i], folder)
+    if out.get('out'):
+        out['out'] = os.path.relpath(out['out'], folder)
+    with open(path, 'w') as handle:
+        json.dump(out, handle, indent=1)
+    return path
+
+def session_read(file: str, show: bool=True) -> dict:
+    '''
+    session_read(): read a saved session back, with every path resolved
+
+    Parameters:
+    file (str): a .fcsv file, or a folder to take the newest one from
+    show (bool, optional): print what was read (Default: True)
+
+    Dependencies: json, os, session_list()
+
+    Note: a sample whose .fcs file has moved away is dropped & named, so the rest still open.
+    '''
+    found = session_list(file, show=False)
+    if not found:
+        raise FileNotFoundError(f'No {SESSION_EXT} session found at {file!r}')
+    path = found[0]
+    with open(path) as handle:
+        out = json.load(handle)
+    folder = os.path.dirname(os.path.abspath(path))
+    kept, lost = [], []
+    for sample in out.get('samples', []):
+        full = os.path.abspath(os.path.join(folder, sample.get('path', '')))
+        if sample.get('path') and os.path.isfile(full):
+            sample['path'] = full
+            kept.append(sample)
+        else:
+            lost.append(sample.get('sample') or sample.get('file') or '?')
+    out['samples'] = kept
+    out['file'] = path
+    if out.get('out'):
+        out['out'] = os.path.abspath(os.path.join(folder, out['out']))
+    if show:
+        print(f'{os.path.basename(path)}: {len(kept)} sample(s), saved {out.get("saved", "?")}')
+        if lost:
+            print(f'  {len(lost)} file(s) are not where the session left them: '
+                  f'{", ".join(lost[:6])}{" ..." if len(lost) > 6 else ""}')
+    return out
+
+def fcs_subset(file: str, keep, out: str) -> int:
+    '''
+    fcs_subset(): write the events a gate kept out as their own FCS file
+
+    Parameters:
+    file (str): the source .fcs file
+    keep: event indices, or a boolean mask over the source's events
+    out (str): output file path (.fcs)
+
+    Dependencies: numpy, os, fcs_read(), & fcs_write()
+
+    Returns: how many events were written
+
+    Note: the source's run keywords travel with the copy ($DATE, $BTIM, $VOL & the rest), so
+          a gated file still says how much was drawn; only the ones describing the data
+          segment itself are written afresh.
+    '''
+    df = fcs_read(file)
+    idx = np.asarray(keep)
+    if idx.dtype == bool:
+        if len(idx) != len(df):
+            raise ValueError(f'{os.path.basename(file)}: the mask is {len(idx)} long, '
+                             f'but the file holds {len(df)} events')
+        idx = np.flatnonzero(idx)
+    idx = idx[(idx >= 0) & (idx < len(df))]
+    if not len(idx):
+        raise ValueError(f'{os.path.basename(file)}: the gate kept no events')
+    kept = df.iloc[idx]
+    keywords = {k: v for k, v in (df.attrs.get('keywords') or {}).items()
+                if k.upper() not in _FCS_STRUCT and not re.fullmatch(r'\$P\d+[NBERS]', k.upper())}
+    fcs_write(kept, out, keywords=keywords, originals=df.attrs.get('originals'))
+    return len(idx)
+
 def viewer_manifest(pt: str | list, show: bool=True) -> pd.DataFrame:
     '''
     viewer_manifest(): list the FCS files of a run as 1 row per sample
@@ -1517,6 +1681,53 @@ def viewer_html() -> str:
     with resources.as_file(path) as real:
         return str(real)
 
+def _viewer_export(spec: dict, paths: list, out: str) -> dict:
+    '''
+    _viewer_export(): write the events a page's gate kept as a folder of FCS files
+
+    Parameters:
+    spec (dict): {'dir': where to write, 'population': what the gate kept it by, 'samples':
+                  [{'index', 'specimen', 'sample', 'mask': base64 bits, 'n': events}]}
+    paths (list): every sample's file path, indexed as the page's samples name
+    out (str): the viewer's out folder, used when no directory is named
+
+    Dependencies: base64, numpy, os, datetime, fcs_subset(), & _slug()
+
+    Returns: {'dir': the folder written, 'files': [...], 'events': total, 'skipped': [...]}
+
+    Note: the page does the gating & sends 1 bit per event, so the file on disk holds exactly
+          the events the plot showed. The layout mirrors the run: a folder per specimen,
+          each sample keeping its own file name.
+    '''
+    root = os.path.abspath(os.path.expanduser(spec.get('dir') or out))
+    if not os.path.isdir(root): # make the folder asked for, but only inside one that is there
+        if not os.path.isdir(os.path.dirname(root)):
+            raise ValueError(f'{root!r} is not a folder on this machine, and nor is what holds it')
+        os.makedirs(root, exist_ok=True)
+    stamp = datetime.datetime.now().strftime('%y%m%d_%H%M%S')
+    folder = os.path.join(root, stamp)
+    files, skipped, total = [], [], 0
+    for item in spec.get('samples', []):
+        i = item.get('index')
+        if not isinstance(i, int) or not 0 <= i < len(paths):
+            skipped.append(f'{item.get("sample", "?")}: not a sample of this run')
+            continue
+        bits = np.unpackbits(np.frombuffer(base64.b64decode(item.get('mask', '')), dtype=np.uint8),
+                             bitorder='little')
+        keep = bits[:int(item.get('n', 0))].astype(bool)
+        name = os.path.basename(paths[i])
+        target = os.path.join(folder, _slug(item.get('specimen') or 'samples'), name)
+        try:
+            total += fcs_subset(paths[i], keep, target)
+        except (OSError, ValueError) as e:
+            skipped.append(f'{item.get("sample", name)}: {e}')
+            continue
+        files.append(target)
+    if not files:
+        raise ValueError('Nothing was written: ' + ('; '.join(skipped) or 'no samples were sent'))
+    return {'dir': folder, 'files': files, 'events': total, 'skipped': skipped,
+            'population': spec.get('population') or ''}
+
 def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: bool):
     '''
     _viewer_handler(): build the request handler viewer() serves the page & the run with
@@ -1546,6 +1757,22 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
                 return self._send(200, json.dumps(session).encode(), 'application/json')
             if route == '/library.json': # read again, so the page sees what the CLI wrote
                 return self._send(200, json.dumps(library_json()).encode(), 'application/json')
+            if route == '/sessions.json': # the saved sessions of this run, newest first
+                found = session_list(session.get('root') or out, show=False)
+                return self._send(200, json.dumps(
+                    [{'name': os.path.basename(f), 'path': f} for f in found]).encode(),
+                    'application/json')
+            if route.startswith('/session/'): # 1 of them, read back into the page
+                want = os.path.basename(urllib.parse.unquote(route[len('/session/'):]))
+                hit = next((f for f in session_list(session.get('root') or out, show=False)
+                            if os.path.basename(f) == want), None)
+                if not hit:
+                    return self._send(404, b'no such session', 'text/plain')
+                try:
+                    return self._send(200, json.dumps(session_read(hit, show=False)).encode(),
+                                      'application/json')
+                except (OSError, ValueError) as e:
+                    return self._send(400, str(e).encode(), 'text/plain')
             if route.startswith('/fcs/'):
                 try:
                     i = int(route[len('/fcs/'):])
@@ -1590,6 +1817,31 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
                 except (ValueError, OSError) as e:
                     return self._send(400, str(e).encode(), 'text/plain')
                 return self._send(200, json.dumps(library_json()).encode(), 'application/json')
+            if route == '/session': # the page saving everything but the events as a .fcsv
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                query = self._query()
+                try:
+                    saved = json.loads(body.decode())
+                except ValueError:
+                    return self._send(400, b'not valid JSON', 'text/plain')
+                root = session.get('root') or out
+                try:
+                    path = session_write(saved, paths, root, name=query.get('name') or None)
+                except (OSError, ValueError) as e:
+                    return self._send(400, str(e).encode(), 'text/plain')
+                print(f'Wrote {path}')
+                return self._send(200, json.dumps({'path': path}).encode(), 'application/json')
+            if route == '/export': # the events a gate kept, written back out as FCS files
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                try:
+                    spec = json.loads(body.decode())
+                except ValueError:
+                    return self._send(400, b'not valid JSON', 'text/plain')
+                try:
+                    return self._send(200, json.dumps(
+                        _viewer_export(spec, paths, out)).encode(), 'application/json')
+                except (OSError, ValueError) as e:
+                    return self._send(400, str(e).encode(), 'text/plain')
             if route == '/library/role': # which half of the default pair a gate is, or neither
                 query = self._query()
                 try:
@@ -1621,7 +1873,7 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
     return Handler
 
 def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='normal_bubble',
-           out: str=None, port: int=0, browser: bool=True, show: bool=True):
+           session: str=None, out: str=None, port: int=0, browser: bool=True, show: bool=True):
     '''
     viewer(): open the gating viewer on a sample, a plate, or a whole run
 
@@ -1634,6 +1886,8 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
                                   opens on that sample alone (Default: None)
     gate_mapping (str, optional): how a list of gates is spread over the samples
                                   (Default: 'normal_bubble'; see viewer_assign())
+    session (str, optional): a saved .fcsv session to open on, or a folder to take the newest
+                             one from (Default: None; pt may also be a .fcsv on its own)
     out (str, optional): directory the page's Save buttons write into (Default: None; the
                          directory handed in, else the working directory)
     port (int, optional): port to serve on (Default: 0; a free one the operating system picks)
@@ -1647,9 +1901,38 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
     Note: the page runs in the browser & the server only hands it the files, so nothing leaves
           this machine. It serves on 127.0.0.1 until Ctrl-C.
     '''
-    manifest = viewer_manifest(pt, show=show) if pt else pd.DataFrame(
-        columns=['Specimen', 'Sample', 'File', 'Path'])
-    if gates is None: # nothing named, so the run opens on the library's default
+    # a .fcsv names its own files, gates & which sample is on which, so it replaces all 3
+    lone = pt[0] if isinstance(pt, (list, tuple)) and len(pt) == 1 else pt
+    if session is None and isinstance(lone, str) and lone.lower().endswith(SESSION_EXT):
+        session, pt = lone, None
+    saved = session_read(session, show=show) if session else None
+    if saved:
+        manifest = pd.DataFrame([
+            {'Specimen': x.get('specimen', ''), 'Sample': x.get('sample', ''),
+             'File': os.path.basename(x['path']), 'Path': x['path'],
+             'Gate': int(x.get('gate') or 0), 'Verdict': x.get('verdict')}
+            for x in saved['samples']], columns=['Specimen', 'Sample', 'File', 'Path',
+                                                 'Gate', 'Verdict'])
+        if not len(manifest):
+            raise ValueError(f'{os.path.basename(saved["file"])} names no file that is still there')
+        loaded = list(saved.get('gates') or [])
+        for x in saved['samples']: # a sample that was gated on its own carries its gate along
+            if x.get('override'):
+                own = dict(x['override'])
+                own['specimen'], own['sample'] = x.get('specimen'), x.get('sample')
+                loaded.append(own)
+        gate_mapping = saved.get('mapping') or gate_mapping
+        out = out or saved.get('out')
+        pt = os.path.dirname(os.path.dirname(os.path.abspath(saved['file'])))
+        if show:
+            print(f'Opening on {os.path.basename(saved["file"])}: '
+                  f'{len(manifest)} sample(s) on {len(loaded)} gate(s)')
+    else:
+        manifest = viewer_manifest(pt, show=show) if pt else pd.DataFrame(
+            columns=['Specimen', 'Sample', 'File', 'Path'])
+    if saved:
+        pass # the session already says which gate each sample is on
+    elif gates is None: # nothing named, so the run opens on the library's default
         stored, how = gate_default(show=False)
         try:
             loaded = gate_load(stored) if stored else []
@@ -1665,12 +1948,14 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
         loaded = viewer_gates(gates, sample=manifest['Path'].iloc[0] if len(manifest) else None)
 
     shared = viewer_shared(loaded) # a gate naming a specimen & sample is that sample's own
-    if show and len(shared) < len(loaded):
+    if show and not saved and len(shared) < len(loaded):
         print(f'{len(loaded) - len(shared)} gate(s) belong to a named sample; '
               f'{len(shared)} spread over the run')
 
     verdicts = None
-    if gate_mapping == 'normal_bubble' and len(shared) > 1 and len(manifest):
+    if saved:
+        pass # the glitch call was made when the session was saved, & is in the file
+    elif gate_mapping == 'normal_bubble' and len(shared) > 1 and len(manifest):
         if show:
             print(f'Reading {len(manifest)} file(s) to tell the bubbles from the clean wells...')
         summary = fcs_summary(list(manifest['Path']), channels=['FSC-A'], stats=['median'],
@@ -1678,15 +1963,20 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
         summary = summary.merge(manifest[['Path', 'Specimen']], left_on='File', right_on='Path')
         summary = fcs_glitch(summary, group='Specimen', show=show)
         verdicts = dict(zip(summary['File'], summary['Verdict']))
-    manifest = viewer_assign(manifest, loaded, mapping=gate_mapping, verdicts=verdicts, show=show)
+    if not saved:
+        manifest = viewer_assign(manifest, loaded, mapping=gate_mapping, verdicts=verdicts,
+                                 show=show)
 
     first = pt[0] if isinstance(pt, (list, tuple)) and pt else pt
     out = out or (first if isinstance(first, str) and os.path.isdir(first) else os.getcwd())
     os.makedirs(out, exist_ok=True)
 
     first_dir = first if isinstance(first, str) and os.path.isdir(first) else None
-    session = {'gates': loaded, 'mapping': gate_mapping, 'out': os.path.abspath(out),
-               'library': library_json(),
+    if not first_dir and len(manifest): # files named 1 by 1 still sit in a folder together
+        first_dir = os.path.dirname(os.path.abspath(manifest['Path'].iloc[0]))
+    state = {'gates': loaded, 'mapping': gate_mapping, 'out': os.path.abspath(out),
+               'library': library_json(), 'root': first_dir,
+               'opened': os.path.basename(saved['file']) if saved else '',
                'run': os.path.basename(os.path.normpath(first_dir)) if first_dir else '',
                'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
                             'file': row['File'], 'gate': int(row['Gate']),
@@ -1695,7 +1985,7 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
     with open(viewer_html(), 'rb') as handle:
         page = handle.read()
 
-    handler = _viewer_handler(session, list(manifest['Path']), page, os.path.abspath(out), show)
+    handler = _viewer_handler(state, list(manifest['Path']), page, os.path.abspath(out), show)
     with socketserver.ThreadingTCPServer(('127.0.0.1', port), handler) as httpd:
         httpd.daemon_threads = True
         url = f'http://127.0.0.1:{httpd.server_address[1]}/'

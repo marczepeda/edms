@@ -37,6 +37,11 @@ button:disabled{opacity:.45;cursor:default;filter:none}
 button.small{padding:3px 8px;font-size:12px}
 .btns{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
 .note{font-size:12px;color:var(--muted);margin:6px 0}
+kbd{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:3px;padding:0 3px;background:#fff}
+.axrow{display:grid;grid-template-columns:1fr 58px 58px;gap:6px;align-items:center;margin:5px 0;font-size:12px}
+.axrow span{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.axrow select{padding:3px 4px;font-size:11px}
+.axhead{font-size:11px;color:var(--muted);text-align:center}
 .drop{border:1.5px dashed var(--accent);border-radius:6px;padding:14px;text-align:center;background:#fff}
 .drop.over{background:#DDF1F3}
 .drop strong{display:block;margin-bottom:6px}
@@ -129,6 +134,9 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
       <button class="small ghost" id="redo">Redo</button>
     </div>
     <p class="note" id="histNote"></p>
+    <p class="note">On a plot: drag a point to move it, double-click an edge to add one, right-click
+      a point to drop it. Hold <kbd>Shift</kbd> and drag inside the gate to slide the whole thing,
+      or <kbd>Shift</kbd> and drag a point to stretch it about its centre.</p>
     <div class="row"><label for="gateSel">Gate</label><select id="gateSel"></select></div>
     <p class="note" id="gateNote"></p>
     <div class="btns">
@@ -172,8 +180,18 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
 
   <details id="secAx"><summary>Axes</summary>
     <p class="note">Axes are part of the gate, so every sample using it is drawn on the same scale.</p>
+    <div class="row"><label for="axRange">Limits</label>
+      <select id="axRange">
+        <option value="auto">Auto focus &mdash; where the events are</option>
+        <option value="full">Full range &mdash; all the detector records</option>
+      </select>
+    </div>
     <div class="btns"><button class="small ghost" id="axFit">Set axes from this sample</button></div>
     <div class="row"><label for="lo">Log axis start (10^)</label><input type="number" id="lo" step="0.1" value="1.5"></div>
+    <div class="axrow"><span>Scale</span><span class="axhead">x</span><span class="axhead">y</span></div>
+    <div id="axScales"></div>
+    <p class="note">A polygon&rsquo;s edges run straight in the scale it was drawn on, so turning one
+      from log to linear can move a count a little. The scale travels with the gate.</p>
   </details>
 
   <details id="secDisp"><summary>Display</summary>
@@ -216,6 +234,30 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
       </select></div>
     <p class="note" id="rptNote"></p>
     <p class="note" id="saveNote">Saved gates reload with <code>edms fcs viewer -g</code>.</p>
+
+    <div class="libline"></div>
+    <div class="btns">
+      <button id="dlSession">Save session</button>
+      <button id="ldSession" class="ghost">Open a saved session</button>
+    </div>
+    <div class="row"><label for="sessSel">Saved</label><select id="sessSel"></select></div>
+    <p class="note" id="sessNote"></p>
+
+    <div class="libline"></div>
+    <div class="row"><label for="expGate">Gated FCS</label>
+      <select id="expGate"><option value="">Each sample&rsquo;s own gate</option></select></div>
+    <div class="row"><label for="expPop">Population</label>
+      <select id="expPop">
+        <option value="P3">APC&minus; (Singlet) &mdash; P3</option>
+        <option value="P2">Singlet &mdash; P2</option>
+        <option value="P1">P1</option>
+        <option value="b530">B530+ of P3</option>
+        <option value="y615">Y615+ of P3</option>
+        <option value="both">B530+ Y615+ of P3</option>
+      </select></div>
+    <div class="row"><label for="expDir">Into</label><input type="text" id="expDir" placeholder="the Save folder"></div>
+    <div class="btns"><button id="dlFcs">Save gated FCS</button></div>
+    <p class="note" id="expNote"></p>
   </details>
 </aside>
 
@@ -289,9 +331,9 @@ const CH_RE = {
 };
 
 const state = {
-  samples: [], cur: -1, gates: [], applyAll: true, served: false, out: '', run: '',
+  samples: [], cur: -1, gates: [], applyAll: true, served: false, out: '', run: '', mapping: '',
   library: {gates: [], default: [], mapping: '', dir: ''},
-  ch: {}, lo: 1.5, dot: 2, maxPts: 60000, density: true, bins: 120,
+  ch: {}, lo: 1.5, axRange: 'auto', dot: 2, maxPts: 60000, density: true, bins: 120,
   msg: '', filter: '', stale: false, busy: null
 };
 const cache = new Map(); // id -> parsed events, newest last
@@ -337,10 +379,10 @@ function parseFCS(buf, name) {
     if (pr.e[0] > 0) v = Math.pow(10, pr.e[0] * v / pr.r) * (pr.e[1] || 1);
     cols[p][ev] = v;
   }
-  const map = {}, label = {};
-  params.forEach((pr, i) => { let nm = pr.n; while (map[nm]) nm += '_'; map[nm] = cols[i]; label[nm] = pr.s && pr.s !== nm ? nm + ' (' + pr.s + ')' : nm; });
+  const map = {}, label = {}, span = {};
+  params.forEach((pr, i) => { let nm = pr.n; while (map[nm]) nm += '_'; map[nm] = cols[i]; span[nm] = pr.r; label[nm] = pr.s && pr.s !== nm ? nm + ' (' + pr.s + ')' : nm; });
   const step = parseFloat(kw['$TIMESTEP']);
-  return {n: N, cols: map, chLabel: label, names: Object.keys(map), kw, timestep: isFinite(step) && step > 0 ? step : null,
+  return {n: N, cols: map, chLabel: label, range: span, names: Object.keys(map), kw, timestep: isFinite(step) && step > 0 ? step : null,
           original: Object.fromEntries(params.map(pr => [pr.n, pr.s]))};
 }
 
@@ -420,9 +462,15 @@ function detect(f) {
 /* ---------------- gates ---------------- */
 const T = (v, log) => log ? Math.log10(Math.max(v, Math.pow(10, state.lo))) : v;
 function panelLog(p, which) { return which === 'x' ? !!p.xlog : !!p.ylog; }
+/** 'log' or 'linear' for one axis of one panel: the gate's choice, else the panel's own */
+function scaleOf(g, p, which) {
+  const row = g && g.scales && g.scales[p.key], v = row && row[which];
+  return v === 'log' || v === 'linear' ? v : (panelLog(p, which) ? 'log' : 'linear');
+}
+const isLog = (g, p, which) => scaleOf(g, p, which) === 'log';
 function emptyGate(name) {
   return {name: name || 'Gate 1', channels: {}, P1: {pts: []}, P2: {pts: []}, P3: {pts: []},
-          thr: {b530: 1000, y615: 1000}, axes: {}};
+          thr: {b530: 1000, y615: 1000}, axes: {}, scales: {}, axRange: state.axRange};
 }
 function panelOf(key) { return PANELS.find(p => p.key === key); }
 function gatePanel(gk) { return PANELS.find(p => p.gate === gk); }
@@ -438,12 +486,13 @@ function gateSample(f, g) {
     if (!xs || !ys || pts.length < 3) { // nothing to gate on: the population passes through
       for (let i = 0; i < n; i++) if (!parent || parent[i]) { mask[i] = 1; kept++; }
     } else {
-      const poly = pts.map(q => [T(q[0], p.xlog), T(q[1], p.ylog)]);
+      const xl = isLog(g, p, 'x'), yl = isLog(g, p, 'y');
+      const poly = pts.map(q => [T(q[0], xl), T(q[1], yl)]);
       let x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30;
       for (const q of poly) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); y0 = Math.min(y0, q[1]); y1 = Math.max(y1, q[1]); }
       for (let i = 0; i < n; i++) {
         if (parent && !parent[i]) continue;
-        const a = T(xs[i], p.xlog), b = T(ys[i], p.ylog);
+        const a = T(xs[i], xl), b = T(ys[i], yl);
         if (a < x0 || a > x1 || b < y0 || b > y1 || !pip(poly, a, b)) continue;
         mask[i] = 1; kept++;
       }
@@ -586,21 +635,31 @@ function autoFit(f, g) {
   fitAxes(f, g);
 }
 function fitAxes(f, g) {
-  const ch = state.ch;
+  const ch = state.ch, full = (g.axRange || state.axRange) === 'full';
   g.axes = g.axes || {};
   for (const p of PANELS) {
     const ax = {};
     for (const [which, key] of [['x', p.x], ['y', p.y]]) {
       if (!key) continue;
-      const col = ch[key] ? f.cols[ch[key]] : null, log = panelLog(p, which);
+      const name = ch[key], col = name ? f.cols[name] : null, log = isLog(g, p, which);
       if (!col) { ax[which + '0'] = 0; ax[which + '1'] = 1; continue; }
-      if (log) {
-        let m = 0; for (let i = 0; i < col.length; i += 3) if (col[i] > m) m = col[i];
-        ax[which + '0'] = state.lo; ax[which + '1'] = Math.max(state.lo + 1, Math.log10(Math.max(m, 10)) + 0.15);
+      const scale = key === 'time' ? (f.timestep || 1) : 1;
+      // full range is what the detector says it can record ($PnR), else the widest event seen
+      let hi, lo;
+      if (full) {
+        const dec = (f.range || {})[name];
+        let m = 0; for (let i = 0; i < col.length; i++) if (col[i] > m) m = col[i];
+        hi = (isFinite(dec) && dec > 0 && dec >= m / 4 ? dec : m) * scale;
+        lo = 0;
       } else {
-        const scale = key === 'time' ? (f.timestep || 1) : 1;
-        const lo = Math.min(0, colQuantile(col, 0.001, 3) * scale), hi = colQuantile(col, 0.999, 3) * scale;
-        ax[which + '0'] = lo; ax[which + '1'] = hi > lo ? hi + (hi - lo) * 0.05 : lo + 1;
+        hi = colQuantile(col, 0.999, 3) * scale;
+        lo = Math.min(0, colQuantile(col, 0.001, 3) * scale);
+      }
+      if (log) {
+        ax[which + '0'] = state.lo;
+        ax[which + '1'] = Math.max(state.lo + 1, Math.log10(Math.max(hi, 10)) + (full ? 0 : 0.15));
+      } else {
+        ax[which + '0'] = lo; ax[which + '1'] = hi > lo ? hi + (hi - lo) * (full ? 0 : 0.05) : lo + 1;
       }
     }
     g.axes[p.key] = ax;
@@ -686,33 +745,34 @@ function tag(ctx, text, x, y, align, base) {
 /* ---------------- one panel's drawing instructions ---------------- */
 function buildPanel(p, f, g, r) {
   const ch = state.ch, ax = (g.axes && g.axes[p.key]) || {};
+  const xlog = isLog(g, p, 'x'), ylog = isLog(g, p, 'y');
   const xcol = ch[p.x] ? f.cols[ch[p.x]] : null;
   if (!xcol) return {missing: CH_LABEL[p.x] + ' is not set'};
   const xscale = p.x === 'time' ? (f.timestep || 1) : 1, yscale = p.y === 'time' ? (f.timestep || 1) : 1;
   const xlab = (ch[p.x] || CH_LABEL[p.x]) + (p.x === 'time' && f.timestep ? ' (s)' : '');
   const parent = p.pop === 'all' ? null : r.keep[p.pop];
   const idx = []; for (let i = 0; i < f.n; i++) if (!parent || parent[i]) idx.push(i);
-  const xa = {log: !!p.xlog, min: ax.x0, max: ax.x1};
-  if (!isFinite(xa.min) || !isFinite(xa.max) || xa.max <= xa.min) { xa.min = p.xlog ? state.lo : 0; xa.max = p.xlog ? state.lo + 4 : 1; }
+  const xa = {log: xlog, min: ax.x0, max: ax.x1};
+  if (!isFinite(xa.min) || !isFinite(xa.max) || xa.max <= xa.min) { xa.min = xlog ? state.lo : 0; xa.max = xlog ? state.lo + 4 : 1; }
 
   if (p.hist) {
     const bins = state.bins, counts = new Float64Array(bins), lo = xa.min, hi = xa.max;
     let tot = 0, pos = 0;
     for (const i of idx) {
-      const v = T(xcol[i], true); tot++;
+      const v = T(xcol[i], xlog); tot++;
       if (xcol[i] > g.thr[p.thr]) pos++;
       if (v < lo || v >= hi) continue;
       counts[Math.floor((v - lo) / (hi - lo) * bins)]++;
     }
     let mode = 0; for (const c of counts) if (c > mode) mode = c;
     const vals = Array.from(counts, c => mode ? 100 * c / mode : 0);
-    const cen = i => Math.pow(10, lo + (i + 0.5) * (hi - lo) / bins);
+    const at = v => xlog ? Math.pow(10, v) : v, cen = i => at(lo + (i + 0.5) * (hi - lo) / bins);
     return {kind: p.key, title: p.title, xlabel: xlab, ylabel: '% of mode', thr: p.thr,
       xa, ya: {log: false, min: 0, max: 105},
       hist: ({ctx, X, Y}) => {
-        ctx.beginPath(); ctx.moveTo(X(Math.pow(10, lo)), Y(0));
+        ctx.beginPath(); ctx.moveTo(X(at(lo)), Y(0));
         for (let i = 0; i < bins; i++) ctx.lineTo(X(cen(i)), Y(vals[i]));
-        ctx.lineTo(X(Math.pow(10, hi)), Y(0)); ctx.closePath();
+        ctx.lineTo(X(at(hi)), Y(0)); ctx.closePath();
         ctx.globalAlpha = 0.22; ctx.fillStyle = '#1D6FA3'; ctx.fill(); ctx.globalAlpha = 1;
         ctx.strokeStyle = '#1D6FA3'; ctx.lineWidth = 1.8; ctx.stroke();
       },
@@ -726,8 +786,8 @@ function buildPanel(p, f, g, r) {
 
   const ycol = ch[p.y] ? f.cols[ch[p.y]] : null;
   if (!ycol) return {missing: CH_LABEL[p.y] + ' is not set'};
-  const ya = {log: !!p.ylog, min: ax.y0, max: ax.y1};
-  if (!isFinite(ya.min) || !isFinite(ya.max) || ya.max <= ya.min) { ya.min = p.ylog ? state.lo : 0; ya.max = p.ylog ? state.lo + 4 : 1; }
+  const ya = {log: ylog, min: ax.y0, max: ax.y1};
+  if (!isFinite(ya.min) || !isFinite(ya.max) || ya.max <= ya.min) { ya.min = ylog ? state.lo : 0; ya.max = ylog ? state.lo + 4 : 1; }
   const ylab = (ch[p.y] || CH_LABEL[p.y]) + (p.y === 'time' && f.timestep ? ' (s)' : '');
   const spec = {kind: p.key, title: p.title, xlabel: xlab, ylabel: ylab, xa, ya, xscale, yscale,
                 pts: {xs: xcol, ys: ycol, idx: Int32Array.from(idx)}};
@@ -770,12 +830,13 @@ function buildPanel(p, f, g, r) {
    and which gate each sample is on. The events are not in it, so a step costs a few KB. */
 const history = {past: [], future: [], depth: 60};
 function snapshot() {
-  return JSON.stringify({gates: state.gates, ch: state.ch, lo: state.lo,
+  return JSON.stringify({gates: state.gates, ch: state.ch, lo: state.lo, axRange: state.axRange,
     samples: state.samples.map(s => ({id: s.id, gateIdx: s.gateIdx, override: s.override}))});
 }
 function restore(snap) {
   const d = JSON.parse(snap);
   state.gates = d.gates; state.ch = d.ch; state.lo = d.lo;
+  if (d.axRange) state.axRange = d.axRange;
   const by = new Map(d.samples.map(x => [x.id, x]));
   for (const s of state.samples) {
     const x = by.get(s.id);
@@ -845,12 +906,54 @@ function attach(canvas) {
     const pts = (g[cfg.gate] || {}).pts || [];
     return pts.findIndex(q => Math.hypot(cfg.X(q[0]) - mx, cfg.Y(q[1]) - my) < 9);
   };
+  /** the whole polygon under the pointer: inside it, or within 10 px of an edge */
+  const hitPoly = (cfg, g, mx, my) => {
+    const pts = (g[cfg.gate] || {}).pts || []; if (pts.length < 3) return false;
+    const sx = pts.map(q => cfg.X(q[0])), sy = pts.map(q => cfg.Y(q[1]));
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      if ((sy[i] > my) !== (sy[j] > my) &&
+          mx < (sx[j] - sx[i]) * (my - sy[i]) / ((sy[j] - sy[i]) || 1e-9) + sx[i]) inside = !inside;
+    }
+    if (inside) return true;
+    for (let i = 0; i < pts.length; i++) {
+      const j = (i + 1) % pts.length, dx = sx[j] - sx[i], dy = sy[j] - sy[i];
+      const t = Math.max(0, Math.min(1, ((mx - sx[i]) * dx + (my - sy[i]) * dy) / ((dx * dx + dy * dy) || 1)));
+      if (Math.hypot(sx[i] + t * dx - mx, sy[i] + t * dy - my) < 10) return true;
+    }
+    return false;
+  };
+  /* A gate moves and stretches in the space it is drawn in, so a drag across a log axis
+     multiplies where a drag across a linear one adds, which is how the plot reads. */
+  const space = cfg => ({
+    tx: v => cfg.xa.log ? Math.log10(Math.max(v, Math.pow(10, state.lo))) : v,
+    ty: v => cfg.ya.log ? Math.log10(Math.max(v, Math.pow(10, state.lo))) : v,
+    ux: v => cfg.xa.log ? Math.pow(10, v) : v,
+    uy: v => cfg.ya.log ? Math.pow(10, v) : v
+  });
+  /** where the polygon sits in that space: its centre, and how wide it is */
+  const bounds = (pts, sp) => {
+    let x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30;
+    for (const q of pts) {
+      const a = sp.tx(q[0]), b = sp.ty(q[1]);
+      x0 = Math.min(x0, a); x1 = Math.max(x1, a); y0 = Math.min(y0, b); y1 = Math.max(y1, b);
+    }
+    return {cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0};
+  };
   canvas.addEventListener('pointerdown', e => {
     const cfg = canvas._cfg, g = curGate(); if (!cfg || !g) return;
     const [mx, my] = pos(e);
     if (cfg.gate) {
-      const hit = hitVertex(cfg, g, mx, my);
-      if (hit >= 0 && !e.shiftKey && e.button !== 2) { drag = {type: 'vertex', gate: cfg.gate, i: hit}; commit('moving a ' + cfg.gate + ' vertex'); canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
+      const hit = hitVertex(cfg, g, mx, my), pts = (g[cfg.gate] || {}).pts || [];
+      if (e.shiftKey && e.button !== 2 && pts.length >= 3 && (hit >= 0 || hitPoly(cfg, g, mx, my))) {
+        // shift takes the gate as one piece: from a vertex it stretches, from anywhere else it slides
+        const sp = space(cfg), start = pts.map(q => q.slice()), [vx, vy] = cfg.inv(mx, my);
+        drag = hit >= 0
+          ? {type: 'scale', gate: cfg.gate, sp, start, b: bounds(start, sp), i: hit}
+          : {type: 'move', gate: cfg.gate, sp, start, from: [sp.tx(vx), sp.ty(vy)]};
+        commit((hit >= 0 ? 'stretching the ' : 'moving the ') + cfg.gate + ' gate');
+        canvas.setPointerCapture(e.pointerId); e.preventDefault();
+      } else if (hit >= 0 && !e.shiftKey && e.button !== 2) { drag = {type: 'vertex', gate: cfg.gate, i: hit}; commit('moving a ' + cfg.gate + ' vertex'); canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
     } else if (cfg.quad) {
       if (Math.abs(cfg.X(g.thr.b530) - mx) < 7) drag = {type: 'thr', k: 'b530', axis: 'x'};
       else if (Math.abs(cfg.Y(g.thr.y615) - my) < 7) drag = {type: 'thr', k: 'y615', axis: 'y'};
@@ -864,13 +967,27 @@ function attach(canvas) {
     const [mx, my] = pos(e);
     if (!drag) {
       let c = 'default';
-      if (cfg.gate && hitVertex(cfg, g, mx, my) >= 0) c = 'grab';
+      if (cfg.gate && hitVertex(cfg, g, mx, my) >= 0) c = e.shiftKey ? 'nwse-resize' : 'grab';
+      else if (cfg.gate && e.shiftKey && hitPoly(cfg, g, mx, my)) c = 'move';
       else if (cfg.quad) c = Math.abs(cfg.X(g.thr.b530) - mx) < 7 ? 'ew-resize' : Math.abs(cfg.Y(g.thr.y615) - my) < 7 ? 'ns-resize' : 'default';
       else if (cfg.thr && Math.abs(cfg.X(g.thr[cfg.thr]) - mx) < 7) c = 'ew-resize';
       canvas.style.cursor = c; return;
     }
     const [vx, vy] = cfg.inv(mx, my);
     if (drag.type === 'vertex') edit(gg => { gg[drag.gate].pts[drag.i] = [vx, vy]; });
+    else if (drag.type === 'move') {
+      const sp = drag.sp, dx = sp.tx(vx) - drag.from[0], dy = sp.ty(vy) - drag.from[1];
+      edit(gg => { gg[drag.gate].pts = drag.start.map(q => [sp.ux(sp.tx(q[0]) + dx), sp.uy(sp.ty(q[1]) + dy)]); });
+    } else if (drag.type === 'scale') {
+      const sp = drag.sp, b = drag.b, held = drag.start[drag.i];
+      // a vertex that sits on the gate's own centre line says nothing about the stretch, so that axis holds
+      const span = (v, c, w) => Math.abs(v - c) > 0.04 * (w || 1) ? v - c : 0;
+      const ax = span(sp.tx(held[0]), b.cx, b.w), ay = span(sp.ty(held[1]), b.cy, b.h);
+      const clamp = r => Math.max(0.05, Math.min(20, r));
+      const rx = ax ? clamp((sp.tx(vx) - b.cx) / ax) : 1, ry = ay ? clamp((sp.ty(vy) - b.cy) / ay) : 1;
+      edit(gg => { gg[drag.gate].pts = drag.start.map(q => [
+        sp.ux(b.cx + (sp.tx(q[0]) - b.cx) * rx), sp.uy(b.cy + (sp.ty(q[1]) - b.cy) * ry)]); });
+    }
     else edit(gg => { gg.thr[drag.k] = Math.max(Math.pow(10, state.lo), drag.axis === 'x' ? vx : vy); });
   });
   const end = () => { if (drag) { drag = null; schedule(); } };
@@ -988,9 +1105,42 @@ function renderTable() {
       }).join('') + '</tr>';
     }).join('') + '</tbody>';
 }
+/** 1 row per panel: which scale each of its axes is drawn on */
+function axRender() {
+  const g = curGate(), box = $('#axScales');
+  const sig = PANELS.map(p => p.key + ':' + scaleOf(g, p, 'x') + ',' + (p.y ? scaleOf(g, p, 'y') : '')).join('|');
+  if (box.dataset.sig !== sig) {
+    const one = (p, which) => p[which === 'x' ? 'x' : 'y']
+      ? `<select data-panel="${p.key}" data-which="${which}">` +
+        ['linear', 'log'].map(v => `<option value="${v}"${scaleOf(g, p, which) === v ? ' selected' : ''}>${v === 'log' ? 'log' : 'lin'}</option>`).join('') +
+        '</select>'
+      : '<span></span>';
+    box.innerHTML = PANELS.map(p => `<div class="axrow"><span title="${esc(p.title)}">` +
+      esc(CH_LABEL[p.x] + (p.y ? ' \u00d7 ' + CH_LABEL[p.y] : '')) + '</span>' +
+      one(p, 'x') + one(p, 'y') + '</div>').join('');
+    box.dataset.sig = sig;
+  }
+  $('#axRange').value = (g && g.axRange) || state.axRange;
+  for (const el of box.querySelectorAll('select')) el.disabled = !g;
+}
+/** the gated-FCS controls: which gate, and where it lands */
+function expRender() {
+  const sel = $('#expGate'), sig = state.gates.map(x => x.name).join('\u0001'), had = sel.value;
+  if (sel.dataset.sig !== sig) {
+    sel.innerHTML = '<option value="">Each sample\u2019s own gate</option>' +
+      state.gates.map((x, i) => `<option value="${i}">${esc(x.name)}</option>`).join('');
+    sel.dataset.sig = sig;
+    if (had !== '' && Number(had) < state.gates.length) sel.value = had;
+  }
+  const dir = $('#expDir');
+  if (document.activeElement !== dir) dir.placeholder = state.out || 'the working directory';
+  for (const id of ['#expGate', '#expPop', '#expDir', '#dlFcs'])
+    $(id).disabled = !state.served || !state.samples.length || !!state.busy;
+  $('#dlSession').disabled = !state.served || !state.samples.length;
+}
 function syncUI() {
   const s = cur(), g = curGate();
-  libRender(); syncHistory();
+  libRender(); syncHistory(); axRender(); expRender();
   $('#applyAll').checked = state.applyAll;
   $('#resetOne').disabled = !s || !s.override;
   $('#resetAll').disabled = !state.samples.some(x => x.override);
@@ -1083,7 +1233,8 @@ function gateJson(g, extra) {
     channels: Object.assign({}, state.ch), axis_log10_min: state.lo,
     P1: {x: 'fsc_a', y: 'ssc_a', pts: g.P1.pts}, P2: {x: 'fsc_a', y: 'fsc_h', pts: g.P2.pts},
     P3: {x: 'fsc_a', y: 'apc_h', y_log: true, pts: g.P3.pts},
-    thresholds_raw: {b530: g.thr.b530, y615: g.thr.y615}, axes: g.axes
+    thresholds_raw: {b530: g.thr.b530, y615: g.thr.y615}, axes: g.axes,
+    scales: g.scales || {}, axis_limits: g.axRange || state.axRange
   }, extra || {});
 }
 function gatesJson() {
@@ -1093,6 +1244,128 @@ function gatesJson() {
       specimen: s.specimen, sample: s.sample}));
   });
   return JSON.stringify(out.length === 1 ? out[0] : out, null, 1);
+}
+
+/* ---------------- the session, saved beside the run ---------------- */
+/** everything the page holds except the events, which stay in the .fcs files it points at */
+function sessionJson() {
+  const known = new Set((state.library.gates || []).map(x => x.name));
+  return {
+    run: state.run, mapping: state.mapping || '', out: state.out || '',
+    channels: Object.assign({}, state.ch), axis_log10_min: state.lo, axis_limits: state.axRange,
+    display: {dot: state.dot, maxPts: state.maxPts, density: state.density, bins: state.bins},
+    gates: state.gates.map(g => gateJson(g, known.has(g.name) ? {library: g.name} : null)),
+    samples: state.samples.map(s => ({
+      index: Number(String(s.id).replace(/^s/, '')), specimen: s.specimen, sample: s.sample,
+      file: s.file, gate: s.gateIdx, verdict: s.verdict || null,
+      override: s.override ? gateJson(s.override) : null
+    }))
+  };
+}
+/** put a session the server read back onto this run, matching samples by name */
+function sessionApply(d) {
+  commit('opening a saved session');
+  if (Array.isArray(d.gates) && d.gates.length) state.gates = d.gates.map((g, i) => readGate(g, i));
+  const f = cur() ? cache.get(cur().id) : null, names = f ? new Set(f.names) : null;
+  for (const k of CHANNELS) if (d.channels && d.channels[k] && (!names || names.has(d.channels[k]))) state.ch[k] = d.channels[k];
+  if (isFinite(d.axis_log10_min)) state.lo = d.axis_log10_min;
+  if (d.axis_limits === 'auto' || d.axis_limits === 'full') state.axRange = d.axis_limits;
+  if (d.display) {
+    for (const [k, id] of [['dot', 'dot'], ['maxPts', 'maxPts'], ['bins', 'bins']])
+      if (isFinite(d.display[k])) { state[k] = d.display[k]; $('#' + id).value = d.display[k]; }
+    if (typeof d.display.density === 'boolean') { state.density = d.display.density; $('#dens').checked = d.display.density; }
+  }
+  let hit = 0, miss = [];
+  for (const x of (d.samples || [])) {
+    const t = state.samples.find(y => y.specimen === x.specimen && y.sample === x.sample);
+    if (!t) { miss.push(x.sample); continue; }
+    t.gateIdx = Math.max(0, Math.min(x.gate || 0, state.gates.length - 1));
+    t.override = x.override ? readGate(x.override, 0) : null;
+    if (x.verdict) t.verdict = x.verdict;
+    hit++;
+  }
+  $('#lo').value = state.lo;
+  $('#chFscA').dataset.sig = ''; // the channel map changed, so let syncUI() rebuild the selects
+  markStale(); syncUI(); schedule();
+  toast(hit + ' sample(s) back on the saved session'
+        + (miss.length ? '; ' + miss.length + ' not in this run (' + miss.slice(0, 3).join(', ') + ')' : '') + '.');
+}
+async function sessionList() {
+  if (!state.served) return;
+  try {
+    const res = await fetch('sessions.json');
+    if (!res.ok) return;
+    const list = await res.json(), sel = $('#sessSel');
+    sel.innerHTML = list.length ? list.map(x => `<option value="${esc(x.name)}">${esc(x.name)}</option>`).join('')
+                                : '<option value="">No saved sessions</option>';
+    for (const id of ['#sessSel', '#ldSession']) $(id).disabled = !list.length;
+    $('#sessNote').textContent = list.length
+      ? 'Saved beside the FCS files, in their viewer folder. From a shell: edms fcs viewer -s <file>.fcsv'
+      : 'Save writes a .fcsv into the run\u2019s viewer folder; it names the files, not copies them.';
+  } catch (e) { /* the page is a saved copy, so there is no server to ask */ }
+}
+
+/* ---------------- the gated events, written back out as FCS ---------------- */
+const POP_LABEL = {P1: 'P1', P2: 'Singlet (P2)', P3: 'APC\u2212 (Singlet) (P3)',
+                   b530: 'B530+ of P3', y615: 'Y615+ of P3', both: 'B530+ Y615+ of P3'};
+/** which events of one sample the chosen population keeps */
+function popMask(f, g, r, pop) {
+  const base = r.keep[pop === 'P1' ? 'P1' : pop === 'P2' ? 'P2' : 'P3'];
+  if (pop === 'P1' || pop === 'P2' || pop === 'P3') return base;
+  const ch = state.ch, B = ch.b530 ? f.cols[ch.b530] : null, Y = ch.y615 ? f.cols[ch.y615] : null;
+  const out = new Uint8Array(f.n);
+  for (let i = 0; i < f.n; i++) {
+    if (!base[i]) continue;
+    const b = B ? B[i] > g.thr.b530 : false, y = Y ? Y[i] > g.thr.y615 : false;
+    if (pop === 'b530' ? b : pop === 'y615' ? y : (b && y)) out[i] = 1;
+  }
+  return out;
+}
+/** 1 bit per event, base64, so the server writes exactly the events the plot showed */
+function packMask(mask) {
+  const bytes = new Uint8Array(Math.ceil(mask.length / 8));
+  for (let i = 0; i < mask.length; i++) if (mask[i]) bytes[i >> 3] |= 1 << (i & 7);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 4096) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 4096));
+  return btoa(bin);
+}
+async function exportFcs() {
+  if (!state.served) { toast('The gated files are written by edms, so a saved page cannot write them.'); return; }
+  if (state.busy) return;
+  const pop = $('#expPop').value, pick = $('#expGate').value;
+  const chosen = pick === '' ? null : state.gates[Number(pick)];
+  const token = {done: 0, stop: false};
+  state.busy = token; syncUI();
+  const out = [];
+  try {
+    for (const s of state.samples) {
+      if (token.stop) break;
+      const held = cache.has(s.id);
+      const f = await load(s);
+      const g = chosen || gateOf(s);
+      const mask = popMask(f, g, gateSample(f, g), pop);
+      let kept = 0; for (let i = 0; i < f.n; i++) if (mask[i]) kept++;
+      if (kept) out.push({index: Number(String(s.id).replace(/^s/, '')), specimen: s.specimen,
+                          sample: s.sample, n: f.n, mask: packMask(mask)});
+      if (!held) cache.delete(s.id);
+      token.done++;
+      $('#expNote').textContent = 'Gating ' + token.done + ' of ' + state.samples.length + '\u2026';
+      if (token.done % 2 === 0) { syncUI(); await new Promise(r => setTimeout(r, 0)); }
+    }
+  } catch (e) { state.busy = null; syncUI(); toast(e.message); return; }
+  state.busy = null; syncUI();
+  if (token.stop) { $('#expNote').textContent = 'Stopped; nothing written.'; return; }
+  if (!out.length) { $('#expNote').textContent = 'That population is empty in every sample.'; return; }
+  $('#expNote').textContent = 'Writing ' + out.length + ' file(s)\u2026';
+  try {
+    const res = await fetch('export', {method: 'POST', body: JSON.stringify(
+      {dir: $('#expDir').value.trim() || null, population: POP_LABEL[pop] || pop, samples: out})});
+    if (!res.ok) throw new Error(await res.text());
+    const d = await res.json();
+    $('#expNote').textContent = d.files.length + ' file(s), ' + fmtInt(d.events) + ' events \u2192 ' + d.dir
+      + (d.skipped && d.skipped.length ? ' (' + d.skipped.length + ' skipped)' : '');
+    toast('Wrote ' + d.files.length + ' gated file(s) into ' + d.dir);
+  } catch (e) { $('#expNote').textContent = e.message; toast(e.message); }
 }
 
 /* ---------------- the gate library kept on this machine ---------------- */
@@ -1152,6 +1425,8 @@ function readGate(raw, i) {
   for (const gk of GATE_KEYS) if (raw[gk] && Array.isArray(raw[gk].pts)) g[gk] = {pts: raw[gk].pts.map(p => p.slice())};
   if (raw.thresholds_raw) Object.assign(g.thr, raw.thresholds_raw);
   if (raw.axes) g.axes = raw.axes;
+  if (raw.scales) g.scales = raw.scales;
+  if (raw.axis_limits === 'auto' || raw.axis_limits === 'full') g.axRange = raw.axis_limits;
   g.channels = raw.channels || {};
   return g;
 }
@@ -1561,9 +1836,13 @@ async function session() {
     s = await res.json();
   } catch (e) { return false; }
   state.served = true; state.out = s.out || ''; state.run = s.run || '';
+  state.mapping = s.mapping || '';
   if (s.library) state.library = s.library;
   $('#srcNote').textContent = 'Served by edms; the files stay on this machine.';
-  $('#saveNote').textContent = 'Save writes into ' + (s.out || 'the working directory') + '.';
+  $('#saveNote').textContent = 'Save writes into ' + (s.out || 'the working directory') + '.'
+    + (s.opened ? ' Opened on ' + s.opened + '.' : '');
+  $('#expNote').textContent = 'A folder named for the moment you press it, holding a folder per '
+    + 'specimen, each sample keeping its file name.';
   const per = [];
   if (Array.isArray(s.gates) && s.gates.length) {
     const shared = []; // a gate naming a specimen & sample belongs to that sample alone
@@ -1628,6 +1907,24 @@ function init() {
     commit('setting the axes from ' + s.sample);
     edit(g => fitAxes(f, g));
   });
+  $('#axRange').addEventListener('change', () => {
+    const want = $('#axRange').value, s = cur(), f = s && cache.get(s.id);
+    commit('the axis limits');
+    state.axRange = want;
+    edit(g => { g.axRange = want; if (f) fitAxes(f, g); });
+    syncUI();
+  });
+  $('#axScales').addEventListener('change', e => {
+    const el = e.target.closest('select'); if (!el) return;
+    const key = el.dataset.panel, which = el.dataset.which, s = cur(), f = s && cache.get(s.id);
+    commit('the ' + key + ' ' + which + ' scale');
+    edit(g => {
+      g.scales = g.scales || {};
+      g.scales[key] = Object.assign({}, g.scales[key], {[which]: el.value});
+      if (f) fitAxes(f, g); // the old limits were in the other scale, so refit this sample
+    });
+    syncUI();
+  });
   const chMap = {chTime: 'time', chFscA: 'fsc_a', chSscA: 'ssc_a', chFscH: 'fsc_h', chApcH: 'apc_h', chB530: 'b530', chY615: 'y615'};
   for (const id in chMap) $('#' + id).addEventListener('change', () => { commit('the ' + CH_LABEL[chMap[id]] + ' channel'); state.ch[chMap[id]] = $('#' + id).value || null; markStale(); schedule(); });
   for (const [id, k] of [['nB530', 'b530'], ['nY615', 'y615']]) {
@@ -1649,6 +1946,27 @@ function init() {
     if (!csv) { toast('No results yet. Press “Compute every sample” first.'); return; }
     save('results', runFile('gating_results.csv'), csv, 'text/csv');
   });
+  $('#dlSession').addEventListener('click', async () => {
+    if (!state.served) { toast('A session is written beside the FCS files, so a saved page cannot write one.'); return; }
+    try {
+      const res = await fetch('session', {method: 'POST', body: JSON.stringify(sessionJson())});
+      if (!res.ok) throw new Error(await res.text());
+      const d = await res.json();
+      toast('Session saved \u2014 ' + d.path);
+      $('#sessNote').textContent = 'Saved ' + d.path;
+      await sessionList();
+      $('#sessSel').value = d.path.split('/').pop();
+    } catch (e) { toast(e.message); }
+  });
+  $('#ldSession').addEventListener('click', async () => {
+    const name = $('#sessSel').value; if (!name) return;
+    try {
+      const res = await fetch('session/' + encodeURIComponent(name));
+      if (!res.ok) throw new Error(await res.text());
+      sessionApply(await res.json());
+    } catch (e) { toast(e.message); }
+  });
+  $('#dlFcs').addEventListener('click', exportFcs);
   $('#dlPng').addEventListener('click', exportPng);
   $('#dlPanels').addEventListener('click', exportPanels);
   $('#dlHtml').addEventListener('click', exportHtml);
@@ -1751,7 +2069,7 @@ function init() {
   $('#maxPtsO').textContent = fmtSI(state.maxPts);
   $('#rptScaleO').textContent = parseFloat($('#rptScale').value).toFixed(2) + '\u00d7';
   syncRes();
-  session().then(() => { libRender(); schedule(); });
+  session().then(() => { libRender(); sessionList(); schedule(); });
 }
 document.addEventListener('DOMContentLoaded', init);
 </script>
