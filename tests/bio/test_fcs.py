@@ -1275,3 +1275,190 @@ def test_server_refuses_a_gates_file_that_is_not_json(served):
         _post(url + '/gates?name=bad.json', b'not json at all')
     assert err.value.code == 400
     assert not (out / 'bad.json').exists()
+
+
+# --------------------------------------------------------------------------- #
+# the gate library: gate_add(), gate_rm(), gate_default(), gate_role(),
+# gate_load() & library_json()
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    """a gate library of its own, so a test never reads or writes the real one."""
+    monkeypatch.setattr(fcs.config, 'CONFIG_FILE', str(tmp_path / 'cfg' / '.config.json'))
+    os.makedirs(tmp_path / 'cfg', exist_ok=True)
+    return tmp_path
+
+
+def _lib_gate(tmp_path, name, **extra):
+    path = tmp_path / f'{name}.json'
+    path.write_text(json.dumps(dict({'name': name, 'P1': {'pts': [[0, 0]]}}, **extra)))
+    return str(path)
+
+
+def test_library_starts_empty_and_a_run_with_no_default_auto_fits(library):
+    assert fcs.gate_list(show=False).empty
+    assert fcs.gate_default(show=False) == ([], 'normal_bubble')
+    assert fcs.gate_load(show=False) == []
+
+
+def test_a_gate_added_keeps_its_name_and_comes_back_out(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), show=False)
+    assert list(fcs.gate_list(show=False)['Name']) == ['normal']
+    assert os.path.isfile(fcs.gate_path('normal'))
+    assert [g['name'] for g in fcs.gate_load(['normal'])] == ['normal']
+
+
+def test_a_gate_can_be_renamed_on_the_way_in(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), name='clean wells', show=False)
+    assert list(fcs.gate_list(show=False)['Name']) == ['clean wells']
+
+
+def test_a_sample_s_own_gate_is_kept_as_a_plain_gate(library):
+    path = _lib_gate(library, 'one off', specimen='Plate 1', sample='A1')
+    fcs.gate_add(path, show=False)
+    with open(fcs.gate_path('one off')) as handle:
+        stored = json.load(handle)
+    assert 'specimen' not in stored and 'sample' not in stored
+
+
+def test_a_file_of_several_gates_contributes_every_one(library):
+    path = library / 'pair.json'
+    path.write_text(json.dumps([{'name': 'normal'}, {'name': 'bubble'}]))
+    fcs.gate_add(str(path), show=False)
+    assert sorted(fcs.gate_list(show=False)['Name']) == ['bubble', 'normal']
+    with pytest.raises(ValueError, match='keep their own names'):
+        fcs.gate_add(str(path), name='both', show=False)
+
+
+def test_the_role_a_gate_holds_is_the_slot_it_sits_in(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    fcs.gate_add(_lib_gate(library, 'bubble'), role='bubble', show=False)
+    roles = dict(zip(fcs.gate_list(show=False)['Name'], fcs.gate_list(show=False)['Role']))
+    assert roles == {'normal': 'normal', 'bubble': 'bubble'}
+    assert fcs.gate_default(show=False) == (['normal', 'bubble'], 'normal_bubble')
+    assert [g['name'] for g in fcs.gate_load()] == ['normal', 'bubble']
+
+
+def test_a_bubble_role_does_not_slide_into_the_empty_clean_slot(library):
+    fcs.gate_add(_lib_gate(library, 'bubble'), role='bubble', show=False)
+    names, _ = fcs.gate_default(show=False)
+    assert names == [None, 'bubble']
+    assert dict(zip(fcs.gate_list(show=False)['Name'],
+                    fcs.gate_list(show=False)['Role']))['bubble'] == 'bubble'
+    with pytest.raises(ValueError, match='no gate for the clean wells'):
+        fcs.gate_load()
+
+
+def test_removing_the_clean_gate_leaves_the_bubble_gate_where_it_was(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    fcs.gate_add(_lib_gate(library, 'bubble'), role='bubble', show=False)
+    fcs.gate_rm('normal', show=False)
+    names, _ = fcs.gate_default(show=False)
+    assert names == [None, 'bubble']          # a hole, not a promotion
+    assert dict(zip(fcs.gate_list(show=False)['Name'],
+                    fcs.gate_list(show=False)['Role'])) == {'bubble': 'bubble'}
+
+
+def test_removing_the_last_gate_of_the_default_shortens_it(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    fcs.gate_add(_lib_gate(library, 'bubble'), role='bubble', show=False)
+    fcs.gate_rm('bubble', show=False)
+    assert fcs.gate_default(show=False)[0] == ['normal']
+
+
+def test_a_role_moves_a_gate_rather_than_listing_it_twice(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    fcs.gate_role('normal', 'bubble', show=False)
+    assert fcs.gate_default(show=False)[0] == [None, 'normal']
+    fcs.gate_role('normal', None, show=False)
+    assert fcs.gate_default(show=False)[0] == []
+
+
+def test_the_default_refuses_a_gate_the_library_does_not_hold(library):
+    with pytest.raises(ValueError, match='No gate named'):
+        fcs.gate_default(['nothing'], show=False)
+    with pytest.raises(ValueError, match='Unknown role'):
+        fcs.gate_role('nothing', 'sideways', show=False)
+    with pytest.raises(FileNotFoundError):
+        fcs.gate_rm('nothing', show=False)
+
+
+def test_the_mapping_is_remembered_beside_the_default(library):
+    fcs.gate_add(_lib_gate(library, 'a'), show=False)
+    fcs.gate_default(['a'], mapping='per_specimen', show=False)
+    assert fcs.gate_default(show=False) == (['a'], 'per_specimen')
+    with pytest.raises(ValueError, match='Unknown gate mapping'):
+        fcs.gate_default(mapping='per_plate', show=False)
+
+
+def test_library_json_sends_every_gate_whole_with_its_role(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    out = fcs.library_json()
+    assert out['default'] == ['normal'] and out['mapping'] == 'normal_bubble'
+    assert out['dir'] == fcs.gate_dir()
+    assert out['gates'][0]['name'] == 'normal'
+    assert out['gates'][0]['role'] == 'normal'
+    assert out['gates'][0]['gate']['P1']['pts'] == [[0, 0]]
+
+
+def _request(url, method, body=None, kind='application/json'):
+    request = urllib.request.Request(url, data=body, method=method,
+                                     headers={'Content-Type': kind} if body else {})
+    with urllib.request.urlopen(request) as res:
+        return res.status, json.loads(res.read())
+
+
+@pytest.fixture
+def served_library(served, library):
+    """the viewer's server with a gate library of its own behind it."""
+    return served
+
+
+def test_server_reads_the_library_back_out(served_library):
+    url, _, _ = served_library
+    assert json.loads(_get(url + '/library.json')[1])['gates'] == []
+    fcs.gate_add({'name': 'normal', 'P1': {'pts': [[0, 0]]}}, role='normal', show=False)
+    out = json.loads(_get(url + '/library.json')[1]) # read again, not cached from startup
+    assert [g['name'] for g in out['gates']] == ['normal']
+    assert out['default'] == ['normal']
+
+
+def test_server_saves_a_gate_the_page_drew_into_the_library(served_library):
+    url, _, _ = served_library
+    status, body = _request(url + '/library?name=' + urllib.parse.quote('drawn by hand'),
+                            'POST', json.dumps({'name': 'ignored', 'P1': {'pts': [[1, 2]]}}).encode())
+    assert status == 200
+    assert [g['name'] for g in body['gates']] == ['drawn by hand']
+    assert fcs.gate_load(['drawn by hand'])[0]['P1']['pts'] == [[1, 2]]
+
+
+def test_server_sets_and_clears_a_role_without_the_rest_of_the_library(served_library):
+    url, _, _ = served_library
+    fcs.gate_add({'name': 'normal'}, show=False)
+    fcs.gate_add({'name': 'bubble'}, show=False)
+    _request(url + '/library/role?name=bubble&role=bubble', 'POST')
+    _, body = _request(url + '/library/role?name=normal&role=normal', 'POST')
+    assert body['default'] == ['normal', 'bubble']
+    _, body = _request(url + '/library/role?name=normal&role=', 'POST')
+    assert body['default'] == [None, 'bubble']
+
+
+def test_server_deletes_a_gate_and_answers_with_what_is_left(served_library):
+    url, _, _ = served_library
+    fcs.gate_add({'name': 'normal'}, role='normal', show=False)
+    fcs.gate_add({'name': 'spare'}, show=False)
+    status, body = _request(url + '/library?name=spare', 'DELETE')
+    assert status == 200 and [g['name'] for g in body['gates']] == ['normal']
+    assert not os.path.isfile(fcs.gate_path('spare'))
+
+
+def test_server_refuses_library_calls_it_cannot_make_sense_of(served_library):
+    url, _, _ = served_library
+    for call in [(url + '/library?name=x', 'POST', b'not json at all'),
+                 (url + '/library?name=x', 'POST', b'"a string, not a gate"'),
+                 (url + '/library/role?name=missing&role=sideways', 'POST', None),
+                 (url + '/library?name=missing', 'DELETE', None)]:
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request(call[0], call[1], call[2])
+        assert err.value.code == 400
+    assert fcs.gate_list(show=False).empty

@@ -466,6 +466,10 @@ def add_subparser(subparsers, formatter_class=None):
     edms.bio.fcs:
     - ncf_to_fcs(): convert every sample holding data in a NovoCyte .ncf file to FCS 3.1 files
     - viewer(): open the gating viewer on a sample, a plate, or a whole run
+    - gate_list(): the gates of the library, 1 row each
+    - gate_add(): put a gate into the library
+    - gate_rm(): take a gate out of the library
+    - gate_default(): the gate(s) a run opens on when it names no gate file
     '''
     parser_fcs = subparsers.add_parser("fcs", help="Flow cytometry standard files", description="Flow cytometry standard files", formatter_class=formatter_class)
     subparsers_fcs = parser_fcs.add_subparsers()
@@ -493,6 +497,37 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fcs_viewer.add_argument("-q", "--quiet", dest="show", action="store_false", help="Don't print the run & the requests the page makes", default=True)
 
     parser_fcs_viewer.set_defaults(func=fcs.viewer)
+
+    # gate: the gate library kept on this machine, which a run with no -g opens on
+    parser_fcs_gate = subparsers_fcs.add_parser("gate", help="The gate library kept on this machine", description="The gates kept on this machine, in ~/.config/edms/gates, so a run opens on them without naming gate files. The viewer's own Library picker reads & writes the same store.", formatter_class=formatter_class)
+    subparsers_fcs_gate = parser_fcs_gate.add_subparsers()
+
+    # gate_list(): the gates of the library, 1 row each
+    parser_fcs_gate_list = subparsers_fcs_gate.add_parser("list", help="List the saved gates", description="List the gates of the library. 'Role' says what a gate opens on when a run names no gate file: normal goes to the clean wells & bubble to the wells fcs_glitch() flags.", formatter_class=formatter_class)
+    parser_fcs_gate_list.add_argument("-q", "--quiet", dest="show", action="store_false", help="Don't print the library", default=True)
+    parser_fcs_gate_list.set_defaults(func=fcs.gate_list)
+
+    # gate_add(): put a gate into the library
+    parser_fcs_gate_add = subparsers_fcs_gate.add_parser("add", help="Put a gate into the library", description="Put a gate into the library from a .json the viewer saved or a NovoExpress .nct template. A file holding several gates contributes every one of them, each under its own name.", formatter_class=formatter_class)
+    parser_fcs_gate_add.add_argument("-i", "--gate", type=str, required=True, help="Gate .json file, as the viewer saves them, or a NovoExpress .nct template")
+    parser_fcs_gate_add.add_argument("-n", "--name", type=str, help="Name to keep it under (Default: the gate's own name, else the file's stem)", default=None)
+    parser_fcs_gate_add.add_argument("-r", "--role", type=str, choices=["normal", "bubble"], help="Make this gate one of the pair a run with no -g opens on: normal (the clean wells) or bubble (the wells fcs_glitch() flags)", default=None)
+    parser_fcs_gate_add.add_argument("-s", "--sample", type=str, help="Path to 1 .fcs file of the run, which a .nct needs to say which detector each of its channels is", default=None)
+    parser_fcs_gate_add.add_argument("-q", "--quiet", dest="show", action="store_false", help="Don't print what was written", default=True)
+    parser_fcs_gate_add.set_defaults(func=fcs.gate_add)
+
+    # gate_rm(): take a gate out of the library
+    parser_fcs_gate_rm = subparsers_fcs_gate.add_parser("rm", help="Take a gate out of the library", description="Take a gate out of the library. A gate a run opens on is dropped from the default on its way out.", formatter_class=formatter_class)
+    parser_fcs_gate_rm.add_argument("-n", "--name", type=str, required=True, help="Gate name, as 'edms fcs gate list' prints it")
+    parser_fcs_gate_rm.add_argument("-q", "--quiet", dest="show", action="store_false", help="Don't print what was removed", default=True)
+    parser_fcs_gate_rm.set_defaults(func=fcs.gate_rm)
+
+    # gate_default(): the gate(s) a run opens on when it names no gate file
+    parser_fcs_gate_default = subparsers_fcs_gate.add_parser("default", help="The gate(s) a run opens on with no -g", description="The gate(s) a run opens on when it names no gate file. One name opens every sample on that gate; two are the pair normal_bubble splits the run between, the 1st to the clean wells & the 2nd to the wells fcs_glitch() flags. With no -n, print the default instead of setting it.", formatter_class=formatter_class)
+    parser_fcs_gate_default.add_argument("-n", "--names", type=str, nargs="*", help="Gate name(s), in mapping order (Default: none; print the default. Pass -n with no names to clear it)", default=None)
+    parser_fcs_gate_default.add_argument("-gm", "--mapping", type=str, choices=list(fcs.GATE_MAPPINGS), help="How to spread them over the run (Default: leave it as it is)", default=None)
+    parser_fcs_gate_default.add_argument("-q", "--quiet", dest="show", action="store_false", help="Don't print the default", default=True)
+    parser_fcs_gate_default.set_defaults(func=fcs.gate_default)
 
     '''
     edms.bio.fastq:

@@ -67,6 +67,7 @@ button.small{padding:3px 8px;font-size:12px}
 .hbar i{display:block;height:100%;background:var(--accent)}
 .plots{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:18px}
 .plots canvas{width:100%;height:auto;display:block;background:#fff;border:1px solid var(--line);border-radius:4px;touch-action:none}
+.libline{border-top:1px solid var(--line);margin:12px 0 10px}
 .plots .pw{position:relative}
 .plots .pb{position:absolute;top:6px;right:6px;display:none;gap:4px}
 .plots .pw:hover .pb{display:flex}
@@ -130,6 +131,21 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
       <button class="small ghost" id="resetOne">Drop this sample's own gate</button>
     </div>
     <div class="btns"><button class="small ghost" id="resetAll">Drop every sample's own gate</button></div>
+    <div class="libline"></div>
+    <div class="row"><label for="libSel">Library</label><select id="libSel"></select></div>
+    <p class="note" id="libNote"></p>
+    <div class="row"><label for="libRole">Opens on</label>
+      <select id="libRole">
+        <option value="">Only when picked</option>
+        <option value="normal">Clean wells</option>
+        <option value="bubble">Bubble wells</option>
+      </select></div>
+    <div class="row"><label for="libName">Save as</label><input type="text" id="libName" placeholder="This sample's gate, named"></div>
+    <div class="btns">
+      <button class="small ghost" id="libUse">Use on this run</button>
+      <button class="small ghost" id="libSave">Save this gate</button>
+    </div>
+    <div class="btns"><button class="small ghost" id="libDel">Delete from library</button></div>
   </details>
 
   <details id="secCh"><summary>Channels</summary>
@@ -269,6 +285,7 @@ const CH_RE = {
 
 const state = {
   samples: [], cur: -1, gates: [], applyAll: true, served: false, out: '',
+  library: {gates: [], default: [], mapping: '', dir: ''},
   ch: {}, lo: 1.5, dot: 2, maxPts: 60000, density: true, bins: 120,
   msg: '', filter: '', stale: false, busy: null
 };
@@ -912,6 +929,7 @@ function renderTable() {
 }
 function syncUI() {
   const s = cur(), g = curGate();
+  libRender();
   $('#applyAll').checked = state.applyAll;
   $('#resetOne').disabled = !s || !s.override;
   $('#resetAll').disabled = !state.samples.some(x => x.override);
@@ -997,23 +1015,75 @@ async function computeAll() {
 }
 
 /* ---------------- gates in and out ---------------- */
-function gatesJson() {
-  const out = state.gates.map(g => ({
+/** one gate written the way a gate file holds it; extra merges in specimen/sample and such */
+function gateJson(g, extra) {
+  return Object.assign({
     description: 'Gates from the EDMS flow gating viewer', name: g.name,
     channels: Object.assign({}, state.ch), axis_log10_min: state.lo,
     P1: {x: 'fsc_a', y: 'ssc_a', pts: g.P1.pts}, P2: {x: 'fsc_a', y: 'fsc_h', pts: g.P2.pts},
     P3: {x: 'fsc_a', y: 'apc_h', y_log: true, pts: g.P3.pts},
     thresholds_raw: {b530: g.thr.b530, y615: g.thr.y615}, axes: g.axes
-  }));
+  }, extra || {});
+}
+function gatesJson() {
+  const out = state.gates.map(g => gateJson(g));
   state.samples.filter(s => s.override).forEach(s => {
-    const g = s.override;
-    out.push({description: 'Gates from the EDMS flow gating viewer', name: g.name + ' · ' + s.specimen + ' · ' + s.sample,
-      specimen: s.specimen, sample: s.sample, channels: Object.assign({}, state.ch), axis_log10_min: state.lo,
-      P1: {x: 'fsc_a', y: 'ssc_a', pts: g.P1.pts}, P2: {x: 'fsc_a', y: 'fsc_h', pts: g.P2.pts},
-      P3: {x: 'fsc_a', y: 'apc_h', y_log: true, pts: g.P3.pts},
-      thresholds_raw: {b530: g.thr.b530, y615: g.thr.y615}, axes: g.axes});
+    out.push(gateJson(s.override, {name: s.override.name + ' · ' + s.specimen + ' · ' + s.sample,
+      specimen: s.specimen, sample: s.sample}));
   });
   return JSON.stringify(out.length === 1 ? out[0] : out, null, 1);
+}
+
+/* ---------------- the gate library kept on this machine ---------------- */
+/** talk to the server's /library routes; every answer is the library as it now stands */
+async function libApi(path, opts) {
+  const res = await fetch(path, opts);
+  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  state.library = await res.json();
+  libRender();
+}
+function libGate(name) { return (state.library.gates || []).find(x => x.name === name) || null; }
+function libRender() {
+  const list = state.library.gates || [], sel = $('#libSel'), had = sel.value;
+  const sig = list.map(x => x.name + '\u0000' + x.role).join('\u0001');
+  if (sel.dataset.sig !== sig) {
+    sel.innerHTML = list.length
+      ? list.map(x => `<option value="${esc(x.name)}">${esc(x.name)}${x.role ? ' \u00b7 ' + esc(x.role) : ''}</option>`).join('')
+      : '<option value="">No saved gates</option>';
+    sel.dataset.sig = sig;
+    if (list.some(x => x.name === had)) sel.value = had;
+  }
+  const pick = libGate(sel.value);
+  $('#libRole').value = pick ? (pick.role === 'extra' ? '' : pick.role) : '';
+  for (const id of ['#libSel', '#libRole', '#libUse', '#libDel'])
+    $(id).disabled = !state.served || !list.length;
+  $('#libSave').disabled = !state.served || !curGate();
+  const nm = $('#libName');
+  if (document.activeElement !== nm) nm.placeholder = (curGate() || {}).name || 'Name to save as';
+  const names = state.library.default || [];
+  $('#libNote').textContent = !state.served
+    ? 'The library lives on the machine edms runs on, so a saved page cannot reach it.'
+    : !list.length ? 'No saved gates yet. “Save this gate” puts the one on screen into the library.'
+    : !names.length ? 'No gate opens a run by itself yet; set one to “Clean wells”.'
+    : names.includes(null)
+      ? `A slot is empty (${names.map(n => n === null ? 'no gate' : '\u201c' + n + '\u201d').join(' then ')}), so a run with no -g auto-fits every sample.`
+      : `A run with no -g opens on ${names.map(n => '\u201c' + n + '\u201d').join(' then ')}.`;
+}
+/** put a library gate on this run: it joins the picker, and the current sample moves onto it */
+function libUse(name) {
+  const pick = libGate(name);
+  if (!pick) return;
+  const g = readGate(pick.gate, state.gates.length);
+  let i = state.gates.findIndex(x => x.name === g.name);
+  if (i < 0) { state.gates.push(g); i = state.gates.length - 1; } else state.gates[i] = g;
+  const ch = pick.gate.channels || {};
+  const f = cur() ? cache.get(cur().id) : null, names = f ? new Set(f.names) : null;
+  for (const k of CHANNELS) if (ch[k] && (!names || names.has(ch[k]))) state.ch[k] = ch[k];
+  if (isFinite(pick.gate.axis_log10_min)) state.lo = pick.gate.axis_log10_min;
+  const targets = state.applyAll ? state.samples : [cur()].filter(Boolean);
+  targets.forEach(x => { x.gateIdx = i; x.override = null; });
+  markStale(); syncUI(); schedule();
+  toast('“' + g.name + '” on ' + targets.length + ' sample(s).');
 }
 function readGate(raw, i) {
   const g = emptyGate(raw.name || 'Gate ' + (i + 1));
@@ -1427,6 +1497,7 @@ async function session() {
     s = await res.json();
   } catch (e) { return false; }
   state.served = true; state.out = s.out || '';
+  if (s.library) state.library = s.library;
   $('#srcNote').textContent = 'Served by edms; the files stay on this machine.';
   $('#saveNote').textContent = 'Save writes into ' + (s.out || 'the working directory') + '.';
   const per = [];
@@ -1558,11 +1629,43 @@ function init() {
     catch (e) { toast(e.message); }
     $('#gatePicker').value = ''; schedule();
   });
+  $('#libSel').addEventListener('change', libRender);
+  $('#libUse').addEventListener('click', () => libUse($('#libSel').value));
+  $('#libRole').addEventListener('change', async () => {
+    const name = $('#libSel').value, role = $('#libRole').value;
+    try {
+      await libApi('library/role?name=' + encodeURIComponent(name) +
+                   '&role=' + encodeURIComponent(role), {method: 'POST'});
+      toast(role ? '\u201c' + name + '\u201d now opens the ' +
+                   (role === 'normal' ? 'clean' : 'bubble') + ' wells.'
+                 : '\u201c' + name + '\u201d no longer opens a run by itself.');
+    } catch (e) { toast('Could not set that: ' + e.message); libRender(); }
+  });
+  $('#libSave').addEventListener('click', async () => {
+    const g = curGate();
+    if (!g) return;
+    const name = ($('#libName').value || g.name || '').trim();
+    if (!name) { toast('Give the gate a name first.'); $('#libName').focus(); return; }
+    try {
+      await libApi('library?name=' + encodeURIComponent(name),
+                   {method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(gateJson(g, {name}), null, 1)});
+      $('#libSel').value = name; $('#libName').value = ''; libRender();
+      toast('Saved \u201c' + name + '\u201d to ' + (state.library.dir || 'the library') + '.');
+    } catch (e) { toast('Could not save: ' + e.message); }
+  });
+  $('#libDel').addEventListener('click', async () => {
+    const name = $('#libSel').value;
+    if (!name || !confirm('Delete \u201c' + name + '\u201d from the library? The gates on this run stay.')) return;
+    try { await libApi('library?name=' + encodeURIComponent(name), {method: 'DELETE'});
+          toast('Deleted \u201c' + name + '\u201d.'); }
+    catch (e) { toast('Could not delete: ' + e.message); }
+  });
   $('#dotO').textContent = state.dot.toFixed(1);
   $('#maxPtsO').textContent = fmtSI(state.maxPts);
   $('#rptScaleO').textContent = parseFloat($('#rptScale').value).toFixed(2) + '\u00d7';
   syncRes();
-  session().then(() => schedule());
+  session().then(() => { libRender(); schedule(); });
 }
 document.addEventListener('DOMContentLoaded', init);
 </script>

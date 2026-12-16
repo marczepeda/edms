@@ -25,6 +25,17 @@ Usage:
 [Flow cytometry x NGS]
 - ngs_pair(): pair the wells of a flow run with the NGS samples taken from them
 
+[Flow cytometry gate library]
+- gate_dir(): directory the gate library is kept in
+- gate_path(): the file a gate of this name is kept in
+- gate_list(): the gates of the library, 1 row each
+- gate_add(): put a gate into the library
+- gate_rm(): take a gate out of the library
+- gate_default(): the gate(s) a run opens on when it names no gate file
+- gate_role(): put 1 gate of the library into the pair a run opens on, or take it out
+- gate_load(): read gate(s) of the library into the list the viewer applies
+- library_json(): the gate library as the viewer page reads it
+
 [Flow cytometry viewer]
 - viewer(): open the gating viewer on a sample, a plate, or a whole run
 - viewer_manifest(): list the FCS files of a run as 1 row per sample
@@ -71,6 +82,7 @@ import numpy as np
 import pandas as pd
 
 from . import nrbf
+from .. import config
 from ..gen import io
 from ..gen import plot as p
 from ..gen import tidy
@@ -1033,6 +1045,275 @@ def _nct_channel(dye: str, param: str, names: list, stains: list, template: str,
                      f'stained {dye + suffix!r}; it has '
                      f'{[s for s in stains if s] or "no $PnS stain names"}')
 
+# Gate library: the gates kept on this machine, so a run opens on them without naming files
+GATE_DEFAULT_ID = 'fcs_gates_default' # name(s) of the gate(s) a run opens on, in mapping order
+GATE_MAPPING_ID = 'fcs_gates_mapping' # how viewer() spreads those gates over the run
+
+def gate_dir() -> str:
+    '''
+    gate_dir(): directory the gate library is kept in, made if it is not there yet
+
+    Dependencies: os & config
+
+    Note: the library sits beside the configuration file, so it stays on this machine & every
+          edms run on it reads the same gates.
+    '''
+    path = os.path.join(os.path.dirname(config.CONFIG_FILE), 'gates')
+    os.makedirs(path, exist_ok=True)
+    return path
+
+def gate_path(name: str) -> str:
+    '''
+    gate_path(): the file a gate of this name is kept in
+
+    Parameters:
+    name (str): gate name
+
+    Dependencies: os, _slug(), & gate_dir()
+    '''
+    return os.path.join(gate_dir(), f'{_slug(name)}.json')
+
+def gate_list(show: bool=True) -> pd.DataFrame:
+    '''
+    gate_list(): the gates of the library, 1 row each
+
+    Parameters:
+    show (bool, optional): print the library (Default: True)
+
+    Dependencies: glob, json, os, pandas, gate_dir(), & gate_default()
+
+    Note: 'Role' says what a gate opens on when a run names no gate file: 'normal' goes to the
+          clean wells & 'bubble' to the wells fcs_glitch() flags, which is the pair
+          'normal_bubble' needs. A gate with no role is there to be picked by hand.
+    '''
+    names, _ = gate_default(show=False)
+    rows = []
+    for file in sorted(glob.glob(os.path.join(gate_dir(), '*.json'))):
+        try:
+            with open(file) as handle:
+                gate = json.load(handle)
+        except ValueError:
+            continue
+        if not isinstance(gate, dict):
+            continue
+        name = gate.get('name') or os.path.splitext(os.path.basename(file))[0]
+        role = ''
+        if name in names: # the slot a gate sits in is its role; a None slot holds its place
+            role = ('normal', 'bubble')[names.index(name)] if names.index(name) < 2 else 'extra'
+        rows.append({'Name': name, 'Role': role,
+                     'Description': gate.get('description', ''), 'File': file})
+    out = pd.DataFrame(rows, columns=['Name', 'Role', 'Description', 'File'])
+    if show:
+        if not len(out):
+            print(f'No gates in {gate_dir()}')
+        else:
+            print(f'{len(out)} gate(s) in {gate_dir()}')
+            for _, row in out.iterrows():
+                tag = f" [{row['Role']}]" if row['Role'] else ''
+                print(f"  {row['Name']}{tag}")
+    return out
+
+def gate_add(gate: str | dict, name: str=None, role: str=None, sample: str=None,
+             show: bool=True) -> str:
+    '''
+    gate_add(): put a gate into the library
+
+    Parameters:
+    gate (str | dict): gate .json file, as the viewer saves them, a NovoExpress .nct template,
+                       or the gate itself
+    name (str, optional): name to keep it under (Default: None; the gate's own 'name', else the
+                          file's stem)
+    role (str, optional): 'normal' (the clean wells) or 'bubble' (the wells fcs_glitch() flags),
+                          which makes this gate 1 of the pair a run opens on
+                          (Default: None; the library keeps it without a role)
+    sample (str, optional): path to 1 .fcs file, which a .nct needs to say which detector each
+                            of its channels is (Default: None)
+    show (bool, optional): print what was written (Default: True)
+
+    Dependencies: json, os, viewer_gates(), gate_path(), & gate_default()
+
+    Note: a gate of a named sample's own is kept as a plain gate: the library is what a run
+          opens on, so 'specimen' & 'sample' are dropped on the way in.
+    '''
+    if isinstance(gate, dict):
+        loaded = [dict(gate)]
+    else:
+        loaded = viewer_gates(gate, sample=sample)
+    if not loaded:
+        raise ValueError(f'No gate to add from {gate!r}')
+    if len(loaded) > 1 and name:
+        raise ValueError(f'{os.path.basename(str(gate))} holds {len(loaded)} gates, so they '
+                         f'keep their own names; drop -n')
+
+    written = []
+    for one in loaded:
+        one = {k: v for k, v in one.items() if k not in ('file', 'specimen', 'sample')}
+        one['name'] = name or one.get('name') or 'gate'
+        path = gate_path(one['name'])
+        with open(path, 'w') as handle:
+            json.dump(one, handle, indent=1)
+        written.append(one['name'])
+        if show:
+            print(f"Added {one['name']!r} to {path}")
+    if role:
+        gate_role(written[0], role, show=show)
+    return gate_path(written[0])
+
+def gate_rm(name: str, show: bool=True):
+    '''
+    gate_rm(): take a gate out of the library
+
+    Parameters:
+    name (str): gate name
+    show (bool, optional): print what was removed (Default: True)
+
+    Dependencies: os, gate_path(), gate_list(), config, & gate_default()
+    '''
+    found = gate_list(show=False)
+    match = found[found['Name'] == name]
+    path = match['File'].iloc[0] if len(match) else gate_path(name)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f'No gate named {name!r} in {gate_dir()}')
+    os.remove(path)
+    names, _ = gate_default(show=False)
+    if name in names: # a gate a run opens on cannot stay in the default once it is gone
+        names[names.index(name)] = None # a hole, so no later gate slides into its role
+        while names and names[-1] is None:
+            names.pop()
+        config.set_info(GATE_DEFAULT_ID, names)
+    if show:
+        print(f'Removed {name!r} from {path}')
+
+def gate_default(names: list | str=None, mapping: str=None, show: bool=True) -> tuple:
+    '''
+    gate_default(): the gate(s) a run opens on when it names no gate file
+
+    Parameters:
+    names (list | str, optional): gate name(s), in mapping order: the 1st goes to the clean
+                                  wells & the 2nd to the wells fcs_glitch() flags
+                                  (Default: None; read the default instead of setting it, where
+                                  an empty list clears it)
+    mapping (str, optional): how to spread them, 1 of GATE_MAPPINGS
+                             (Default: None; leave it as it is)
+    show (bool, optional): print the default (Default: True)
+
+    Dependencies: config, gate_list(), & GATE_MAPPINGS
+
+    Note: 1 name opens every sample on that gate. 2 names are the pair 'normal_bubble' splits
+          the run between, which is what a run of mixed wells wants.
+    '''
+    if names is not None:
+        names = [names] if isinstance(names, str) else list(names)
+        known = set(gate_list(show=False)['Name'])
+        missing = [x for x in names if x is not None and x not in known]
+        if missing:
+            raise ValueError(f'No gate named {missing[0]!r} in {gate_dir()}; '
+                             f'add it first with gate_add()')
+        while names and names[-1] is None:
+            names.pop()
+        config.set_info(GATE_DEFAULT_ID, names)
+    if mapping is not None:
+        if mapping not in GATE_MAPPINGS:
+            raise ValueError(f'Unknown gate mapping {mapping!r}; pick one of {list(GATE_MAPPINGS)}')
+        config.set_info(GATE_MAPPING_ID, mapping)
+
+    stored = config.load_config()
+    out = list(stored.get(GATE_DEFAULT_ID) or [])
+    how = stored.get(GATE_MAPPING_ID) or 'normal_bubble'
+    if show:
+        said = ', '.join('(no gate)' if x is None else repr(x) for x in out)
+        if not out:
+            print('No default gate; a run with no -g auto-fits every sample')
+        elif None in out:
+            print(f'Default gates: {said} spread by {how!r}; the empty slot leaves a run with '
+                  f'no -g auto-fitting every sample until it is filled')
+        elif len(out) == 1:
+            print(f'Default gate: {out[0]!r} on every sample')
+        else:
+            print(f'Default gates: {said} spread by {how!r}')
+    return out, how
+
+def gate_role(name: str, role: str=None, show: bool=True) -> list:
+    '''
+    gate_role(): put 1 gate of the library into the pair a run opens on, or take it out
+
+    Parameters:
+    name (str): gate name
+    role (str, optional): 'normal' (the clean wells), 'bubble' (the wells fcs_glitch() flags),
+                          or '' / None to take it out of the default
+    show (bool, optional): print the default (Default: True)
+
+    Dependencies: gate_default()
+
+    Note: this is the 1-gate way to say what gate_default() says as a whole list, so the viewer
+          page can set a role from its picker without sending the rest of the library back.
+    '''
+    names, _ = gate_default(show=False)
+    names = [None if x == name else x for x in names] # out of whatever slot it held
+    slot = {'normal': 0, 'bubble': 1}.get((role or '').lower())
+    if role and slot is None:
+        raise ValueError(f"Unknown role {role!r}; pick 'normal', 'bubble', or none")
+    if slot is not None:
+        while len(names) <= slot: # the slots below stay empty rather than taking this gate
+            names.append(None)
+        names[slot] = name
+    return gate_default(names, show=show)[0]
+
+def gate_load(names: list | str=None, show: bool=False) -> list:
+    '''
+    gate_load(): read gate(s) of the library into the list the viewer applies
+
+    Parameters:
+    names (list | str, optional): gate name(s) (Default: None; the default a run opens on)
+    show (bool, optional): print what was read (Default: False)
+
+    Dependencies: gate_list(), gate_default(), & viewer_gates()
+    '''
+    if names is None:
+        names, _ = gate_default(show=False)
+    names = [names] if isinstance(names, str) else list(names or [])
+    if not names:
+        return []
+    holes = [i for i, x in enumerate(names) if x is None]
+    if holes:
+        slot = ('the clean wells', 'the bubble wells')[holes[0]] if holes[0] < 2 \
+            else f'slot {holes[0] + 1}'
+        raise ValueError(f'The default has no gate for {slot}; set one with gate_role(), '
+                         f"or 'edms fcs gate default -n ...'")
+    found = gate_list(show=False)
+    paths = []
+    for name in names:
+        match = found[found['Name'] == name]
+        if not len(match):
+            raise ValueError(f'No gate named {name!r} in {gate_dir()}')
+        paths.append(match['File'].iloc[0])
+    out = viewer_gates(paths)
+    if show:
+        print(f"Read {len(out)} gate(s) from the library: {', '.join(names)}")
+    return out
+
+def library_json() -> dict:
+    '''
+    library_json(): the gate library as the viewer page reads it
+
+    Dependencies: json, os, gate_list(), & gate_default()
+
+    Note: every gate is sent whole, so the page can put one straight into its picker without
+          asking the server for it again.
+    '''
+    names, how = gate_default(show=False)
+    out = []
+    for _, row in gate_list(show=False).iterrows():
+        try:
+            with open(row['File']) as handle:
+                gate = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        gate['name'] = row['Name']
+        out.append({'name': row['Name'], 'role': row['Role'],
+                    'description': row['Description'], 'gate': gate})
+    return {'gates': out, 'default': names, 'mapping': how, 'dir': gate_dir()}
+
 def viewer_manifest(pt: str | list, show: bool=True) -> pd.DataFrame:
     '''
     viewer_manifest(): list the FCS files of a run as 1 row per sample
@@ -1239,6 +1520,8 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
                 return self._send(200, page, 'text/html; charset=utf-8')
             if route == '/session.json':
                 return self._send(200, json.dumps(session).encode(), 'application/json')
+            if route == '/library.json': # read again, so the page sees what the CLI wrote
+                return self._send(200, json.dumps(library_json()).encode(), 'application/json')
             if route.startswith('/fcs/'):
                 try:
                     i = int(route[len('/fcs/'):])
@@ -1249,8 +1532,47 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
                     return self._send(200, handle.read(), 'application/octet-stream')
             return self._send(404, b'not found', 'text/plain')
 
+        def _query(self) -> dict:
+            return {k: v[0] for k, v in urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query).items()}
+
+        def do_DELETE(self):
+            route = urllib.parse.urlparse(self.path).path
+            if route != '/library':
+                return self._send(404, b'not found', 'text/plain')
+            name = self._query().get('name', '')
+            try:
+                gate_rm(name, show=show)
+            except (FileNotFoundError, ValueError) as e:
+                return self._send(400, str(e).encode(), 'text/plain')
+            return self._send(200, json.dumps(library_json()).encode(), 'application/json')
+
         def do_POST(self):
             route = urllib.parse.urlparse(self.path).path
+            if route == '/library': # the page saving a gate it drew into the library
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                query = self._query()
+                try:
+                    gate = json.loads(body.decode())
+                except ValueError:
+                    return self._send(400, b'not valid JSON', 'text/plain')
+                if isinstance(gate, list): # the page sends 1 gate, but be forgiving
+                    gate = gate[0] if gate else None
+                if not isinstance(gate, dict):
+                    return self._send(400, b'not a gate object', 'text/plain')
+                try:
+                    gate_add(gate, name=query.get('name') or None,
+                             role=query.get('role') or None, show=show)
+                except (ValueError, OSError) as e:
+                    return self._send(400, str(e).encode(), 'text/plain')
+                return self._send(200, json.dumps(library_json()).encode(), 'application/json')
+            if route == '/library/role': # which half of the default pair a gate is, or neither
+                query = self._query()
+                try:
+                    gate_role(query.get('name', ''), query.get('role') or None, show=show)
+                except ValueError as e:
+                    return self._send(400, str(e).encode(), 'text/plain')
+                return self._send(200, json.dumps(library_json()).encode(), 'application/json')
             if route not in ('/gates', '/results'):
                 return self._send(404, b'not found', 'text/plain')
             body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
@@ -1303,7 +1625,20 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
     '''
     manifest = viewer_manifest(pt, show=show) if pt else pd.DataFrame(
         columns=['Specimen', 'Sample', 'File', 'Path'])
-    loaded = viewer_gates(gates, sample=manifest['Path'].iloc[0] if len(manifest) else None)
+    if gates is None: # nothing named, so the run opens on the library's default
+        stored, how = gate_default(show=False)
+        try:
+            loaded = gate_load(stored) if stored else []
+        except ValueError as e: # a slot stands empty, so open as if no default were set
+            print(f'{e}; auto-fitting every sample instead')
+            loaded = []
+        if loaded:
+            gate_mapping = how if gate_mapping == 'normal_bubble' else gate_mapping
+            if show:
+                print(f"Opening on the library's default: "
+                      f"{', '.join(g.get('name', '?') for g in loaded)}")
+    else:
+        loaded = viewer_gates(gates, sample=manifest['Path'].iloc[0] if len(manifest) else None)
 
     shared = viewer_shared(loaded) # a gate naming a specimen & sample is that sample's own
     if show and len(shared) < len(loaded):
@@ -1326,6 +1661,7 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
     os.makedirs(out, exist_ok=True)
 
     session = {'gates': loaded, 'mapping': gate_mapping, 'out': os.path.abspath(out),
+               'library': library_json(),
                'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
                             'file': row['File'], 'gate': int(row['Gate']),
                             'verdict': row.get('Verdict')}
