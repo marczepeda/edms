@@ -1269,6 +1269,9 @@ def test_viewer_page_opens_a_gate_that_names_one_sample_on_that_sample():
 def test_viewer_page_lets_each_panel_choose_its_own_scale():
     page = open(fcs.viewer_html()).read()
     assert 'id="axRange"' in page and 'id="axScales"' in page
+    # the limits are a panel's too, with one select at the top to set them all
+    assert page.count('function limitsOf(') == 1
+    assert "data-which=\"range\"" in page and "value=\"mixed\"" in page
     # the gate, not the panel table, has the last word on the scale its edges run in
     assert page.count('function scaleOf(') == 1
     assert page.count('isLog(g, p,') >= 2

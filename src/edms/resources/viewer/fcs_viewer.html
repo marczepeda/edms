@@ -38,7 +38,7 @@ button.small{padding:3px 8px;font-size:12px}
 .btns{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
 .note{font-size:12px;color:var(--muted);margin:6px 0}
 kbd{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:3px;padding:0 3px;background:#fff}
-.axrow{display:grid;grid-template-columns:1fr 58px 58px;gap:6px;align-items:center;margin:5px 0;font-size:12px}
+.axrow{display:grid;grid-template-columns:1fr 50px 50px 66px;gap:5px;align-items:center;margin:5px 0;font-size:12px}
 .axrow span{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .axrow select{padding:3px 4px;font-size:11px}
 .axhead{font-size:11px;color:var(--muted);text-align:center}
@@ -180,18 +180,20 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
 
   <details id="secAx"><summary>Axes</summary>
     <p class="note">Axes are part of the gate, so every sample using it is drawn on the same scale.</p>
-    <div class="row"><label for="axRange">Limits</label>
+    <div class="row"><label for="axRange">Every plot</label>
       <select id="axRange">
+        <option value="mixed" hidden>Mixed &mdash; set per plot below</option>
         <option value="auto">Auto focus &mdash; where the events are</option>
         <option value="full">Full range &mdash; all the detector records</option>
       </select>
     </div>
     <div class="btns"><button class="small ghost" id="axFit">Set axes from this sample</button></div>
     <div class="row"><label for="lo">Log axis start (10^)</label><input type="number" id="lo" step="0.1" value="1.5"></div>
-    <div class="axrow"><span>Scale</span><span class="axhead">x</span><span class="axhead">y</span></div>
+    <div class="axrow"><span>Per plot</span><span class="axhead">x</span><span class="axhead">y</span><span class="axhead">limits</span></div>
     <div id="axScales"></div>
-    <p class="note">A polygon&rsquo;s edges run straight in the scale it was drawn on, so turning one
-      from log to linear can move a count a little. The scale travels with the gate.</p>
+    <p class="note">Limits say how far each plot is drawn: where its events are, or everything its
+      detector records. A polygon&rsquo;s edges run straight in the scale it was drawn on, so
+      turning one from log to linear can move a count a little. Both travel with the gate.</p>
   </details>
 
   <details id="secDisp"><summary>Display</summary>
@@ -468,6 +470,11 @@ function scaleOf(g, p, which) {
   return v === 'log' || v === 'linear' ? v : (panelLog(p, which) ? 'log' : 'linear');
 }
 const isLog = (g, p, which) => scaleOf(g, p, which) === 'log';
+/** 'auto' or 'full' for one panel: its own choice, else whatever the gate was opened on */
+function limitsOf(g, p) {
+  const row = g && g.scales && g.scales[p.key], v = row && row.range;
+  return v === 'auto' || v === 'full' ? v : ((g && g.axRange) || state.axRange);
+}
 function emptyGate(name) {
   return {name: name || 'Gate 1', channels: {}, P1: {pts: []}, P2: {pts: []}, P3: {pts: []},
           thr: {b530: 1000, y615: 1000}, axes: {}, scales: {}, axRange: state.axRange};
@@ -635,10 +642,10 @@ function autoFit(f, g) {
   fitAxes(f, g);
 }
 function fitAxes(f, g) {
-  const ch = state.ch, full = (g.axRange || state.axRange) === 'full';
+  const ch = state.ch;
   g.axes = g.axes || {};
   for (const p of PANELS) {
-    const ax = {};
+    const ax = {}, full = limitsOf(g, p) === 'full';
     for (const [which, key] of [['x', p.x], ['y', p.y]]) {
       if (!key) continue;
       const name = ch[key], col = name ? f.cols[name] : null, log = isLog(g, p, which);
@@ -1108,19 +1115,25 @@ function renderTable() {
 /** 1 row per panel: which scale each of its axes is drawn on */
 function axRender() {
   const g = curGate(), box = $('#axScales');
-  const sig = PANELS.map(p => p.key + ':' + scaleOf(g, p, 'x') + ',' + (p.y ? scaleOf(g, p, 'y') : '')).join('|');
+  const sig = PANELS.map(p => p.key + ':' + scaleOf(g, p, 'x') + ',' +
+    (p.y ? scaleOf(g, p, 'y') : '') + ',' + limitsOf(g, p)).join('|');
   if (box.dataset.sig !== sig) {
     const one = (p, which) => p[which === 'x' ? 'x' : 'y']
       ? `<select data-panel="${p.key}" data-which="${which}">` +
         ['linear', 'log'].map(v => `<option value="${v}"${scaleOf(g, p, which) === v ? ' selected' : ''}>${v === 'log' ? 'log' : 'lin'}</option>`).join('') +
         '</select>'
       : '<span></span>';
+    const lim = p => `<select data-panel="${p.key}" data-which="range">` +
+      [['auto', 'focus'], ['full', 'full']].map(([v, l]) =>
+        `<option value="${v}"${limitsOf(g, p) === v ? ' selected' : ''}>${l}</option>`).join('') +
+      '</select>';
     box.innerHTML = PANELS.map(p => `<div class="axrow"><span title="${esc(p.title)}">` +
       esc(CH_LABEL[p.x] + (p.y ? ' \u00d7 ' + CH_LABEL[p.y] : '')) + '</span>' +
-      one(p, 'x') + one(p, 'y') + '</div>').join('');
+      one(p, 'x') + one(p, 'y') + lim(p) + '</div>').join('');
     box.dataset.sig = sig;
   }
-  $('#axRange').value = (g && g.axRange) || state.axRange;
+  const limits = new Set(PANELS.map(p => limitsOf(g, p)));
+  $('#axRange').value = limits.size === 1 ? [...limits][0] : 'mixed';
   for (const el of box.querySelectorAll('select')) el.disabled = !g;
 }
 /** the gated-FCS controls: which gate, and where it lands */
@@ -1909,15 +1922,21 @@ function init() {
   });
   $('#axRange').addEventListener('change', () => {
     const want = $('#axRange').value, s = cur(), f = s && cache.get(s.id);
-    commit('the axis limits');
+    if (want === 'mixed') return;
+    commit('the limits on every plot');
     state.axRange = want;
-    edit(g => { g.axRange = want; if (f) fitAxes(f, g); });
+    edit(g => {
+      g.axRange = want;
+      g.scales = g.scales || {};
+      for (const p of PANELS) g.scales[p.key] = Object.assign({}, g.scales[p.key], {range: want});
+      if (f) fitAxes(f, g);
+    });
     syncUI();
   });
   $('#axScales').addEventListener('change', e => {
     const el = e.target.closest('select'); if (!el) return;
     const key = el.dataset.panel, which = el.dataset.which, s = cur(), f = s && cache.get(s.id);
-    commit('the ' + key + ' ' + which + ' scale');
+    commit(which === 'range' ? 'the ' + key + ' limits' : 'the ' + key + ' ' + which + ' scale');
     edit(g => {
       g.scales = g.scales || {};
       g.scales[key] = Object.assign({}, g.scales[key], {[which]: el.value});
