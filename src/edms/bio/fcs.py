@@ -640,8 +640,8 @@ def fcs_summary(files, channels: list=None, stats: list=None, keywords: dict=Non
     return out
 
 def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str='Events',
-               group: str | list=None, mad_k: float=5, events_frac: float=0.5,
-               min_events: int=10, show: bool=True) -> pd.DataFrame:
+               volume: str='Volume', group: str | list=None, mad_k: float=5,
+               events_frac: float=0.5, min_events: int=10, show: bool=True) -> pd.DataFrame:
     ''' 
     fcs_glitch(): flag the wells of a run whose FSC/SSC trigger glitched
 
@@ -649,12 +649,17 @@ def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str=
     df (dataframe | str): 1 row per well (or file path), as fcs_summary() returns
     scatter (str, optional): scatter channel statistic column (Default: 'FSC-A median')
     events (str, optional): event count column (Default: 'Events')
+    volume (str, optional): acquired volume column, which turns the event count into a density
+                            so that a well the cytometer stopped early is not read as an emptied
+                            one (Default: 'Volume', as fcs_summary() lifts it from $VOL; a table
+                            without it, or whose values are unusable, falls back to raw counts)
     group (str | list, optional): column(s) whose wells are judged against each other
                                   (Default: None; the whole table is 1 group)
     mad_k (float, optional): how many robust SDs above its group's scatter a well sits before it
                              counts as inflated (Default: 5)
-    events_frac (float, optional): the fraction of its group's median event count a well must fall
-                                   under to count as emptied (Default: 0.5)
+    events_frac (float, optional): the fraction of its group's median a well must fall under to
+                                   count as emptied, measured on cells per unit volume where the
+                                   volume is known & on raw counts where it is not (Default: 0.5)
     min_events (int, optional): fewest events a well needs before its scatter statistic means
                                 anything; under it the well is judged pd.NA (Default: 10)
     show (bool, optional): print the flagged & unjudged wells (Default: True)
@@ -670,6 +675,12 @@ def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str=
           those. The thresholds are read off each group rather than set in instrument units, so
           every group needs enough good wells to speak for it.
 
+          The emptied half is measured on cells per unit volume, not on the raw count, because a
+          run the cytometer cut short records few events while losing no cells at all: it draws
+          less sample, and its density is its group's. Counting such a well as emptied put it on
+          the bubble gate, where a well of ordinary cells collapses to nothing. Where no volume
+          is known the raw count is used, which is the older reading.
+
           'Verdict' reads 'glitch', 'clean', or 'too few events' for a well under min_events,
           whose scatter statistic rests on too few events to read either way. Only the first is
           a diagnosis, but neither of the other two is usable, so keep what the run can stand
@@ -684,8 +695,13 @@ def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str=
     parts = ([part for _, part in df.groupby(keys, observed=True, dropna=False)] if keys
              else [df])
 
+    vols = pd.to_numeric(df[volume], errors='coerce') if volume in df.columns else None
+    if vols is not None and not (vols > 0).any():
+        vols = None # a column of blanks or zeroes says nothing about how much was drawn
+
     df['Scatter z'] = np.nan
     df['Events ratio'] = np.nan
+    df['Density ratio'] = np.nan
     for part in parts:
         logs = np.log10(part[scatter].where(part[scatter] > 0))
         centre = logs.median()
@@ -694,8 +710,13 @@ def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str=
         median_events = part[events].median()
         df.loc[part.index, 'Events ratio'] = (part[events] / median_events
                                               if median_events > 0 else np.nan)
+        if vols is not None: # cells per unit volume, which a short run keeps & a lost well does not
+            density = part[events] / vols.loc[part.index].where(vols.loc[part.index] > 0)
+            middle = density.median()
+            df.loc[part.index, 'Density ratio'] = density / middle if middle > 0 else np.nan
 
-    glitched = (df['Scatter z'] > mad_k) & (df['Events ratio'] < events_frac)
+    emptied = df['Density ratio'].where(df['Density ratio'].notna(), df['Events ratio'])
+    glitched = (df['Scatter z'] > mad_k) & (emptied < events_frac)
     df['Verdict'] = np.where(df[events] < min_events, 'too few events',
                              np.where(glitched, 'glitch', 'clean'))
 
@@ -703,10 +724,13 @@ def fcs_glitch(df: pd.DataFrame | str, scatter: str='FSC-A median', events: str=
         def name(row):
             return row.get('WellID') or row.get('SampleName') or row.get('File')
         flagged = df[df['Verdict'] == 'glitch']
-        print(f'{len(flagged)} of {len(df)} well(s) flagged as an FSC/SSC trigger glitch')
+        basis = 'cells per unit volume' if vols is not None else 'raw event counts'
+        print(f'{len(flagged)} of {len(df)} well(s) flagged as an FSC/SSC trigger glitch '
+              f'({basis})')
         for _, row in flagged.iterrows():
+            share = row['Density ratio'] if pd.notna(row['Density ratio']) else row['Events ratio']
             print(f"  {name(row)}: scatter z = {row['Scatter z']:.1f}, "
-                  f"{100 * row['Events ratio']:.1f}% of its group's events")
+                  f"{100 * share:.1f}% of its group's density")
         unjudged = df[df['Verdict'] == 'too few events']
         if len(unjudged):
             print(f'{len(unjudged)} well(s) under {min_events} events, too few to judge either way')

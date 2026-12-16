@@ -708,6 +708,59 @@ def test_glitch_leaves_a_group_alone_when_its_scatter_does_not_vary():
     assert (out['Verdict'] == 'clean').all()
 
 
+def _vol_wells(n=20, vol=35000, **overrides):
+    """n ordinary wells at one volume, then {WellID: (scatter, events, volume)} rows."""
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({'WellID': [f'W{i:02d}' for i in range(n)],
+                       'FSC-A median': rng.normal(2.6e6, 3e4, n),
+                       'Events': rng.integers(9000, 11000, n), 'Volume': vol})
+    extra = pd.DataFrame([{'WellID': w, 'FSC-A median': sc, 'Events': ev, 'Volume': vl}
+                          for w, (sc, ev, vl) in overrides.items()])
+    return pd.concat([df, extra], ignore_index=True)
+
+
+def test_glitch_does_not_call_a_run_cut_short_an_emptied_well():
+    """200 of 35,000 units drawn at the group's own density: few events, no cells lost."""
+    out = fcs.fcs_glitch(_vol_wells(short=(5.6e6, 57, 200)), show=False).set_index('WellID')
+    assert out.loc['short', 'Verdict'] == 'clean'
+    assert out.loc['short', 'Events ratio'] < 0.01      # the raw count still says 'empty'
+    assert 0.9 < out.loc['short', 'Density ratio'] < 1.1  # the density says otherwise
+
+
+def test_glitch_still_flags_a_well_that_lost_its_cells_at_full_volume():
+    out = fcs.fcs_glitch(_vol_wells(glitched=(5.6e6, 30, 35000)), show=False).set_index('WellID')
+    assert out.loc['glitched', 'Verdict'] == 'glitch'
+    assert out.loc['glitched', 'Density ratio'] < 0.01
+
+
+def test_glitch_falls_back_to_raw_counts_when_no_volume_is_known():
+    """The older reading, kept for a table that never carried $VOL."""
+    short = _vol_wells(short=(5.6e6, 57, 200))
+    assert fcs.fcs_glitch(short.drop(columns='Volume'),
+                          show=False).set_index('WellID').loc['short', 'Verdict'] == 'glitch'
+    blank = short.assign(Volume=0)
+    assert fcs.fcs_glitch(blank, show=False).set_index('WellID').loc['short', 'Verdict'] == 'glitch'
+    assert fcs.fcs_glitch(blank, show=False)['Density ratio'].isna().all()
+
+
+def test_glitch_reads_density_off_each_group_separately():
+    """One specimen run at half the volume is not emptied against the other."""
+    small = _vol_wells(8, vol=5000).assign(Source='small')
+    small['Events'] = small['Events'] // 7                  # same density, less volume
+    big = _vol_wells(8, vol=35000, glitched=(5.6e6, 30, 35000)).assign(Source='big')
+    both = pd.concat([small, big], ignore_index=True)
+    out = fcs.fcs_glitch(both, group='Source', show=False)
+    assert (out[out['Source'] == 'small']['Verdict'] == 'clean').all()
+    assert out.set_index('WellID').loc['glitched', 'Verdict'] == 'glitch'
+
+
+def test_glitch_says_which_basis_it_judged_on(capsys):
+    fcs.fcs_glitch(_vol_wells(glitched=(5.6e6, 30, 35000)), show=True)
+    assert 'cells per unit volume' in capsys.readouterr().out
+    fcs.fcs_glitch(_wells(glitched=(5.6e6, 30)), show=True)
+    assert 'raw event counts' in capsys.readouterr().out
+
+
 def test_glitch_names_the_columns_it_cannot_find():
     with pytest.raises(ValueError, match="No 'FSC-A median' column"):
         fcs.fcs_glitch(pd.DataFrame({'Events': [1, 2]}), show=False)
