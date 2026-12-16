@@ -284,7 +284,7 @@ const CH_RE = {
 };
 
 const state = {
-  samples: [], cur: -1, gates: [], applyAll: true, served: false, out: '',
+  samples: [], cur: -1, gates: [], applyAll: true, served: false, out: '', run: '',
   library: {gates: [], default: [], mapping: '', dir: ''},
   ch: {}, lo: 1.5, dot: 2, maxPts: 60000, density: true, bins: 120,
   msg: '', filter: '', stale: false, busy: null
@@ -1111,6 +1111,8 @@ function loadGates(text) {
   }
   markStale();
 }
+/** a file name the run owns, so saving two runs into one folder does not collide */
+function runFile(name) { return state.run ? state.run + '_' + name : name; }
 async function save(kind, name, body, type) {
   if (state.served) {
     try {
@@ -1484,7 +1486,7 @@ async function exportHtml() {
   schedule();
   if (!cards.length) { toast('Nothing to save.'); return; }
   const html = reportHtml(cards, {scale, png, d, w: Math.round(LW * d), h: Math.round(LH * d)});
-  save('results', 'gating_report.html', html, 'text/html');
+  save('results', runFile('gating_report.html'), html, 'text/html');
   toast('Report written \u2014 ' + (html.length / 1048576).toFixed(1) + ' MB, plots at ' + resNote(d) + '.');
 }
 
@@ -1496,7 +1498,7 @@ async function session() {
     if (!res.ok) return false;
     s = await res.json();
   } catch (e) { return false; }
-  state.served = true; state.out = s.out || '';
+  state.served = true; state.out = s.out || ''; state.run = s.run || '';
   if (s.library) state.library = s.library;
   $('#srcNote').textContent = 'Served by edms; the files stay on this machine.';
   $('#saveNote').textContent = 'Save writes into ' + (s.out || 'the working directory') + '.';
@@ -1567,11 +1569,11 @@ function init() {
   $('#bins').addEventListener('input', () => { const v = parseInt($('#bins').value, 10); if (v >= 20) { state.bins = Math.min(400, v); schedule(); } });
   $('#computeAll').addEventListener('click', computeAll);
   $('#cancelAll').addEventListener('click', () => { if (state.busy) state.busy.stop = true; });
-  $('#dlGates').addEventListener('click', () => { if (state.gates.length) save('gates', 'gates.json', gatesJson(), 'application/json'); });
+  $('#dlGates').addEventListener('click', () => { if (state.gates.length) save('gates', runFile('gates.json'), gatesJson(), 'application/json'); });
   $('#dlCsv').addEventListener('click', () => {
     const csv = resultsCsv();
     if (!csv) { toast('No results yet. Press “Compute every sample” first.'); return; }
-    save('results', 'gating_results.csv', csv, 'text/csv');
+    save('results', runFile('gating_results.csv'), csv, 'text/csv');
   });
   $('#dlPng').addEventListener('click', exportPng);
   $('#dlPanels').addEventListener('click', exportPanels);

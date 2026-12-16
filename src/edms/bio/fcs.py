@@ -1660,8 +1660,10 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
     out = out or (first if isinstance(first, str) and os.path.isdir(first) else os.getcwd())
     os.makedirs(out, exist_ok=True)
 
+    first_dir = first if isinstance(first, str) and os.path.isdir(first) else None
     session = {'gates': loaded, 'mapping': gate_mapping, 'out': os.path.abspath(out),
                'library': library_json(),
+               'run': os.path.basename(os.path.normpath(first_dir)) if first_dir else '',
                'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
                             'file': row['File'], 'gate': int(row['Gate']),
                             'verdict': row.get('Verdict')}
