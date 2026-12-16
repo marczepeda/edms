@@ -67,6 +67,25 @@ button.small{padding:3px 8px;font-size:12px}
 .hbar i{display:block;height:100%;background:var(--accent)}
 .plots{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:18px}
 .plots canvas{width:100%;height:auto;display:block;background:#fff;border:1px solid var(--line);border-radius:4px;touch-action:none}
+.plots .pw{position:relative}
+.plots .pb{position:absolute;top:6px;right:6px;display:none;gap:4px}
+.plots .pw:hover .pb{display:flex}
+.plots .pw.nodata .pb{display:none}
+.plots .pb button{padding:2px 7px;font:inherit;font-size:13px;line-height:1.35;cursor:pointer;
+  background:rgba(255,255,255,.93);border:1px solid var(--line);border-radius:5px;color:var(--muted)}
+.plots .pb button:hover{border-color:var(--accent);color:var(--accent)}
+/* one plot, as large as the window allows */
+.zoom{position:fixed;inset:0;z-index:40;background:rgba(14,22,30,.88);display:none;flex-direction:column}
+.zoom.on{display:flex}
+.zbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px;color:#fff;font-size:13px}
+.zbar .sp{margin-left:auto}
+.zbar #zs,.zbar #zd{color:#B9C6D2}
+.zbar button{padding:4px 10px;font:inherit;font-size:13px;cursor:pointer;border-radius:6px;
+  background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.35);color:#fff}
+.zbar button:hover{background:rgba(255,255,255,.24);border-color:#fff}
+.zwrap{flex:1;overflow:auto;padding:0 14px 14px;cursor:grab}
+.zwrap.drag{cursor:grabbing}
+.zwrap canvas{display:block;margin:0 auto;background:#fff;border-radius:6px;max-width:none}
 .plots .miss{display:flex;align-items:center;justify-content:center;text-align:center;background:#fff;border:1px dashed var(--line);border-radius:4px;color:var(--muted);font-size:13px;padding:20px;min-height:200px}
 .tablewrap{margin-top:26px;overflow-x:auto}
 table{border-collapse:collapse;font-size:12.5px;min-width:100%}
@@ -150,13 +169,31 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
     </div>
     <div class="btns">
       <button id="ldGates" class="ghost">Load gates (JSON)</button>
-      <button id="dlPng" class="ghost">Plots (PNG)</button>
       <input type="file" id="gatePicker" accept=".json" hidden>
+    </div>
+    <div class="row"><label for="plotRes">Plot resolution</label>
+      <select id="plotRes">
+        <option value="1">1&times; (460 px)</option>
+        <option value="2">2&times; (920 px)</option>
+        <option value="3" selected>3&times; (1380 px)</option>
+        <option value="4">4&times; (1840 px)</option>
+        <option value="6">6&times; (2760 px)</option>
+      </select></div>
+    <p class="note" id="resNote"></p>
+    <div class="btns">
+      <button id="dlPng" class="ghost">Plots (one PNG)</button>
+      <button id="dlPanels" class="ghost">Plots (a PNG each)</button>
     </div>
     <div class="btns">
       <button id="dlHtml" class="ghost">Save page (HTML)</button>
     </div>
     <div class="rng"><label for="rptScale">Page plot size</label><input type="range" id="rptScale" min="0.3" max="1" step="0.05" value="0.5"><output id="rptScaleO"></output></div>
+    <div class="row"><label for="rptFmt">Page plot format</label>
+      <select id="rptFmt">
+        <option value="png" selected>PNG, lossless</option>
+        <option value="jpg">JPEG, smaller file</option>
+      </select></div>
+    <p class="note" id="rptNote"></p>
     <p class="note" id="saveNote">Saved gates reload with <code>edms fcs viewer -g</code>.</p>
   </details>
 </aside>
@@ -190,6 +227,20 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
     </div>
   </div>
 </main>
+</div>
+
+<div class="zoom" id="zoom">
+  <div class="zbar">
+    <b id="zt"></b><span id="zs"></span><span id="zd"></span>
+    <span class="sp"></span>
+    <button id="zOut" title="Zoom out">&minus;</button>
+    <button id="zFit">Fit</button>
+    <button id="z100">100%</button>
+    <button id="zIn" title="Zoom in">+</button>
+    <button id="zPng">Save PNG</button>
+    <button id="zX" title="Esc">Close</button>
+  </div>
+  <div class="zwrap" id="zw"><canvas id="zc"></canvas></div>
 </div>
 
 <script>
@@ -535,11 +586,14 @@ function fitAxes(f, g) {
 }
 
 /* ---------------- plotting ---------------- */
-const LW = 460, LH = 420, DPR = 2, ML = 68, MR = 14, MT = 34, MB = 52;
+const LW = 460, LH = 420, ML = 68, MR = 14, MT = 34, MB = 52;
+/* on screen, the display's own density; an export passes its own multiplier */
+const DPR = Math.max(2, Math.min(3, window.devicePixelRatio || 1));
 const JET = Array.from({length: 40}, (_, i) => { const t = i / 39, c = x => Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4 * t - x)))); return `rgb(${c(3)},${c(2)},${c(1)})`; });
-function drawPlot(canvas, cfg) {
-  canvas.width = LW * DPR; canvas.height = LH * DPR;
-  const ctx = canvas.getContext('2d'); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+function drawPlot(canvas, cfg, dpr) {
+  const d = dpr || DPR;
+  canvas.width = Math.round(LW * d); canvas.height = Math.round(LH * d);
+  const ctx = canvas.getContext('2d'); ctx.setTransform(d, 0, 0, d, 0, 0);
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, LW, LH);
   const pw = LW - ML - MR, ph = LH - MT - MB;
   const tx = v => (T(v, cfg.xa.log) - cfg.xa.min) / (cfg.xa.max - cfg.xa.min);
@@ -798,19 +852,30 @@ function render() {
   const host = $('#plots');
   if (host.childElementCount !== PANELS.length) {
     host.innerHTML = '';
-    PANELS.forEach(p => { const cv = document.createElement('canvas'); cv.dataset.key = p.key; host.appendChild(cv); attach(cv); });
+    PANELS.forEach(p => {
+      const w = document.createElement('div'); w.className = 'pw'; w.dataset.key = p.key;
+      const cv = document.createElement('canvas'); cv.dataset.key = p.key;
+      w.appendChild(cv); attach(cv);
+      const bar = document.createElement('div'); bar.className = 'pb';
+      bar.innerHTML = '<button data-act="zoom" title="Enlarge this plot">\u2922</button>' +
+                      '<button data-act="png" title="Save this plot as a PNG">\u2193</button>';
+      w.appendChild(bar); host.appendChild(w);
+    });
   }
   PANELS.forEach((p, i) => {
-    const spec = buildPanel(p, f, g, r);
-    let el = host.children[i];
+    const spec = buildPanel(p, f, g, r), w = host.children[i];
+    let el = w.firstElementChild;
     if (spec.missing) {
-      if (el.tagName !== 'DIV') { const d = document.createElement('div'); d.className = 'miss'; host.replaceChild(d, el); el = d; }
+      if (el.tagName !== 'DIV') { const d = document.createElement('div'); d.className = 'miss'; w.replaceChild(d, el); el = d; }
       el.textContent = p.title + ': ' + spec.missing;
+      w.classList.add('nodata');
     } else {
-      if (el.tagName !== 'CANVAS') { const cv = document.createElement('canvas'); host.replaceChild(cv, el); attach(cv); el = cv; }
+      if (el.tagName !== 'CANVAS') { const cv = document.createElement('canvas'); w.replaceChild(cv, el); attach(cv); el = cv; }
       el.dataset.key = p.key; drawPlot(el, spec);
+      w.classList.remove('nodata');
     }
   });
+  if (zoom.key) openZoom(zoom.key);   // keep an open zoom in step with the edits
 
   renderTable(); syncUI();
 }
@@ -898,6 +963,7 @@ function addSamples(list) {
   state.samples.sort((a, b) => natKey(a.specimen).localeCompare(natKey(b.specimen)) || natKey(a.sample).localeCompare(natKey(b.sample)));
   state.samples.forEach((s, i) => { if (s.gateIdx == null) s.gateIdx = 0; s.order = i; });
   if (state.cur < 0 && state.samples.length) state.cur = 0;
+  syncRes();
   schedule();
 }
 function fromFiles(files) {
@@ -995,41 +1061,128 @@ function resultsCsv() {
     return typeof v === 'string' ? '"' + v.replace(/"/g, '""') + '"' : (isFinite(v) ? (Number.isInteger(v) ? v : v.toFixed(4)) : '');
   }).join(','))).join('\n');
 }
+/* ---------------- how many pixels a plot is worth ---------------- */
+/** the export multiplier: 1 draws a panel 460x420, 3 draws it 1380x1260 */
+function res() { return parseFloat($('#plotRes').value) || 3; }
+/** what that multiplier buys, said in print terms */
+function resNote(d) {
+  return Math.round(LW * d) + '\u00d7' + Math.round(LH * d) + ' px \u00b7 ' +
+         (LW * d / 300).toFixed(1) + ' in wide at 300 dpi';
+}
+/** <specimen>_<sample>, with nothing a file system would mind */
+function stem(s) { return (s.specimen + '_' + s.sample).replace(/\W+/g, '_'); }
+/** every panel of one sample, each on its own canvas, at d device pixels per unit */
+function panelCanvases(f, g, r, d) {
+  const out = [];
+  for (const p of PANELS) {
+    const spec = buildPanel(p, f, g, r);
+    if (spec.missing) continue;
+    const c = document.createElement('canvas'); drawPlot(c, spec, d);
+    out.push({key: p.key, title: spec.title, canvas: c});
+  }
+  return out;
+}
+function dlCanvas(canvas, name) {
+  canvas.toBlob(b => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+    a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }, 'image/png');
+}
+/** the panels of whichever sample is open, drawn fresh at the export resolution */
+function curPanels() {
+  const s = cur(), f = s && cache.get(s.id);
+  if (!f) { toast('Nothing drawn yet.'); return null; }
+  const g = gateOf(s), ps = panelCanvases(f, g, gateSample(f, g), res());
+  if (!ps.length) { toast('Nothing to save.'); return null; }
+  return {s, ps, d: res()};
+}
+/** the current sample's panels, side by side, as one PNG */
 function exportPng() {
-  const cs = [...document.querySelectorAll('#plots canvas')]; if (!cs.length) return;
-  const cols = Math.min(4, cs.length), rows = Math.ceil(cs.length / cols), w = LW * DPR, h = LH * DPR;
-  const out = document.createElement('canvas'); out.width = w * cols; out.height = h * rows + 60;
+  const got = curPanels(); if (!got) return;
+  const {s, ps, d} = got;
+  const cols = Math.min(4, ps.length), rows = Math.ceil(ps.length / cols);
+  const w = Math.round(LW * d), h = Math.round(LH * d), head = Math.round(30 * d);
+  const out = document.createElement('canvas');
+  out.width = w * cols; out.height = h * rows + head;
   const c = out.getContext('2d');
   c.fillStyle = '#fff'; c.fillRect(0, 0, out.width, out.height);
-  c.fillStyle = '#1B2733'; c.font = '600 30px "Avenir Next","Segoe UI",Arial,sans-serif'; c.textBaseline = 'middle';
-  c.fillText(cur().specimen + ' · ' + cur().sample, 20, 30);
-  cs.forEach((cv, i) => c.drawImage(cv, (i % cols) * w, 60 + Math.floor(i / cols) * h, w, h));
-  out.toBlob(b => {
-    const a = document.createElement('a'); a.href = URL.createObjectURL(b);
-    a.download = cur().specimen.replace(/\W+/g, '_') + '_' + cur().sample + '_gating.png'; a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  });
+  c.fillStyle = '#1B2733'; c.textBaseline = 'middle';
+  c.font = '600 ' + Math.round(15 * d) + 'px "Avenir Next","Segoe UI",Arial,sans-serif';
+  c.fillText(s.specimen + ' \u00b7 ' + s.sample, Math.round(10 * d), head / 2);
+  ps.forEach((p, i) => c.drawImage(p.canvas, (i % cols) * w, head + Math.floor(i / cols) * h));
+  dlCanvas(out, stem(s) + '_gating.png');
+  toast('One sheet, ' + out.width + '\u00d7' + out.height + ' px.');
+}
+/** the current sample's panels, one PNG each */
+function exportPanels() {
+  const got = curPanels(); if (!got) return;
+  const {s, ps, d} = got;
+  ps.forEach((p, i) => setTimeout(() => dlCanvas(p.canvas, stem(s) + '_' + p.key + '.png'), i * 250));
+  toast(ps.length + ' plots, each ' + resNote(d) + '.');
+}
+
+/* ---------------- one panel, as large as the window allows ---------------- */
+const zoom = {key: null, scale: 1};
+function openZoom(key) {
+  const s = cur(), f = s && cache.get(s.id);
+  if (!f) { toast('Nothing drawn yet.'); return; }
+  const p = PANELS.find(x => x.key === key); if (!p) return;
+  const g = gateOf(s), spec = buildPanel(p, f, g, gateSample(f, g));
+  if (spec.missing) { toast(spec.title + ': ' + spec.missing); return; }
+  drawPlot($('#zc'), spec, res());
+  zoom.key = key;
+  $('#zt').textContent = s.specimen + ' \u00b7 ' + s.sample;
+  $('#zs').textContent = spec.title;
+  $('#zoom').classList.add('on');
+  setZoom(0);
+}
+/** 0 fits the window; anything else is that fraction of the real pixels */
+function setZoom(z) {
+  const c = $('#zc'), w = $('#zw');
+  if (!c.width) return;
+  let s = z || Math.min(1, (w.clientWidth - 30) / c.width, (w.clientHeight - 30) / c.height);
+  s = Math.max(0.05, Math.min(8, s));
+  zoom.scale = s;
+  c.style.width = Math.round(c.width * s) + 'px';
+  c.style.height = Math.round(c.height * s) + 'px';
+  $('#zd').textContent = Math.round(s * 100) + '% \u00b7 ' + c.width + '\u00d7' + c.height + ' px';
+}
+function closeZoom() { $('#zoom').classList.remove('on'); zoom.key = null; }
+/** how wide a plot is drawn on the saved page */
+function thumbW(scale) { return Math.round(110 + 230 * scale); }
+/** say, in print terms, what the two resolution controls buy */
+function syncRes() {
+  const d = res(), scale = parseFloat($('#rptScale').value) || 0.5, nS = Math.max(1, state.samples.length);
+  $('#resNote').textContent = 'Each plot ' + resNote(d) + '. Applies to every PNG and to the saved page.';
+  // measured on this instrument's files: about 0.72 MB a sample for every multiplier, plus thumbnails
+  const per = 0.72 * d + 0.0014 * thumbW(scale);
+  $('#rptNote').textContent = 'Plots ' + thumbW(scale) + ' px wide on the page, ' + resNote(d)
+    + ' when clicked \u2014 about ' + (per * nS).toFixed(0) + ' MB for ' + nS + ' sample(s).';
 }
 
 /* ---------------- the whole run, as one standalone page ---------------- */
-/** every sample's seven panels, drawn small, as a JPEG data URI */
-function sheetFor(f, g, r, scale) {
-  const cols = 4, rows = Math.ceil(PANELS.length / cols);
-  const w = Math.round(LW * scale), h = Math.round(LH * scale);
-  const sheet = document.createElement('canvas'), pane = document.createElement('canvas');
-  sheet.width = w * cols; sheet.height = h * rows;
-  const sc = sheet.getContext('2d');
-  sc.fillStyle = '#fff'; sc.fillRect(0, 0, sheet.width, sheet.height);
-  PANELS.forEach((p, i) => {
-    const spec = buildPanel(p, f, g, r);
-    if (spec.missing) return;
-    drawPlot(pane, spec);
-    sc.drawImage(pane, (i % cols) * w, Math.floor(i / cols) * h, w, h);
+/** every panel of one sample twice: a thumbnail the page shows, and the full-size
+ *  picture the page only decodes once someone opens it. `tw` is the thumbnail's width. */
+function shotsFor(f, g, r, d, png, tw) {
+  const t = document.createElement('canvas');
+  return panelCanvases(f, g, r, d).map(p => {
+    const sc = Math.min(1, tw / p.canvas.width);
+    t.width = Math.round(p.canvas.width * sc); t.height = Math.round(p.canvas.height * sc);
+    const c = t.getContext('2d');
+    c.fillStyle = '#fff'; c.fillRect(0, 0, t.width, t.height);
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(p.canvas, 0, 0, t.width, t.height);
+    return {
+      key: p.key, title: p.title, w: p.canvas.width, h: p.canvas.height,
+      thumb: t.toDataURL('image/jpeg', 0.86),
+      img: png ? p.canvas.toDataURL('image/png') : p.canvas.toDataURL('image/jpeg', 0.92)
+    };
   });
-  return sheet.toDataURL('image/jpeg', 0.78);
 }
 /** the report: the gates, every sample's statistics, and every sample's plots */
-function reportHtml(cards) {
+function reportHtml(cards, o) {
+  const pw = Math.round(110 + 230 * o.scale), cw = pw * 2 + 30, ext = o.png ? 'png' : 'jpg';
   const cols = Object.keys(cards[0].stats);
   const num = c => !['Specimen', 'Sample', 'Gate', 'File'].includes(c);
   const cell = (r, c) => {
@@ -1041,14 +1194,24 @@ function reportHtml(cards) {
   const body = cards.map((k, i) =>
     `<tr data-i="${i}">` + cols.map(c =>
       `<td class="${num(c) ? 'n' : ''}">${cell(k.stats, c)}</td>`).join('') + '</tr>').join('\n');
-  const plots = cards.map((k, i) =>
-    `<figure class="card" data-i="${i}" id="s${i}">
-       <figcaption><b>${esc(k.stats.Specimen)} · ${esc(k.stats.Sample)}</b>
-         <span>${fmtInt(k.stats.Events)} events · P3 ${fmtInt(k.stats['P3 events'])}
-         · EGFP+ ${(k.stats['B530+ % of P3'] || 0).toFixed(2)}%
-         · mCherry+ ${(k.stats['Y615+ % of P3'] || 0).toFixed(2)}%</span>
+  const plots = cards.map((k, i) => {
+    const who = k.stats.Specimen + ' \u00b7 ' + k.stats.Sample;
+    const base = (k.stats.Specimen + '_' + k.stats.Sample).replace(/\W+/g, '_');
+    return `<figure class="card" data-i="${i}" id="s${i}">
+       <figcaption><b>${esc(who)}</b>
+         <span>${fmtInt(k.stats.Events)} events \u00b7 P3 ${fmtInt(k.stats['P3 events'])}
+         \u00b7 mCherry+ ${(k.stats['Y615+ % of P3'] || 0).toFixed(2)}%
+         \u00b7 EGFP+ ${(k.stats['B530+ % of P3'] || 0).toFixed(2)}%</span>
          <span class="gt">${esc(k.stats.Gate)}</span></figcaption>
-       <img loading="lazy" alt="${esc(k.stats.Sample)} gating" src="${k.img}"></figure>`).join('\n');
+       <div class="pg">${k.shots.map((p, j) =>
+         `<img loading="lazy" width="${p.w}" height="${p.h}" src="${p.thumb}"
+            alt="${esc(k.stats.Sample)} ${esc(p.key)}"
+            title="${esc(p.title)} \u2014 click to enlarge"
+            data-i="${i}" data-j="${j}"
+            data-who="${esc(who)}" data-ttl="${esc(p.title)}"
+            data-name="${esc(base)}_${esc(p.key)}.${ext}">`).join('')}
+       </div></figure>`;
+  }).join('\n');
   const when = new Date().toLocaleString();
   const gates = gatesJson();
   const names = [...new Set(cards.map(k => k.stats.Gate))];
@@ -1079,9 +1242,24 @@ th,td{padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;te
 th{position:sticky;top:0;background:#fff;cursor:pointer;font-weight:600;z-index:1}
 th:hover{color:var(--acc)}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
 tbody tr:hover{background:#F0F6FA}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(540px,1fr));gap:16px;padding:16px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(${cw}px,1fr));gap:16px;padding:16px}
 .card{margin:0;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#fff}
-.card img{width:100%;display:block}
+.pg{display:grid;grid-template-columns:repeat(auto-fill,minmax(${pw}px,1fr));gap:6px;padding:10px}
+.pg img{width:100%;height:auto;display:block;background:#fff;border:1px solid var(--line);
+  border-radius:4px;cursor:zoom-in}
+.pg img:hover{border-color:var(--acc)}
+tbody tr{cursor:zoom-in}
+/* one plot, as large as the window allows */
+#lb{position:fixed;inset:0;z-index:40;background:rgba(14,22,30,.88);display:none;flex-direction:column}
+#lb.on{display:flex}
+#lbb{display:flex;gap:9px;align-items:center;flex-wrap:wrap;padding:10px 14px;color:#fff;font-size:13px}
+#lbb .sp{margin-left:auto}
+#lbb span{color:#B9C6D2}
+#lbb button{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.35);color:#fff}
+#lbb button:hover{background:rgba(255,255,255,.24);border-color:#fff;color:#fff}
+#lbw{flex:1;overflow:auto;padding:0 14px 14px;cursor:grab}
+#lbw.drag{cursor:grabbing}
+#lbi{display:block;margin:0 auto;background:#fff;border-radius:6px;max-width:none}
 figcaption{padding:9px 12px;border-bottom:1px solid var(--line);font-size:12.5px;
   display:flex;flex-direction:column;gap:2px}
 figcaption span{color:var(--mut)}figcaption .gt{color:var(--acc)}
@@ -1104,9 +1282,22 @@ footer{color:var(--mut);font-size:12px;padding:0 28px 28px;max-width:1500px;marg
     <div class="cards">${plots}</div></section>
   <section><h2>The gates</h2><pre id="gj"></pre></section>
 </main>
-<footer>Written by the EDMS flow gating viewer. The plots are pictures; reopen the gates in the
+<footer>Written by the EDMS flow gating viewer. Each plot is ${o.w}&times;${o.h} px
+(${(o.w / 300).toFixed(1)} in wide at 300 dpi) &mdash; click one, or any row of the table, to
+enlarge it, and use Download there to save it. The plots are pictures; reopen the gates in the
 viewer with <code>edms fcs viewer -g &lt;the gates JSON&gt;</code> to change them.</footer>
+<div id="lb"><div id="lbb">
+  <b id="lbt"></b><span id="lbs"></span><span id="lbd"></span>
+  <span class="sp"></span>
+  <button id="lbP" title="Left arrow">&larr;</button>
+  <button id="lbN" title="Right arrow">&rarr;</button>
+  <button id="lbO" title="Zoom out">&minus;</button>
+  <button id="lbF">Fit</button><button id="lb1">100%</button>
+  <button id="lbI" title="Zoom in">+</button>
+  <button id="lbD">Download</button><button id="lbX" title="Esc">Close</button>
+</div><div id="lbw"><img id="lbi" alt=""></div></div>
 <script type="application/json" id="G">${JSON.stringify(JSON.parse(gates))}<\/script>
+<script type="application/json" id="F">${JSON.stringify(cards.map(k => k.shots.map(p => p.img)))}<\/script>
 <script>
 var G = document.getElementById('G').textContent;
 document.getElementById('gj').textContent = JSON.stringify(JSON.parse(G), null, 1);
@@ -1138,6 +1329,63 @@ var dir={};
       if(!isNaN(nx)&&!isNaN(ny))return (nx-ny)*s;
       return x.localeCompare(y)*s;});
     rows.forEach(function(r){tb.appendChild(r);});};});
+
+/* ---- one plot, as large as the window allows ---- */
+var lb=document.getElementById('lb'),lbi=document.getElementById('lbi'),lbw=document.getElementById('lbw');
+var shots=[].slice.call(document.querySelectorAll('.pg img')),at=-1,zf=1;
+var FULL=JSON.parse(document.getElementById('F').textContent);
+function full(im){return FULL[+im.getAttribute('data-i')][+im.getAttribute('data-j')];}
+function gid(k){return document.getElementById(k);}
+function lbZoom(z){
+  var nw=lbi.naturalWidth,nh=lbi.naturalHeight; if(!nw)return;
+  var s=z||Math.min(1,(lbw.clientWidth-30)/nw,(lbw.clientHeight-30)/nh);
+  s=Math.max(0.05,Math.min(8,s)); zf=s;
+  lbi.style.width=Math.round(nw*s)+'px'; lbi.style.height=Math.round(nh*s)+'px';
+  gid('lbd').textContent=Math.round(s*100)+'% \u00b7 '+nw+'\u00d7'+nh+' px';}
+function lbShow(i){
+  if(i<0||i>=shots.length)return;
+  at=i; var im=shots[i];
+  lbi.removeAttribute('style'); lbi.src=full(im); lbi.alt=im.alt;
+  gid('lbt').textContent=im.getAttribute('data-who');
+  gid('lbs').textContent=im.getAttribute('data-ttl');
+  lb.classList.add('on');
+  if(lbi.complete&&lbi.naturalWidth)lbZoom(0); else lbi.onload=function(){lbZoom(0);};}
+function lbOff(){lb.classList.remove('on');}
+shots.forEach(function(im,i){im.onclick=function(){lbShow(i);};});
+rows.forEach(function(r){r.onclick=function(){
+  var im=cards[+r.dataset.i].querySelector('.pg img');
+  if(im)lbShow(shots.indexOf(im));};});
+gid('lbX').onclick=lbOff;
+lb.onclick=function(e){if(e.target===lb)lbOff();};
+gid('lbP').onclick=function(){lbShow(at-1);};
+gid('lbN').onclick=function(){lbShow(at+1);};
+gid('lbF').onclick=function(){lbZoom(0);};
+gid('lb1').onclick=function(){lbZoom(1);};
+gid('lbI').onclick=function(){lbZoom(zf*1.5);};
+gid('lbO').onclick=function(){lbZoom(zf/1.5);};
+gid('lbD').onclick=function(){
+  if(at<0)return; var im=shots[at],a=document.createElement('a');
+  a.href=full(im);a.download=im.getAttribute('data-name');a.click();};
+document.addEventListener('keydown',function(e){
+  if(!lb.classList.contains('on'))return;
+  if(e.key==='Escape')lbOff();
+  else if(e.key==='ArrowLeft')lbShow(at-1);
+  else if(e.key==='ArrowRight')lbShow(at+1);
+  else if(e.key==='+'||e.key==='=')lbZoom(zf*1.5);
+  else if(e.key==='-')lbZoom(zf/1.5);
+  else if(e.key==='0')lbZoom(0);});
+lbw.addEventListener('wheel',function(e){
+  if(!e.ctrlKey&&!e.metaKey)return;e.preventDefault();
+  lbZoom(zf*(e.deltaY<0?1.12:1/1.12));},{passive:false});
+var pan=null;
+lbw.addEventListener('pointerdown',function(e){
+  if(e.target!==lbi)return;
+  pan={x:e.clientX,y:e.clientY,l:lbw.scrollLeft,t:lbw.scrollTop};
+  lbw.classList.add('drag');lbw.setPointerCapture(e.pointerId);e.preventDefault();});
+lbw.addEventListener('pointermove',function(e){
+  if(!pan)return;lbw.scrollLeft=pan.l-(e.clientX-pan.x);lbw.scrollTop=pan.t-(e.clientY-pan.y);});
+['pointerup','pointercancel'].forEach(function(k){
+  lbw.addEventListener(k,function(){pan=null;lbw.classList.remove('drag');});});
 ${END}
 </body></html>`;
 }
@@ -1146,6 +1394,7 @@ async function exportHtml() {
   const token = {done: 0, stop: false};
   state.busy = token; syncUI();
   const scale = parseFloat($('#rptScale').value) || 0.5;
+  const d = res(), png = $('#rptFmt').value === 'png';
   const cards = [];
   for (const s of state.samples) {
     if (token.stop) break;
@@ -1154,7 +1403,7 @@ async function exportHtml() {
       const f = await load(s);
       const g = gateOf(s), r = gateSample(f, g);
       s.stats = statsRow(s, f, r);
-      cards.push({stats: s.stats, img: sheetFor(f, g, r, scale)});
+      cards.push({stats: s.stats, shots: shotsFor(f, g, r, d, png, 2 * thumbW(scale))});
       if (!held) cache.delete(s.id);
     } catch (e) { toast(s.sample + ': ' + e.message); }
     token.done++;
@@ -1164,7 +1413,9 @@ async function exportHtml() {
   const s = cur(); if (s && !cache.has(s.id)) await load(s);
   schedule();
   if (!cards.length) { toast('Nothing to save.'); return; }
-  save('results', 'gating_report.html', reportHtml(cards), 'text/html');
+  const html = reportHtml(cards, {scale, png, d, w: Math.round(LW * d), h: Math.round(LH * d)});
+  save('results', 'gating_report.html', html, 'text/html');
+  toast('Report written \u2014 ' + (html.length / 1048576).toFixed(1) + ' MB, plots at ' + resNote(d) + '.');
 }
 
 /* ---------------- start ---------------- */
@@ -1252,8 +1503,55 @@ function init() {
     save('results', 'gating_results.csv', csv, 'text/csv');
   });
   $('#dlPng').addEventListener('click', exportPng);
+  $('#dlPanels').addEventListener('click', exportPanels);
   $('#dlHtml').addEventListener('click', exportHtml);
-  $('#rptScale').addEventListener('input', () => { $('#rptScaleO').textContent = parseFloat($('#rptScale').value).toFixed(2) + '\u00d7'; });
+  $('#rptScale').addEventListener('input', () => { $('#rptScaleO').textContent = parseFloat($('#rptScale').value).toFixed(2) + '\u00d7'; syncRes(); });
+  $('#plotRes').addEventListener('change', syncRes);
+  $('#rptFmt').addEventListener('change', syncRes);
+
+  // the two buttons that sit on a plot while the pointer is over it
+  $('#plots').addEventListener('click', e => {
+    const b = e.target.closest('button[data-act]'); if (!b) return;
+    const key = b.closest('.pw').dataset.key;
+    if (b.dataset.act === 'zoom') { openZoom(key); return; }
+    const s = cur(), f = s && cache.get(s.id); if (!f) return;
+    const g = gateOf(s), spec = buildPanel(PANELS.find(p => p.key === key), f, g, gateSample(f, g));
+    if (spec.missing) { toast(spec.missing); return; }
+    const c = document.createElement('canvas'); drawPlot(c, spec, res());
+    dlCanvas(c, stem(s) + '_' + key + '.png');
+    toast('Saved ' + resNote(res()) + '.');
+  });
+  $('#zX').addEventListener('click', closeZoom);
+  $('#zFit').addEventListener('click', () => setZoom(0));
+  $('#z100').addEventListener('click', () => setZoom(1));
+  $('#zIn').addEventListener('click', () => setZoom(zoom.scale * 1.5));
+  $('#zOut').addEventListener('click', () => setZoom(zoom.scale / 1.5));
+  $('#zPng').addEventListener('click', () => { const s = cur(); if (s && zoom.key) dlCanvas($('#zc'), stem(s) + '_' + zoom.key + '.png'); });
+  $('#zoom').addEventListener('click', e => { if (e.target === $('#zoom')) closeZoom(); });
+  $('#zw').addEventListener('wheel', e => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault(); setZoom(zoom.scale * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
+  }, {passive: false});
+  let zpan = null;
+  $('#zw').addEventListener('pointerdown', e => {
+    if (e.target !== $('#zc')) return;
+    zpan = {x: e.clientX, y: e.clientY, l: $('#zw').scrollLeft, t: $('#zw').scrollTop};
+    $('#zw').classList.add('drag'); $('#zw').setPointerCapture(e.pointerId); e.preventDefault();
+  });
+  $('#zw').addEventListener('pointermove', e => {
+    if (!zpan) return;
+    $('#zw').scrollLeft = zpan.l - (e.clientX - zpan.x); $('#zw').scrollTop = zpan.t - (e.clientY - zpan.y);
+  });
+  for (const k of ['pointerup', 'pointercancel']) $('#zw').addEventListener(k, () => { zpan = null; $('#zw').classList.remove('drag'); });
+  window.addEventListener('keydown', e => {
+    if (!$('#zoom').classList.contains('on')) return;
+    if (e.key === 'Escape') closeZoom();
+    else if (e.key === '+' || e.key === '=') setZoom(zoom.scale * 1.5);
+    else if (e.key === '-') setZoom(zoom.scale / 1.5);
+    else if (e.key === '0') setZoom(0);
+    else return;
+    e.preventDefault();
+  });
   $('#ldGates').addEventListener('click', () => $('#gatePicker').click());
   $('#gatePicker').addEventListener('change', async () => {
     try { loadGates(await $('#gatePicker').files[0].text()); toast('Gates loaded.'); }
@@ -1263,6 +1561,7 @@ function init() {
   $('#dotO').textContent = state.dot.toFixed(1);
   $('#maxPtsO').textContent = fmtSI(state.maxPts);
   $('#rptScaleO').textContent = parseFloat($('#rptScale').value).toFixed(2) + '\u00d7';
+  syncRes();
   session().then(() => schedule());
 }
 document.addEventListener('DOMContentLoaded', init);
