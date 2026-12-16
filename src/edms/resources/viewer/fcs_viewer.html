@@ -124,6 +124,11 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
   <div class="tree" id="tree"></div>
 
   <details open id="secGate"><summary>Gates</summary>
+    <div class="btns">
+      <button class="small ghost" id="undo">Undo</button>
+      <button class="small ghost" id="redo">Redo</button>
+    </div>
+    <p class="note" id="histNote"></p>
     <div class="row"><label for="gateSel">Gate</label><select id="gateSel"></select></div>
     <p class="note" id="gateNote"></p>
     <div class="btns">
@@ -760,6 +765,62 @@ function buildPanel(p, f, g, r) {
   return spec;
 }
 
+/* ---------------- undo & redo ---------------- */
+/* What a step of history holds: the gates, the channels they are read on, the log axis start,
+   and which gate each sample is on. The events are not in it, so a step costs a few KB. */
+const history = {past: [], future: [], depth: 60};
+function snapshot() {
+  return JSON.stringify({gates: state.gates, ch: state.ch, lo: state.lo,
+    samples: state.samples.map(s => ({id: s.id, gateIdx: s.gateIdx, override: s.override}))});
+}
+function restore(snap) {
+  const d = JSON.parse(snap);
+  state.gates = d.gates; state.ch = d.ch; state.lo = d.lo;
+  const by = new Map(d.samples.map(x => [x.id, x]));
+  for (const s of state.samples) {
+    const x = by.get(s.id);
+    if (x) { s.gateIdx = x.gateIdx; s.override = x.override; }
+  }
+  $('#lo').value = state.lo;
+  $('#chFscA').dataset.sig = ''; // let syncUI() rebuild the channel selects from the restored map
+  markStale(); syncUI(); schedule();
+}
+/** take the state as it stands, before the edit that is about to change it */
+function commit(label) {
+  const snap = snapshot();
+  const top = history.past[history.past.length - 1];
+  if (top && top.snap === snap) { top.label = label; return; } // nothing moved since the last one
+  history.past.push({snap, label});
+  if (history.past.length > history.depth) history.past.shift();
+  history.future.length = 0;
+  syncHistory();
+}
+function undo() {
+  const step = history.past.pop();
+  if (!step) return;
+  history.future.push({snap: snapshot(), label: step.label});
+  restore(step.snap);
+  syncHistory();
+  toast('Undid ' + step.label + '.');
+}
+function redo() {
+  const step = history.future.pop();
+  if (!step) return;
+  history.past.push({snap: snapshot(), label: step.label});
+  restore(step.snap);
+  syncHistory();
+  toast('Redid ' + step.label + '.');
+}
+function syncHistory() {
+  const back = history.past[history.past.length - 1], fwd = history.future[history.future.length - 1];
+  $('#undo').disabled = !back;
+  $('#redo').disabled = !fwd;
+  $('#undo').title = back ? 'Undo ' + back.label : 'Nothing to undo';
+  $('#redo').title = fwd ? 'Redo ' + fwd.label : 'Nothing to redo';
+  $('#histNote').textContent = back ? 'Undo ' + back.label + '.'
+    : fwd ? 'Redone to the latest edit.' : 'Gate edits can be undone from here.';
+}
+
 /* ---------------- editing a gate ---------------- */
 /** run fn on the gate object the edit should land on, honouring the apply-to-all box */
 function edit(fn) {
@@ -789,13 +850,13 @@ function attach(canvas) {
     const [mx, my] = pos(e);
     if (cfg.gate) {
       const hit = hitVertex(cfg, g, mx, my);
-      if (hit >= 0 && !e.shiftKey && e.button !== 2) { drag = {type: 'vertex', gate: cfg.gate, i: hit}; canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
+      if (hit >= 0 && !e.shiftKey && e.button !== 2) { drag = {type: 'vertex', gate: cfg.gate, i: hit}; commit('moving a ' + cfg.gate + ' vertex'); canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
     } else if (cfg.quad) {
       if (Math.abs(cfg.X(g.thr.b530) - mx) < 7) drag = {type: 'thr', k: 'b530', axis: 'x'};
       else if (Math.abs(cfg.Y(g.thr.y615) - my) < 7) drag = {type: 'thr', k: 'y615', axis: 'y'};
-      if (drag) { canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
+      if (drag) { commit('moving the ' + CH_LABEL[drag.k] + ' line'); canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
     } else if (cfg.thr) {
-      if (Math.abs(cfg.X(g.thr[cfg.thr]) - mx) < 7) { drag = {type: 'thr', k: cfg.thr, axis: 'x'}; canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
+      if (Math.abs(cfg.X(g.thr[cfg.thr]) - mx) < 7) { drag = {type: 'thr', k: cfg.thr, axis: 'x'}; commit('moving the ' + CH_LABEL[cfg.thr] + ' line'); canvas.setPointerCapture(e.pointerId); e.preventDefault(); }
     }
   });
   canvas.addEventListener('pointermove', e => {
@@ -826,12 +887,12 @@ function attach(canvas) {
       const d = Math.hypot(axp + t * (bxp - axp) - mx, ayp + t * (byp - ayp) - my);
       if (d < bd) { bd = d; best = i; }
     }
-    if (best >= 0 && bd < 12) { const v = cfg.inv(mx, my); edit(gg => gg[cfg.gate].pts.splice(best + 1, 0, v)); }
+    if (best >= 0 && bd < 12) { const v = cfg.inv(mx, my); commit('adding a ' + cfg.gate + ' vertex'); edit(gg => gg[cfg.gate].pts.splice(best + 1, 0, v)); }
   });
   canvas.addEventListener('contextmenu', e => {
     const cfg = canvas._cfg, g = curGate(); if (!cfg || !cfg.gate || !g) return;
     const [mx, my] = pos(e), hit = hitVertex(cfg, g, mx, my);
-    if (hit >= 0 && (g[cfg.gate].pts || []).length > 3) { e.preventDefault(); edit(gg => gg[cfg.gate].pts.splice(hit, 1)); }
+    if (hit >= 0 && (g[cfg.gate].pts || []).length > 3) { e.preventDefault(); commit('deleting a ' + cfg.gate + ' vertex'); edit(gg => gg[cfg.gate].pts.splice(hit, 1)); }
   });
 }
 
@@ -929,7 +990,7 @@ function renderTable() {
 }
 function syncUI() {
   const s = cur(), g = curGate();
-  libRender();
+  libRender(); syncHistory();
   $('#applyAll').checked = state.applyAll;
   $('#resetOne').disabled = !s || !s.override;
   $('#resetAll').disabled = !state.samples.some(x => x.override);
@@ -1073,6 +1134,7 @@ function libRender() {
 function libUse(name) {
   const pick = libGate(name);
   if (!pick) return;
+  commit('putting \u201c' + name + '\u201d on this run');
   const g = readGate(pick.gate, state.gates.length);
   let i = state.gates.findIndex(x => x.name === g.name);
   if (i < 0) { state.gates.push(g); i = state.gates.length - 1; } else state.gates[i] = g;
@@ -1545,23 +1607,35 @@ function init() {
   $('#applyAll').addEventListener('change', () => { state.applyAll = $('#applyAll').checked; schedule(); });
   $('#gateSel').addEventListener('change', () => {
     const s = cur(); if (!s) return;
+    commit('putting ' + s.sample + ' on a different gate');
     s.gateIdx = +$('#gateSel').value; s.override = null; markStale(); schedule();
   });
-  $('#resetOne').addEventListener('click', () => { const s = cur(); if (s) { s.override = null; markStale(); schedule(); } });
-  $('#resetAll').addEventListener('click', () => { state.samples.forEach(s => { s.override = null; }); markStale(); schedule(); });
+  $('#resetOne').addEventListener('click', () => {
+    const s = cur();
+    if (s) { commit("dropping " + s.sample + "'s own gate"); s.override = null; markStale(); schedule(); }
+  });
+  $('#resetAll').addEventListener('click', () => {
+    commit("dropping every sample's own gate");
+    state.samples.forEach(s => { s.override = null; }); markStale(); schedule();
+  });
   $('#autoFit').addEventListener('click', () => {
     const s = cur(), f = s && cache.get(s.id); if (!f) return;
+    commit('the auto-fit to ' + s.sample);
     try { edit(g => autoFit(f, g)); } catch (e) { toast(e.message); }
   });
   $('#axFit').addEventListener('click', () => {
     const s = cur(), f = s && cache.get(s.id); if (!f) return;
+    commit('setting the axes from ' + s.sample);
     edit(g => fitAxes(f, g));
   });
   const chMap = {chTime: 'time', chFscA: 'fsc_a', chSscA: 'ssc_a', chFscH: 'fsc_h', chApcH: 'apc_h', chB530: 'b530', chY615: 'y615'};
-  for (const id in chMap) $('#' + id).addEventListener('change', () => { state.ch[chMap[id]] = $('#' + id).value || null; markStale(); schedule(); });
+  for (const id in chMap) $('#' + id).addEventListener('change', () => { commit('the ' + CH_LABEL[chMap[id]] + ' channel'); state.ch[chMap[id]] = $('#' + id).value || null; markStale(); schedule(); });
   for (const [id, k] of [['nB530', 'b530'], ['nY615', 'y615']]) {
+    // one step per visit to the box, so typing a number is not 5 steps of history
+    $('#' + id).addEventListener('focus', () => commit('typing the ' + CH_LABEL[k] + ' line'));
     $('#' + id).addEventListener('input', () => { const v = parseFloat($('#' + id).value); if (v > 0) edit(g => { g.thr[k] = v; }); });
   }
+  $('#lo').addEventListener('focus', () => commit('the log axis start'));
   $('#lo').addEventListener('input', () => { const v = parseFloat($('#lo').value); if (isFinite(v)) { state.lo = v; schedule(); } });
   $('#dot').addEventListener('input', () => { state.dot = parseFloat($('#dot').value); $('#dotO').textContent = state.dot.toFixed(1); schedule(); });
   $('#maxPts').addEventListener('input', () => { state.maxPts = parseInt($('#maxPts').value, 10); $('#maxPtsO').textContent = fmtSI(state.maxPts); schedule(); });
@@ -1627,9 +1701,19 @@ function init() {
   });
   $('#ldGates').addEventListener('click', () => $('#gatePicker').click());
   $('#gatePicker').addEventListener('change', async () => {
-    try { loadGates(await $('#gatePicker').files[0].text()); toast('Gates loaded.'); }
+    try { commit('loading a gate file'); loadGates(await $('#gatePicker').files[0].text()); toast('Gates loaded.'); }
     catch (e) { toast(e.message); }
     $('#gatePicker').value = ''; schedule();
+  });
+  $('#undo').addEventListener('click', undo);
+  $('#redo').addEventListener('click', redo);
+  document.addEventListener('keydown', e => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+    const el = document.activeElement, tag = el && el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return; // the box has its own
+    const k = (e.key || '').toLowerCase();
+    if (k === 'z') { e.preventDefault(); (e.shiftKey ? redo : undo)(); }
+    else if (k === 'y') { e.preventDefault(); redo(); }
   });
   $('#libSel').addEventListener('change', libRender);
   $('#libUse').addEventListener('click', () => libUse($('#libSel').value));

@@ -1250,6 +1250,15 @@ def test_viewer_page_saves_the_whole_run_as_a_page():
     assert page.count('</script>') == 1
 
 
+def test_viewer_page_can_step_back_through_the_gate_edits():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="undo"' in page and 'id="redo"' in page
+    # a drag is 1 step, so the snapshot is taken as the pointer goes down, not on every move
+    assert page.count('function commit(') == 1 and page.count('commit(') > 10
+    # the keyboard shortcut leaves a number box's own undo alone
+    assert "tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'" in page
+
+
 def test_viewer_page_opens_a_gate_that_names_one_sample_on_that_sample():
     page = open(fcs.viewer_html()).read()
     assert page.count('g.specimen && g.sample ? per : shared') == 1   # straight from session.json
