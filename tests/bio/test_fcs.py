@@ -1289,6 +1289,16 @@ def test_viewer_page_moves_and_stretches_a_whole_polygon():
     assert "commit((hit >= 0 ? 'stretching the ' : 'moving the ')" in page
 
 
+def test_viewer_page_draws_full_range_to_one_ceiling_but_not_the_clock():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="axTop"' in page and 'value="15000000"' in page
+    # time is a clock, not a detector, so full range there is the length of the run
+    assert "full && key === 'time'" in page
+    assert 'hi = g.axTop || state.axTop; lo = 0;' in page
+    # the ceiling travels with a gate & with a saved session
+    assert page.count('axis_full_top') >= 5
+
+
 def test_viewer_page_scopes_an_edit_to_a_sample_a_specimen_or_the_run():
     page = open(fcs.viewer_html()).read()
     assert 'id="scope"' in page and 'id="applyAll"' not in page # the old 2-way box is gone

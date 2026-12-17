@@ -196,10 +196,12 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
     </div>
     <div class="btns"><button class="small ghost" id="axFit">Set axes from this sample</button></div>
     <div class="row"><label for="lo">Log axis start (10^)</label><input type="number" id="lo" step="0.1" value="1.5"></div>
+    <div class="row"><label for="axTop">Full range top</label><input type="number" id="axTop" step="1000000" min="1" value="15000000"></div>
     <div class="axrow"><span>Per plot</span><span class="axhead">x</span><span class="axhead">y</span><span class="axhead">limits</span></div>
     <div id="axScales"></div>
-    <p class="note">Limits say how far each plot is drawn: where its events are, or everything its
-      detector records. A polygon&rsquo;s edges run straight in the scale it was drawn on, so
+    <p class="note">Limits say how far each plot is drawn: where its events are, or 0 to the full
+      range top, the same on every detector. Time is a clock, not a detector, so its full range is
+      the length of the run. A polygon&rsquo;s edges run straight in the scale it was drawn on, so
       turning one from log to linear can move a count a little. Both travel with the gate.</p>
   </details>
 
@@ -348,7 +350,7 @@ const state = {
   samples: [], cur: -1, gates: [], scope: 'all', clip: null,
   served: false, out: '', run: '', mapping: '',
   library: {gates: [], default: [], mapping: '', dir: ''},
-  ch: {}, lo: 1.5, axRange: 'auto', dot: 2, maxPts: 60000, density: true, bins: 120,
+  ch: {}, lo: 1.5, axRange: 'auto', axTop: 15e6, dot: 2, maxPts: 60000, density: true, bins: 120,
   msg: '', filter: '', stale: false, busy: null
 };
 const cache = new Map(); // id -> parsed events, newest last
@@ -506,7 +508,8 @@ function limitsOf(g, p) {
 }
 function emptyGate(name) {
   return {name: name || 'Gate 1', channels: {}, P1: {pts: []}, P2: {pts: []}, P3: {pts: []},
-          thr: {b530: 1000, y615: 1000}, axes: {}, scales: {}, axRange: state.axRange};
+          thr: {b530: 1000, y615: 1000}, axes: {}, scales: {}, axRange: state.axRange,
+          axTop: state.axTop};
 }
 function panelOf(key) { return PANELS.find(p => p.key === key); }
 function gatePanel(gk) { return PANELS.find(p => p.gate === gk); }
@@ -680,13 +683,13 @@ function fitAxes(f, g) {
       const name = ch[key], col = name ? f.cols[name] : null, log = isLog(g, p, which);
       if (!col) { ax[which + '0'] = 0; ax[which + '1'] = 1; continue; }
       const scale = key === 'time' ? (f.timestep || 1) : 1;
-      // full range is what the detector says it can record ($PnR), else the widest event seen
       let hi, lo;
-      if (full) {
-        const dec = (f.range || {})[name];
+      if (full && key === 'time') { // time is a clock, not a detector: its full range is the run
         let m = 0; for (let i = 0; i < col.length; i++) if (col[i] > m) m = col[i];
-        hi = (isFinite(dec) && dec > 0 && dec >= m / 4 ? dec : m) * scale;
-        lo = 0;
+        hi = m * scale; lo = 0;
+      } else if (full) {
+        // every detector drawn to the same ceiling, so 1 plot can be read against the next
+        hi = g.axTop || state.axTop; lo = 0;
       } else {
         hi = colQuantile(col, 0.999, 3) * scale;
         lo = Math.min(0, colQuantile(col, 0.001, 3) * scale);
@@ -867,18 +870,20 @@ function buildPanel(p, f, g, r) {
 const history = {past: [], future: [], depth: 60};
 function snapshot() {
   return JSON.stringify({gates: state.gates, ch: state.ch, lo: state.lo, axRange: state.axRange,
+    axTop: state.axTop,
     samples: state.samples.map(s => ({id: s.id, gateIdx: s.gateIdx, override: s.override}))});
 }
 function restore(snap) {
   const d = JSON.parse(snap);
   state.gates = d.gates; state.ch = d.ch; state.lo = d.lo;
   if (d.axRange) state.axRange = d.axRange;
+  if (isFinite(d.axTop) && d.axTop > 0) state.axTop = d.axTop;
   const by = new Map(d.samples.map(x => [x.id, x]));
   for (const s of state.samples) {
     const x = by.get(s.id);
     if (x) { s.gateIdx = x.gateIdx; s.override = x.override; }
   }
-  $('#lo').value = state.lo;
+  $('#lo').value = state.lo; $('#axTop').value = state.axTop;
   $('#chFscA').dataset.sig = ''; // let syncUI() rebuild the channel selects from the restored map
   markStale(); syncUI(); schedule();
 }
@@ -1170,6 +1175,8 @@ function axRender() {
   }
   const limits = new Set(PANELS.map(p => limitsOf(g, p)));
   $('#axRange').value = limits.size === 1 ? [...limits][0] : 'mixed';
+  const top = $('#axTop');
+  if (document.activeElement !== top) top.value = (g && g.axTop) || state.axTop;
   for (const el of box.querySelectorAll('select')) el.disabled = !g;
 }
 /** the gated-FCS controls: which gate, and where it lands */
@@ -1288,7 +1295,8 @@ function gateJson(g, extra) {
     P1: {x: 'fsc_a', y: 'ssc_a', pts: g.P1.pts}, P2: {x: 'fsc_a', y: 'fsc_h', pts: g.P2.pts},
     P3: {x: 'fsc_a', y: 'apc_h', y_log: true, pts: g.P3.pts},
     thresholds_raw: {b530: g.thr.b530, y615: g.thr.y615}, axes: g.axes,
-    scales: g.scales || {}, axis_limits: g.axRange || state.axRange
+    scales: g.scales || {}, axis_limits: g.axRange || state.axRange,
+    axis_full_top: g.axTop || state.axTop
   }, extra || {});
 }
 function gatesJson() {
@@ -1307,6 +1315,7 @@ function sessionJson() {
   return {
     run: state.run, mapping: state.mapping || '', out: state.out || '',
     channels: Object.assign({}, state.ch), axis_log10_min: state.lo, axis_limits: state.axRange,
+    axis_full_top: state.axTop,
     display: {dot: state.dot, maxPts: state.maxPts, density: state.density, bins: state.bins},
     gates: state.gates.map(g => gateJson(g, known.has(g.name) ? {library: g.name} : null)),
     samples: state.samples.map(s => ({
@@ -1324,6 +1333,7 @@ function sessionApply(d) {
   for (const k of CHANNELS) if (d.channels && d.channels[k] && (!names || names.has(d.channels[k]))) state.ch[k] = d.channels[k];
   if (isFinite(d.axis_log10_min)) state.lo = d.axis_log10_min;
   if (d.axis_limits === 'auto' || d.axis_limits === 'full') state.axRange = d.axis_limits;
+  if (isFinite(d.axis_full_top) && d.axis_full_top > 0) { state.axTop = d.axis_full_top; $('#axTop').value = d.axis_full_top; }
   if (d.display) {
     for (const [k, id] of [['dot', 'dot'], ['maxPts', 'maxPts'], ['bins', 'bins']])
       if (isFinite(d.display[k])) { state[k] = d.display[k]; $('#' + id).value = d.display[k]; }
@@ -1477,6 +1487,7 @@ function applyGate(raw, where) {
   const f = cur() ? cache.get(cur().id) : null, known = f ? new Set(f.names) : null;
   for (const k of CHANNELS) if (ch[k] && (!known || known.has(ch[k]))) state.ch[k] = ch[k];
   if (isFinite(raw.axis_log10_min)) state.lo = raw.axis_log10_min;
+  if (isFinite(raw.axis_full_top) && raw.axis_full_top > 0) state.axTop = raw.axis_full_top;
 
   if (state.scope === 'all') { // the whole run moves onto it, so it joins the picker by name
     let i = state.gates.findIndex(x => x.name === g.name);
@@ -1525,6 +1536,7 @@ function readGate(raw, i) {
   if (raw.axes) g.axes = raw.axes;
   if (raw.scales) g.scales = raw.scales;
   if (raw.axis_limits === 'auto' || raw.axis_limits === 'full') g.axRange = raw.axis_limits;
+  if (isFinite(raw.axis_full_top) && raw.axis_full_top > 0) g.axTop = raw.axis_full_top;
   g.channels = raw.channels || {};
   return g;
 }
@@ -1544,6 +1556,7 @@ function loadGates(text) {
   const ch = list[0].channels || {};
   for (const k of CHANNELS) if (ch[k] && (!names || names.has(ch[k]))) state.ch[k] = ch[k];
   if (isFinite(list[0].axis_log10_min)) state.lo = list[0].axis_log10_min;
+  if (isFinite(list[0].axis_full_top) && list[0].axis_full_top > 0) state.axTop = list[0].axis_full_top;
   state.samples.forEach(s => { s.override = null; if (s.gateIdx >= state.gates.length) s.gateIdx = 0; });
   for (const [x, i] of per) {
     const s = state.samples.find(y => y.specimen === x.specimen && y.sample === x.sample);
@@ -1954,6 +1967,7 @@ async function session() {
     const ch = s.gates[0].channels || {};
     for (const k of CHANNELS) if (ch[k]) state.ch[k] = ch[k];
     if (isFinite(s.gates[0].axis_log10_min)) state.lo = s.gates[0].axis_log10_min;
+    if (isFinite(s.gates[0].axis_full_top) && s.gates[0].axis_full_top > 0) state.axTop = s.gates[0].axis_full_top;
   }
   addSamples((s.samples || []).map(x => ({
     id: 's' + x.index, specimen: x.specimen, sample: x.sample, file: x.file,
@@ -2043,6 +2057,13 @@ function init() {
   }
   $('#lo').addEventListener('focus', () => commit('the log axis start'));
   $('#lo').addEventListener('input', () => { const v = parseFloat($('#lo').value); if (isFinite(v)) { state.lo = v; schedule(); } });
+  $('#axTop').addEventListener('focus', () => commit('the full range top'));
+  $('#axTop').addEventListener('input', () => {
+    const v = parseFloat($('#axTop').value); if (!isFinite(v) || v <= 0) return;
+    state.axTop = v;
+    const s = cur(), f = s && cache.get(s.id);
+    if (f) edit(g => { g.axTop = v; fitAxes(f, g); }); else schedule();
+  });
   $('#dot').addEventListener('input', () => { state.dot = parseFloat($('#dot').value); $('#dotO').textContent = state.dot.toFixed(1); schedule(); });
   $('#maxPts').addEventListener('input', () => { state.maxPts = parseInt($('#maxPts').value, 10); $('#maxPtsO').textContent = fmtSI(state.maxPts); schedule(); });
   $('#dens').addEventListener('change', () => { state.density = $('#dens').checked; schedule(); });
