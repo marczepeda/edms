@@ -63,6 +63,7 @@ kbd{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:3px;p
 .applybar label{display:flex;gap:7px;align-items:center;cursor:pointer;font-weight:600}
 .applybar span{color:var(--muted);font-weight:400;font-size:13px}
 .applybar .sp{margin-left:auto}
+.applybar select{width:auto;min-width:148px;font-weight:600;padding:4px 6px}
 .hier{margin:0 0 16px;border:1px solid var(--line);border-radius:6px;background:#fff;padding:6px 4px;max-width:900px}
 .hrow{display:grid;grid-template-columns:minmax(150px,1fr) 90px 100px 100px 120px;gap:10px;align-items:center;padding:4px 10px;font-size:13px;border-bottom:1px solid #E5EBEF}
 .hrow:last-child{border-bottom:none}
@@ -144,6 +145,11 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
       <button class="small ghost" id="resetOne">Drop this sample's own gate</button>
     </div>
     <div class="btns"><button class="small ghost" id="resetAll">Drop every sample's own gate</button></div>
+    <div class="btns">
+      <button class="small ghost" id="gCopy">Copy this gate</button>
+      <button class="small ghost" id="gPaste">Paste gate</button>
+    </div>
+    <p class="note" id="clipNote"></p>
     <div class="libline"></div>
     <div class="row"><label for="libSel">Library</label><select id="libSel"></select></div>
     <p class="note" id="libNote"></p>
@@ -153,11 +159,12 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
         <option value="normal">Clean wells</option>
         <option value="bubble">Bubble wells</option>
       </select></div>
-    <div class="row"><label for="libName">Save as</label><input type="text" id="libName" placeholder="This sample's gate, named"></div>
+    <div class="row"><label for="libName">Save as</label><input type="text" id="libName"></div>
     <div class="btns">
       <button class="small ghost" id="libUse">Use on this run</button>
       <button class="small ghost" id="libSave">Save this gate</button>
     </div>
+    <p class="note" id="libSaveNote"></p>
     <div class="btns"><button class="small ghost" id="libDel">Delete from library</button></div>
   </details>
 
@@ -273,7 +280,12 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
   </div>
   <div id="work" hidden>
     <div class="applybar">
-      <label><input type="checkbox" id="applyAll" checked> Apply edits to every sample</label>
+      <label for="scope">Edits apply to</label>
+      <select id="scope">
+        <option value="one">This sample only</option>
+        <option value="specimen">This specimen</option>
+        <option value="all" selected>Every sample</option>
+      </select>
       <span id="applyNote"></span>
       <span class="sp"></span>
       <span id="curNote"></span>
@@ -333,7 +345,8 @@ const CH_RE = {
 };
 
 const state = {
-  samples: [], cur: -1, gates: [], applyAll: true, served: false, out: '', run: '', mapping: '',
+  samples: [], cur: -1, gates: [], scope: 'all', clip: null,
+  served: false, out: '', run: '', mapping: '',
   library: {gates: [], default: [], mapping: '', dir: ''},
   ch: {}, lo: 1.5, axRange: 'auto', dot: 2, maxPts: 60000, density: true, bins: 120,
   msg: '', filter: '', stale: false, busy: null
@@ -433,6 +446,22 @@ function cur() { return state.samples[state.cur] || null; }
 function gateOf(s) { return s ? (s.override || state.gates[s.gateIdx] || state.gates[0]) : null; }
 function curGate() { return gateOf(cur()); }
 function sharing(s) { return s && !s.override ? state.samples.filter(o => !o.override && o.gateIdx === s.gateIdx) : (s ? [s] : []); }
+/** the samples the scope box is pointing at: this one, its specimen, or the whole run */
+function scopeTargets() {
+  const s = cur(); if (!s) return [];
+  if (state.scope === 'all') return state.samples.slice();
+  if (state.scope === 'specimen') return state.samples.filter(o => o.specimen === s.specimen);
+  return [s];
+}
+/** the gate objects those samples are actually drawn on, each once */
+function scopeGates(targets) {
+  const out = [];
+  for (const t of (targets || scopeTargets())) {
+    const g = gateOf(t);
+    if (g && !out.includes(g)) out.push(g);
+  }
+  return out;
+}
 
 async function load(s) {
   if (cache.has(s.id)) { const v = cache.get(s.id); cache.delete(s.id); cache.set(s.id, v); return v; }
@@ -890,16 +919,18 @@ function syncHistory() {
 }
 
 /* ---------------- editing a gate ---------------- */
-/** run fn on the gate object the edit should land on, honouring the apply-to-all box */
+/** run fn on every gate the scope box points at, each object once */
 function edit(fn) {
   const s = cur(); if (!s) return;
-  if (state.applyAll) {
-    if (s.override) { s.override = null; toast('This sample is back on the shared gate; the edit applies to every sample using it.'); }
-    fn(state.gates[s.gateIdx] || state.gates[0]);
-  } else {
-    if (!s.override) s.override = JSON.parse(JSON.stringify(gateOf(s)));
-    fn(s.override);
+  const targets = scopeTargets();
+  if (state.scope === 'one' || state.scope === 'specimen') {
+    // the scope is narrower than the run, so each sample in it takes a gate of its own first
+    for (const t of targets) if (!t.override) t.override = JSON.parse(JSON.stringify(gateOf(t)));
+  } else if (state.scope === 'all') {
+    // the whole run: a sample that had wandered off comes back to the gate it was given
+    for (const t of targets) t.override = null;
   }
+  for (const g of scopeGates(targets)) fn(g);
   markStale();
   schedule();
 }
@@ -1034,11 +1065,16 @@ function render() {
   s.stats = statsRow(s, f, r);
 
   $('#curNote').textContent = s.specimen + ' · ' + s.sample + ' · ' + fmtInt(f.n) + ' events';
-  const share = sharing(s);
-  $('#applyNote').textContent = s.override
-    ? 'This sample has its own gate; ticking the box puts it back on “' + (state.gates[s.gateIdx] || {}).name + '”.'
-    : (state.applyAll ? 'Edits change “' + g.name + '”, used by ' + share.length + ' sample(s).'
-                      : 'Edits give this sample a gate of its own; “' + g.name + '” stays as it is.');
+  const targets = scopeTargets(), hit = scopeGates(targets);
+  const names = hit.map(x => '“' + x.name + '”');
+  $('#applyNote').textContent = state.scope === 'one'
+    ? (s.override ? 'This sample is on a gate of its own; nothing else changes.'
+                  : 'The next edit gives this sample a gate of its own; ' + names[0] + ' stays as it is.')
+    : state.scope === 'specimen'
+      ? 'The next edit gives each of the ' + targets.length + ' samples in ' + s.specimen
+        + ' a gate of its own; the rest of the run stays as it is.'
+      : 'Edits change ' + (names.length > 1 ? names.length + ' gates (' + names.join(', ') + ')'
+                                            : names[0]) + ', across all ' + targets.length + ' samples.';
 
   // the hierarchy
   const c = r.count, hrow = (name, ev, pp, pt, bar) =>
@@ -1154,9 +1190,14 @@ function expRender() {
 function syncUI() {
   const s = cur(), g = curGate();
   libRender(); syncHistory(); axRender(); expRender();
-  $('#applyAll').checked = state.applyAll;
+  $('#scope').value = state.scope;
   $('#resetOne').disabled = !s || !s.override;
   $('#resetAll').disabled = !state.samples.some(x => x.override);
+  $('#gCopy').disabled = !curGate();
+  $('#gPaste').disabled = !state.clip || !s;
+  $('#clipNote').textContent = state.clip
+    ? 'Copied: ' + state.clip.from + '. Paste puts it on ' + scopeWord() + '.'
+    : 'Copy takes this sample\u2019s gate; paste puts it wherever the box above points.';
   const sel = $('#gateSel');
   sel.innerHTML = state.gates.map((x, i) => `<option value="${i}">${esc(x.name)}</option>`).join('');
   if (s) sel.value = String(s.gateIdx);
@@ -1405,8 +1446,19 @@ function libRender() {
   for (const id of ['#libSel', '#libRole', '#libUse', '#libDel'])
     $(id).disabled = !state.served || !list.length;
   $('#libSave').disabled = !state.served || !curGate();
-  const nm = $('#libName');
-  if (document.activeElement !== nm) nm.placeholder = (curGate() || {}).name || 'Name to save as';
+  const nm = $('#libName'), s = cur(), g = curGate();
+  // a name the box shows rather than hints at: a sample on its own gate is named for it,
+  // so saving never silently writes over the gate the run opened on
+  if (document.activeElement !== nm && !nm.dataset.typed) {
+    nm.value = !g ? '' : (s && s.override ? g.name + ' \u00b7 ' + s.sample : g.name);
+  }
+  const want = nm.value.trim(), clash = want && list.some(x => x.name === want);
+  $('#libSave').textContent = !want ? 'Save this gate'
+    : clash ? 'Overwrite \u201c' + want + '\u201d' : 'Save as \u201c' + want + '\u201d';
+  $('#libSaveNote').textContent = !state.served ? ''
+    : !want ? 'Type a name to save this gate under.'
+    : clash ? 'The library already holds \u201c' + want + '\u201d; saving replaces it.'
+            : 'Saves a new gate; nothing in the library changes.';
   const names = state.library.default || [];
   $('#libNote').textContent = !state.served
     ? 'The library lives on the machine edms runs on, so a saved page cannot reach it.'
@@ -1416,22 +1468,55 @@ function libRender() {
       ? `A slot is empty (${names.map(n => n === null ? 'no gate' : '\u201c' + n + '\u201d').join(' then ')}), so a run with no -g auto-fits every sample.`
       : `A run with no -g opens on ${names.map(n => '\u201c' + n + '\u201d').join(' then ')}.`;
 }
-/** put a library gate on this run: it joins the picker, and the current sample moves onto it */
+/** put a gate on the samples the scope box points at, wherever the gate came from */
+function applyGate(raw, where) {
+  const targets = scopeTargets();
+  if (!targets.length) return 0;
+  const g = readGate(raw, state.gates.length);
+  const ch = raw.channels || {};
+  const f = cur() ? cache.get(cur().id) : null, known = f ? new Set(f.names) : null;
+  for (const k of CHANNELS) if (ch[k] && (!known || known.has(ch[k]))) state.ch[k] = ch[k];
+  if (isFinite(raw.axis_log10_min)) state.lo = raw.axis_log10_min;
+
+  if (state.scope === 'all') { // the whole run moves onto it, so it joins the picker by name
+    let i = state.gates.findIndex(x => x.name === g.name);
+    if (i < 0) { state.gates.push(g); i = state.gates.length - 1; } else state.gates[i] = g;
+    targets.forEach(x => { x.gateIdx = i; x.override = null; });
+  } else { // narrower than the run: each sample takes its own copy & the picker is left alone
+    targets.forEach(x => { x.override = readGate(raw, 0); });
+  }
+  markStale(); syncUI(); schedule();
+  toast('“' + g.name + '” on ' + targets.length + ' sample(s)'
+        + (where ? ' (' + where + ').' : '.'));
+  return targets.length;
+}
 function libUse(name) {
   const pick = libGate(name);
   if (!pick) return;
-  commit('putting \u201c' + name + '\u201d on this run');
-  const g = readGate(pick.gate, state.gates.length);
-  let i = state.gates.findIndex(x => x.name === g.name);
-  if (i < 0) { state.gates.push(g); i = state.gates.length - 1; } else state.gates[i] = g;
-  const ch = pick.gate.channels || {};
-  const f = cur() ? cache.get(cur().id) : null, names = f ? new Set(f.names) : null;
-  for (const k of CHANNELS) if (ch[k] && (!names || names.has(ch[k]))) state.ch[k] = ch[k];
-  if (isFinite(pick.gate.axis_log10_min)) state.lo = pick.gate.axis_log10_min;
-  const targets = state.applyAll ? state.samples : [cur()].filter(Boolean);
-  targets.forEach(x => { x.gateIdx = i; x.override = null; });
-  markStale(); syncUI(); schedule();
-  toast('“' + g.name + '” on ' + targets.length + ' sample(s).');
+  commit('putting \u201c' + name + '\u201d on ' + scopeWord());
+  applyGate(Object.assign({}, pick.gate, {name: pick.name}), 'from the library');
+}
+/** copy & paste between samples: the gate travels whole, scales and axes with it */
+function copyGate() {
+  const s = cur(), g = curGate();
+  if (!g) return;
+  // a gate that this sample alone had carries its name, so a paste is not mistaken for the shared one
+  const name = s.override ? g.name + ' \u00b7 ' + s.sample : g.name;
+  state.clip = {gate: gateJson(g, {name}), from: s.specimen + ' \u00b7 ' + s.sample};
+  syncUI();
+  toast('Copied ' + s.sample + '\u2019s gate.');
+}
+function pasteGate() {
+  if (!state.clip) { toast('Nothing copied yet.'); return; }
+  commit('pasting ' + state.clip.from + '\u2019s gate onto ' + scopeWord());
+  applyGate(state.clip.gate, 'copied from ' + state.clip.from);
+}
+/** what the scope box is pointing at, said in words for an undo label or a toast */
+function scopeWord() {
+  const s = cur();
+  return state.scope === 'one' ? (s ? s.sample : 'this sample')
+       : state.scope === 'specimen' ? (s ? s.specimen : 'this specimen')
+       : 'every sample';
 }
 function readGate(raw, i) {
   const g = emptyGate(raw.name || 'Gate ' + (i + 1));
@@ -1446,6 +1531,11 @@ function readGate(raw, i) {
 function loadGates(text) {
   const raw = JSON.parse(text), list = Array.isArray(raw) ? raw : [raw];
   if (!list.length) throw new Error('That gates file is empty.');
+  if (state.scope !== 'all') { // the file is being read onto part of the run, so take 1 gate
+    const one = list.find(x => !(x.specimen && x.sample)) || list[0];
+    applyGate(one, 'from a file');
+    return;
+  }
   const shared = [], per = [];
   list.forEach((x, i) => (x.specimen && x.sample ? per : shared).push([x, i]));
   state.gates = (shared.length ? shared : [[list[0], 0]]).map(([x, i]) => readGate(x, i));
@@ -1896,7 +1986,7 @@ function init() {
     state.cur = state.samples.findIndex(s => s.id === tr.dataset.id); schedule();
   });
   $('#filter').addEventListener('input', () => { state.filter = $('#filter').value.trim(); renderTree(); });
-  $('#applyAll').addEventListener('change', () => { state.applyAll = $('#applyAll').checked; schedule(); });
+  $('#scope').addEventListener('change', () => { state.scope = $('#scope').value; syncUI(); schedule(); });
   $('#gateSel').addEventListener('change', () => {
     const s = cur(); if (!s) return;
     commit('putting ' + s.sample + ' on a different gate');
@@ -2067,15 +2157,23 @@ function init() {
   $('#libSave').addEventListener('click', async () => {
     const g = curGate();
     if (!g) return;
-    const name = ($('#libName').value || g.name || '').trim();
+    const name = $('#libName').value.trim();
     if (!name) { toast('Give the gate a name first.'); $('#libName').focus(); return; }
+    if (libGate(name) && !confirm('\u201c' + name + '\u201d is already in the library. '
+        + 'Replace it with this sample\u2019s gate?')) return;
     try {
       await libApi('library?name=' + encodeURIComponent(name),
                    {method: 'POST', headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify(gateJson(g, {name}), null, 1)});
-      $('#libSel').value = name; $('#libName').value = ''; libRender();
+      $('#libSel').value = name; $('#libName').dataset.typed = ''; libRender();
       toast('Saved \u201c' + name + '\u201d to ' + (state.library.dir || 'the library') + '.');
     } catch (e) { toast('Could not save: ' + e.message); }
+  });
+  $('#gCopy').addEventListener('click', copyGate);
+  $('#gPaste').addEventListener('click', pasteGate);
+  $('#libName').addEventListener('input', () => {
+    $('#libName').dataset.typed = $('#libName').value ? '1' : ''; // hands off once they type
+    libRender();
   });
   $('#libDel').addEventListener('click', async () => {
     const name = $('#libSel').value;

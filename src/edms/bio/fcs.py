@@ -1986,8 +1986,13 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
         page = handle.read()
 
     handler = _viewer_handler(state, list(manifest['Path']), page, os.path.abspath(out), show)
-    with socketserver.ThreadingTCPServer(('127.0.0.1', port), handler) as httpd:
-        httpd.daemon_threads = True
+    class Server(socketserver.ThreadingTCPServer):
+        # a named port is free again at once, so restarting the viewer on it does not have to
+        # wait out the socket's TIME_WAIT
+        allow_reuse_address = True
+        daemon_threads = True
+
+    with Server(('127.0.0.1', port), handler) as httpd:
         url = f'http://127.0.0.1:{httpd.server_address[1]}/'
         print(f'Gating viewer on {url} (Ctrl-C to stop)')
         if browser:

@@ -36,6 +36,7 @@ factored out of: a 2 facet column figure is 13 x 7 inches with no statistic pane
 import base64
 import json
 import os
+import http.server as server
 import socketserver
 import threading
 import urllib.error
@@ -1288,6 +1289,31 @@ def test_viewer_page_moves_and_stretches_a_whole_polygon():
     assert "commit((hit >= 0 ? 'stretching the ' : 'moving the ')" in page
 
 
+def test_viewer_page_scopes_an_edit_to_a_sample_a_specimen_or_the_run():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="scope"' in page and 'id="applyAll"' not in page # the old 2-way box is gone
+    for value in ('value="one"', 'value="specimen"', 'value="all"'):
+        assert value in page
+    assert page.count('function scopeTargets(') == 1
+    # a gate from the library, from a file or from another sample all land the same way
+    assert page.count('function applyGate(') == 1
+    assert page.count('applyGate(') == 4
+
+
+def test_viewer_page_copies_a_gate_from_one_sample_to_another():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="gCopy"' in page and 'id="gPaste"' in page
+    assert page.count('function copyGate(') == 1 and page.count('function pasteGate(') == 1
+
+
+def test_viewer_page_says_the_name_a_gate_will_be_saved_under():
+    page = open(fcs.viewer_html()).read()
+    # the box carries the name as a value, not a placeholder that a blank save would ignore
+    assert 'id="libName"' in page and 'id="libName" placeholder' not in page
+    assert "'Overwrite \\u201c'" in page and "'Save as \\u201c'" in page
+    assert 'is already in the library' in page # and it asks before replacing one
+
+
 def test_viewer_page_saves_a_session_and_the_gated_events():
     page = open(fcs.viewer_html()).read()
     assert 'id="dlSession"' in page and 'id="ldSession"' in page and 'id="dlFcs"' in page
@@ -1652,6 +1678,21 @@ def test_the_server_writes_and_reads_a_session(served, run):
     assert [x['name'] for x in listed] == [os.path.basename(body['path'])]
     back = json.loads(_get(url + '/session/' + os.path.basename(body['path']))[1])
     assert [x['path'] for x in back['samples']] == list(manifest['Path'])
+
+
+def test_the_viewer_can_rebind_a_named_port_at_once(run, monkeypatch):
+    seen = {}
+    def grab(state, paths, page, out, show):
+        seen['ok'] = True
+        raise SystemExit
+    monkeypatch.setattr(fcs, '_viewer_handler', grab)
+    # the first server is still holding the socket open when the second asks for it
+    first = socketserver.TCPServer(('127.0.0.1', 0), server.BaseHTTPRequestHandler)
+    port = first.server_address[1]
+    first.server_close()
+    with pytest.raises(SystemExit): # it binds rather than raising "address already in use"
+        fcs.viewer(pt=str(run), port=port, browser=False, show=False)
+    assert seen['ok']
 
 
 def test_the_gated_events_are_written_as_their_own_fcs_file(run, tmp_path):
