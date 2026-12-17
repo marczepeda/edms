@@ -1291,7 +1291,7 @@ def test_viewer_page_moves_and_stretches_a_whole_polygon():
 
 def test_viewer_page_draws_full_range_to_one_ceiling_but_not_the_clock():
     page = open(fcs.viewer_html()).read()
-    assert 'id="axTop"' in page and 'value="15000000"' in page
+    assert 'id="axTop"' in page and 'value="42000000"' in page
     # time is a clock, not a detector, so full range there is the length of the run
     assert "full && key === 'time'" in page
     assert 'hi = g.axTop || state.axTop; lo = 0;' in page

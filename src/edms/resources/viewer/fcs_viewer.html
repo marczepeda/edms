@@ -196,7 +196,7 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
     </div>
     <div class="btns"><button class="small ghost" id="axFit">Set axes from this sample</button></div>
     <div class="row"><label for="lo">Log axis start (10^)</label><input type="number" id="lo" step="0.1" value="1.5"></div>
-    <div class="row"><label for="axTop">Full range top</label><input type="number" id="axTop" step="1000000" min="1" value="15000000"></div>
+    <div class="row"><label for="axTop">Full range top</label><input type="number" id="axTop" step="1000000" min="1" value="42000000"></div>
     <div class="axrow"><span>Per plot</span><span class="axhead">x</span><span class="axhead">y</span><span class="axhead">limits</span></div>
     <div id="axScales"></div>
     <p class="note">Limits say how far each plot is drawn: where its events are, or 0 to the full
@@ -350,7 +350,7 @@ const state = {
   samples: [], cur: -1, gates: [], scope: 'all', clip: null,
   served: false, out: '', run: '', mapping: '',
   library: {gates: [], default: [], mapping: '', dir: ''},
-  ch: {}, lo: 1.5, axRange: 'auto', axTop: 15e6, dot: 2, maxPts: 60000, density: true, bins: 120,
+  ch: {}, lo: 1.5, axRange: 'auto', axTop: 42e6, dot: 2, maxPts: 60000, density: true, bins: 120,
   msg: '', filter: '', stale: false, busy: null
 };
 const cache = new Map(); // id -> parsed events, newest last
