@@ -33,8 +33,10 @@ The expected figure sizes are the hand-tuned sizes from the figures this functio
 factored out of: a 2 facet column figure is 13 x 7 inches with no statistic panel,
 19.5 x 7 with one and 26 x 7 with two.
 """
+import base64
 import json
 import os
+import http.server as server
 import socketserver
 import threading
 import urllib.error
@@ -708,6 +710,59 @@ def test_glitch_leaves_a_group_alone_when_its_scatter_does_not_vary():
     assert (out['Verdict'] == 'clean').all()
 
 
+def _vol_wells(n=20, vol=35000, **overrides):
+    """n ordinary wells at one volume, then {WellID: (scatter, events, volume)} rows."""
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({'WellID': [f'W{i:02d}' for i in range(n)],
+                       'FSC-A median': rng.normal(2.6e6, 3e4, n),
+                       'Events': rng.integers(9000, 11000, n), 'Volume': vol})
+    extra = pd.DataFrame([{'WellID': w, 'FSC-A median': sc, 'Events': ev, 'Volume': vl}
+                          for w, (sc, ev, vl) in overrides.items()])
+    return pd.concat([df, extra], ignore_index=True)
+
+
+def test_glitch_does_not_call_a_run_cut_short_an_emptied_well():
+    """200 of 35,000 units drawn at the group's own density: few events, no cells lost."""
+    out = fcs.fcs_glitch(_vol_wells(short=(5.6e6, 57, 200)), show=False).set_index('WellID')
+    assert out.loc['short', 'Verdict'] == 'clean'
+    assert out.loc['short', 'Events ratio'] < 0.01      # the raw count still says 'empty'
+    assert 0.9 < out.loc['short', 'Density ratio'] < 1.1  # the density says otherwise
+
+
+def test_glitch_still_flags_a_well_that_lost_its_cells_at_full_volume():
+    out = fcs.fcs_glitch(_vol_wells(glitched=(5.6e6, 30, 35000)), show=False).set_index('WellID')
+    assert out.loc['glitched', 'Verdict'] == 'glitch'
+    assert out.loc['glitched', 'Density ratio'] < 0.01
+
+
+def test_glitch_falls_back_to_raw_counts_when_no_volume_is_known():
+    """The older reading, kept for a table that never carried $VOL."""
+    short = _vol_wells(short=(5.6e6, 57, 200))
+    assert fcs.fcs_glitch(short.drop(columns='Volume'),
+                          show=False).set_index('WellID').loc['short', 'Verdict'] == 'glitch'
+    blank = short.assign(Volume=0)
+    assert fcs.fcs_glitch(blank, show=False).set_index('WellID').loc['short', 'Verdict'] == 'glitch'
+    assert fcs.fcs_glitch(blank, show=False)['Density ratio'].isna().all()
+
+
+def test_glitch_reads_density_off_each_group_separately():
+    """One specimen run at half the volume is not emptied against the other."""
+    small = _vol_wells(8, vol=5000).assign(Source='small')
+    small['Events'] = small['Events'] // 7                  # same density, less volume
+    big = _vol_wells(8, vol=35000, glitched=(5.6e6, 30, 35000)).assign(Source='big')
+    both = pd.concat([small, big], ignore_index=True)
+    out = fcs.fcs_glitch(both, group='Source', show=False)
+    assert (out[out['Source'] == 'small']['Verdict'] == 'clean').all()
+    assert out.set_index('WellID').loc['glitched', 'Verdict'] == 'glitch'
+
+
+def test_glitch_says_which_basis_it_judged_on(capsys):
+    fcs.fcs_glitch(_vol_wells(glitched=(5.6e6, 30, 35000)), show=True)
+    assert 'cells per unit volume' in capsys.readouterr().out
+    fcs.fcs_glitch(_wells(glitched=(5.6e6, 30)), show=True)
+    assert 'raw event counts' in capsys.readouterr().out
+
+
 def test_glitch_names_the_columns_it_cannot_find():
     with pytest.raises(ValueError, match="No 'FSC-A median' column"):
         fcs.fcs_glitch(pd.DataFrame({'Events': [1, 2]}), show=False)
@@ -1197,10 +1252,93 @@ def test_viewer_page_saves_the_whole_run_as_a_page():
     assert page.count('</script>') == 1
 
 
+def test_viewer_page_can_step_back_through_the_gate_edits():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="undo"' in page and 'id="redo"' in page
+    # a drag is 1 step, so the snapshot is taken as the pointer goes down, not on every move
+    assert page.count('function commit(') == 1 and page.count('commit(') > 10
+    # the keyboard shortcut leaves a number box's own undo alone
+    assert "tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'" in page
+
+
 def test_viewer_page_opens_a_gate_that_names_one_sample_on_that_sample():
     page = open(fcs.viewer_html()).read()
     assert page.count('g.specimen && g.sample ? per : shared') == 1   # straight from session.json
     assert page.count('x.specimen && x.sample ? per : shared') == 1   # and from a loaded file
+
+
+def test_viewer_page_lets_each_panel_choose_its_own_scale():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="axRange"' in page and 'id="axScales"' in page
+    # the limits are a panel's too, with one select at the top to set them all
+    assert page.count('function limitsOf(') == 1
+    assert "data-which=\"range\"" in page and "value=\"mixed\"" in page
+    # the gate, not the panel table, has the last word on the scale its edges run in
+    assert page.count('function scaleOf(') == 1
+    assert page.count('isLog(g, p,') >= 2
+    # so nothing between PANELS and the plotting reads the panel's flag straight
+    middle = page.split('function scaleOf(')[1].split('/* ---------------- plotting')[0]
+    assert 'p.xlog' not in middle and 'p.ylog' not in middle
+
+
+def test_viewer_page_moves_and_stretches_a_whole_polygon():
+    page = open(fcs.viewer_html()).read()
+    assert "type: 'move'" in page and "type: 'scale'" in page
+    assert page.count('function hitPoly') == 0 and 'const hitPoly' in page
+    # a whole-gate drag is 1 undo step, taken as the pointer goes down
+    assert "commit((hit >= 0 ? 'stretching the ' : 'moving the ')" in page
+
+
+def test_viewer_page_draws_full_range_to_one_ceiling_but_not_the_clock():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="axTop"' in page and 'value="42000000"' in page
+    # time is a clock, not a detector, so full range there is the length of the run
+    assert "full && key === 'time'" in page
+    assert 'hi = g.axTop || state.axTop; lo = 0;' in page
+    # the ceiling travels with a gate & with a saved session
+    assert page.count('axis_full_top') >= 5
+
+
+def test_viewer_page_scopes_an_edit_to_a_sample_a_specimen_or_the_run():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="scope"' in page and 'id="applyAll"' not in page # the old 2-way box is gone
+    for value in ('value="one"', 'value="specimen"', 'value="all"'):
+        assert value in page
+    assert page.count('function scopeTargets(') == 1
+    # a gate from the library, from a file or from another sample all land the same way
+    assert page.count('function applyGate(') == 1
+    assert page.count('applyGate(') == 4
+
+
+def test_viewer_page_sends_every_save_to_the_folder_the_box_names():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="saveDir"' in page and page.count('function saveDir(') == 1
+    assert "'&dir=' + encodeURIComponent(saveDir())" in page
+    # the plots go through the server too, rather than the browser's download folder
+    assert 'function dlCanvas' not in page and page.count('function saveCanvas(') == 1
+    assert page.count('saveCanvas(') == 5  # its own definition, plus every place a plot is written
+
+
+def test_viewer_page_copies_a_gate_from_one_sample_to_another():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="gCopy"' in page and 'id="gPaste"' in page
+    assert page.count('function copyGate(') == 1 and page.count('function pasteGate(') == 1
+
+
+def test_viewer_page_says_the_name_a_gate_will_be_saved_under():
+    page = open(fcs.viewer_html()).read()
+    # the box carries the name as a value, not a placeholder that a blank save would ignore
+    assert 'id="libName"' in page and 'id="libName" placeholder' not in page
+    assert "'Overwrite \\u201c'" in page and "'Save as \\u201c'" in page
+    assert 'is already in the library' in page # and it asks before replacing one
+
+
+def test_viewer_page_saves_a_session_and_the_gated_events():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="dlSession"' in page and 'id="ldSession"' in page and 'id="dlFcs"' in page
+    assert 'function sessionJson(' in page and 'function exportFcs(' in page
+    # the mask is 1 bit an event, so the file on disk holds what the plot showed
+    assert 'function packMask(' in page
 
 
 @pytest.fixture
@@ -1275,3 +1413,384 @@ def test_server_refuses_a_gates_file_that_is_not_json(served):
         _post(url + '/gates?name=bad.json', b'not json at all')
     assert err.value.code == 400
     assert not (out / 'bad.json').exists()
+
+
+# --------------------------------------------------------------------------- #
+# the gate library: gate_add(), gate_rm(), gate_default(), gate_role(),
+# gate_load() & library_json()
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    """a gate library of its own, so a test never reads or writes the real one."""
+    monkeypatch.setattr(fcs.config, 'CONFIG_FILE', str(tmp_path / 'cfg' / '.config.json'))
+    os.makedirs(tmp_path / 'cfg', exist_ok=True)
+    return tmp_path
+
+
+def _lib_gate(tmp_path, name, **extra):
+    path = tmp_path / f'{name}.json'
+    path.write_text(json.dumps(dict({'name': name, 'P1': {'pts': [[0, 0]]}}, **extra)))
+    return str(path)
+
+
+def test_library_starts_empty_and_a_run_with_no_default_auto_fits(library):
+    assert fcs.gate_list(show=False).empty
+    assert fcs.gate_default(show=False) == ([], 'normal_bubble')
+    assert fcs.gate_load(show=False) == []
+
+
+def test_a_gate_added_keeps_its_name_and_comes_back_out(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), show=False)
+    assert list(fcs.gate_list(show=False)['Name']) == ['normal']
+    assert os.path.isfile(fcs.gate_path('normal'))
+    assert [g['name'] for g in fcs.gate_load(['normal'])] == ['normal']
+
+
+def test_a_gate_can_be_renamed_on_the_way_in(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), name='clean wells', show=False)
+    assert list(fcs.gate_list(show=False)['Name']) == ['clean wells']
+
+
+def test_a_sample_s_own_gate_is_kept_as_a_plain_gate(library):
+    path = _lib_gate(library, 'one off', specimen='Plate 1', sample='A1')
+    fcs.gate_add(path, show=False)
+    with open(fcs.gate_path('one off')) as handle:
+        stored = json.load(handle)
+    assert 'specimen' not in stored and 'sample' not in stored
+
+
+def test_a_file_of_several_gates_contributes_every_one(library):
+    path = library / 'pair.json'
+    path.write_text(json.dumps([{'name': 'normal'}, {'name': 'bubble'}]))
+    fcs.gate_add(str(path), show=False)
+    assert sorted(fcs.gate_list(show=False)['Name']) == ['bubble', 'normal']
+    with pytest.raises(ValueError, match='keep their own names'):
+        fcs.gate_add(str(path), name='both', show=False)
+
+
+def test_the_role_a_gate_holds_is_the_slot_it_sits_in(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    fcs.gate_add(_lib_gate(library, 'bubble'), role='bubble', show=False)
+    roles = dict(zip(fcs.gate_list(show=False)['Name'], fcs.gate_list(show=False)['Role']))
+    assert roles == {'normal': 'normal', 'bubble': 'bubble'}
+    assert fcs.gate_default(show=False) == (['normal', 'bubble'], 'normal_bubble')
+    assert [g['name'] for g in fcs.gate_load()] == ['normal', 'bubble']
+
+
+def test_a_bubble_role_does_not_slide_into_the_empty_clean_slot(library):
+    fcs.gate_add(_lib_gate(library, 'bubble'), role='bubble', show=False)
+    names, _ = fcs.gate_default(show=False)
+    assert names == [None, 'bubble']
+    assert dict(zip(fcs.gate_list(show=False)['Name'],
+                    fcs.gate_list(show=False)['Role']))['bubble'] == 'bubble'
+    with pytest.raises(ValueError, match='no gate for the clean wells'):
+        fcs.gate_load()
+
+
+def test_removing_the_clean_gate_leaves_the_bubble_gate_where_it_was(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    fcs.gate_add(_lib_gate(library, 'bubble'), role='bubble', show=False)
+    fcs.gate_rm('normal', show=False)
+    names, _ = fcs.gate_default(show=False)
+    assert names == [None, 'bubble']          # a hole, not a promotion
+    assert dict(zip(fcs.gate_list(show=False)['Name'],
+                    fcs.gate_list(show=False)['Role'])) == {'bubble': 'bubble'}
+
+
+def test_removing_the_last_gate_of_the_default_shortens_it(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    fcs.gate_add(_lib_gate(library, 'bubble'), role='bubble', show=False)
+    fcs.gate_rm('bubble', show=False)
+    assert fcs.gate_default(show=False)[0] == ['normal']
+
+
+def test_a_role_moves_a_gate_rather_than_listing_it_twice(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    fcs.gate_role('normal', 'bubble', show=False)
+    assert fcs.gate_default(show=False)[0] == [None, 'normal']
+    fcs.gate_role('normal', None, show=False)
+    assert fcs.gate_default(show=False)[0] == []
+
+
+def test_the_default_refuses_a_gate_the_library_does_not_hold(library):
+    with pytest.raises(ValueError, match='No gate named'):
+        fcs.gate_default(['nothing'], show=False)
+    with pytest.raises(ValueError, match='Unknown role'):
+        fcs.gate_role('nothing', 'sideways', show=False)
+    with pytest.raises(FileNotFoundError):
+        fcs.gate_rm('nothing', show=False)
+
+
+def test_the_mapping_is_remembered_beside_the_default(library):
+    fcs.gate_add(_lib_gate(library, 'a'), show=False)
+    fcs.gate_default(['a'], mapping='per_specimen', show=False)
+    assert fcs.gate_default(show=False) == (['a'], 'per_specimen')
+    with pytest.raises(ValueError, match='Unknown gate mapping'):
+        fcs.gate_default(mapping='per_plate', show=False)
+
+
+def test_library_json_sends_every_gate_whole_with_its_role(library):
+    fcs.gate_add(_lib_gate(library, 'normal'), role='normal', show=False)
+    out = fcs.library_json()
+    assert out['default'] == ['normal'] and out['mapping'] == 'normal_bubble'
+    assert out['dir'] == fcs.gate_dir()
+    assert out['gates'][0]['name'] == 'normal'
+    assert out['gates'][0]['role'] == 'normal'
+    assert out['gates'][0]['gate']['P1']['pts'] == [[0, 0]]
+
+
+def _request(url, method, body=None, kind='application/json'):
+    request = urllib.request.Request(url, data=body, method=method,
+                                     headers={'Content-Type': kind} if body else {})
+    with urllib.request.urlopen(request) as res:
+        return res.status, json.loads(res.read())
+
+
+@pytest.fixture
+def served_library(served, library):
+    """the viewer's server with a gate library of its own behind it."""
+    return served
+
+
+def test_server_reads_the_library_back_out(served_library):
+    url, _, _ = served_library
+    assert json.loads(_get(url + '/library.json')[1])['gates'] == []
+    fcs.gate_add({'name': 'normal', 'P1': {'pts': [[0, 0]]}}, role='normal', show=False)
+    out = json.loads(_get(url + '/library.json')[1]) # read again, not cached from startup
+    assert [g['name'] for g in out['gates']] == ['normal']
+    assert out['default'] == ['normal']
+
+
+def test_server_saves_a_gate_the_page_drew_into_the_library(served_library):
+    url, _, _ = served_library
+    status, body = _request(url + '/library?name=' + urllib.parse.quote('drawn by hand'),
+                            'POST', json.dumps({'name': 'ignored', 'P1': {'pts': [[1, 2]]}}).encode())
+    assert status == 200
+    assert [g['name'] for g in body['gates']] == ['drawn by hand']
+    assert fcs.gate_load(['drawn by hand'])[0]['P1']['pts'] == [[1, 2]]
+
+
+def test_server_sets_and_clears_a_role_without_the_rest_of_the_library(served_library):
+    url, _, _ = served_library
+    fcs.gate_add({'name': 'normal'}, show=False)
+    fcs.gate_add({'name': 'bubble'}, show=False)
+    _request(url + '/library/role?name=bubble&role=bubble', 'POST')
+    _, body = _request(url + '/library/role?name=normal&role=normal', 'POST')
+    assert body['default'] == ['normal', 'bubble']
+    _, body = _request(url + '/library/role?name=normal&role=', 'POST')
+    assert body['default'] == [None, 'bubble']
+
+
+def test_server_deletes_a_gate_and_answers_with_what_is_left(served_library):
+    url, _, _ = served_library
+    fcs.gate_add({'name': 'normal'}, role='normal', show=False)
+    fcs.gate_add({'name': 'spare'}, show=False)
+    status, body = _request(url + '/library?name=spare', 'DELETE')
+    assert status == 200 and [g['name'] for g in body['gates']] == ['normal']
+    assert not os.path.isfile(fcs.gate_path('spare'))
+
+
+def test_server_refuses_library_calls_it_cannot_make_sense_of(served_library):
+    url, _, _ = served_library
+    for call in [(url + '/library?name=x', 'POST', b'not json at all'),
+                 (url + '/library?name=x', 'POST', b'"a string, not a gate"'),
+                 (url + '/library/role?name=missing&role=sideways', 'POST', None),
+                 (url + '/library?name=missing', 'DELETE', None)]:
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _request(call[0], call[1], call[2])
+        assert err.value.code == 400
+    assert fcs.gate_list(show=False).empty
+
+
+# --------------------------------------------------------------------------- #
+# a saved session, and the gated events written back out
+# --------------------------------------------------------------------------- #
+def _session(run, out):
+    """what the page sends the server when its Save session button is pressed."""
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    return {'run': os.path.basename(str(run)), 'mapping': 'per_specimen', 'out': str(out),
+            'channels': {'fsc_a': 'FSC-A', 'b530': 'B530-A'}, 'axis_log10_min': 1.5,
+            'axis_limits': 'full',
+            'gates': [{'name': 'normal', 'P1': {'pts': [[1, 2], [3, 4], [5, 2]]}}],
+            'samples': [{'index': i, 'specimen': row['Specimen'], 'sample': row['Sample'],
+                         'file': row['File'], 'gate': 0, 'verdict': 'clean', 'override': None}
+                        for i, (_, row) in enumerate(manifest.iterrows())]}
+
+
+def test_a_session_points_at_the_files_instead_of_copying_them(run, tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    path = fcs.session_write(_session(run, out), list(manifest['Path']), str(run))
+    assert os.path.dirname(path) == fcs.session_dir(str(run))
+    assert path.endswith(fcs.SESSION_EXT)
+    raw = json.loads(open(path).read())
+    # every path is written relative to the .fcsv, so the run folder can be moved whole
+    assert raw['samples'][0]['path'] == os.path.join('..', 'Plate 1', 'Sample1.fcs')
+    assert 'index' not in raw['samples'][0]
+    assert raw['out'] == os.path.join('..', 'out')
+    # the events stay in the FCS files, so what a session costs follows the sample count,
+    # not how long the run was: a few hundred bytes a sample whatever the files hold
+    assert os.path.getsize(path) < 1024 * len(manifest)
+    assert 'FCS3.1' not in open(path).read()
+
+
+def test_a_session_read_back_resolves_every_path(run, tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    fcs.session_write(_session(run, out), list(manifest['Path']), str(run))
+    back = fcs.session_read(str(run), show=False) # a folder takes its newest session
+    assert [x['path'] for x in back['samples']] == list(manifest['Path'])
+    assert back['out'] == str(out)
+    assert back['axis_limits'] == 'full'
+
+
+def test_a_session_drops_a_sample_whose_file_has_moved_away(run, tmp_path, capsys):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    path = fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run))
+    os.remove(manifest['Path'].iloc[0])
+    back = fcs.session_read(path, show=True)
+    assert len(back['samples']) == len(manifest) - 1
+    assert 'Sample1' in capsys.readouterr().out
+
+
+def test_sessions_are_listed_newest_first_by_their_own_names(run, tmp_path):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    for name in ('260101_000000', '261231_235959', '260615_120000'):
+        fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run), name=name)
+    found = [os.path.basename(f) for f in fcs.session_list(str(run), show=False)]
+    assert found == ['261231_235959.fcsv', '260615_120000.fcsv', '260101_000000.fcsv']
+    assert fcs.session_read(str(run), show=False)['file'].endswith('261231_235959.fcsv')
+
+
+def test_the_viewer_opens_on_a_saved_session_instead_of_reading_the_run_again(run, tmp_path,
+                                                                             monkeypatch):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    saved = _session(run, tmp_path)
+    saved['samples'][2]['override'] = {'name': 'its own', 'P1': {'pts': [[9, 9]]}}
+    saved['samples'][2]['gate'] = 0
+    path = fcs.session_write(saved, list(manifest['Path']), str(run))
+
+    seen = {}
+    def stop(state, paths, page, out, show):
+        seen.update(state=state, paths=paths, out=out)
+        raise SystemExit
+    monkeypatch.setattr(fcs, '_viewer_handler', stop)
+    monkeypatch.setattr(fcs, 'fcs_glitch', lambda *a, **k: pytest.fail('a saved session already knows'))
+    with pytest.raises(SystemExit):
+        fcs.viewer(pt=path, browser=False, show=False)
+    assert seen['state']['opened'] == os.path.basename(path)
+    assert seen['paths'] == list(manifest['Path'])
+    assert seen['out'] == str(tmp_path)
+    # the sample that was gated on its own carries its gate along, named for that sample
+    own = [g for g in seen['state']['gates'] if g.get('sample')]
+    assert len(own) == 1 and own[0]['specimen'] == 'Plate 1'
+
+
+def test_the_save_routes_write_where_the_page_asks(served, tmp_path):
+    url, out, _ = served
+    where = tmp_path / 'elsewhere'
+    for route, name, body, kind in (
+            ('/gates', 'g.json', b'{"name": "x"}', 'application/json'),
+            ('/results', 'r.csv', b'Sample,Events\n', 'text/csv'),
+            ('/results', 'plot.png', b'\x89PNG\r\n\x1a\n', 'image/png')):
+        status, got = _request(url + route + '?name=' + name + '&dir=' +
+                               urllib.parse.quote(str(where)), 'POST', body, kind)
+        assert status == 200
+        assert got['path'] == str(where / name)   # the folder is made on the way
+        assert open(got['path'], 'rb').read() == body
+    assert not (out / 'g.json').exists()          # and the out folder is left alone
+
+
+def test_a_save_folder_whose_parent_is_missing_is_refused(served, tmp_path):
+    url, _, _ = served
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _request(url + '/results?name=r.csv&dir=' +
+                 urllib.parse.quote(str(tmp_path / 'no' / 'such' / 'place')), 'POST', b'x', 'text/csv')
+    assert e.value.code == 400
+
+
+def test_a_save_with_no_folder_still_lands_in_the_out_folder(served):
+    url, out, _ = served
+    status, got = _request(url + '/results?name=r.csv&dir=', 'POST', b'x', 'text/csv')
+    assert status == 200 and got['path'] == str(out / 'r.csv')
+
+
+def test_the_server_writes_and_reads_a_session(served, run):
+    url, tmp_path, manifest = served
+    status, body = _request(url + '/session', 'POST',
+                            json.dumps(_session(run, tmp_path)).encode())
+    assert status == 200 and os.path.isfile(body['path'])
+    listed = json.loads(_get(url + '/sessions.json')[1])
+    assert [x['name'] for x in listed] == [os.path.basename(body['path'])]
+    back = json.loads(_get(url + '/session/' + os.path.basename(body['path']))[1])
+    assert [x['path'] for x in back['samples']] == list(manifest['Path'])
+
+
+def test_the_viewer_can_rebind_a_named_port_at_once(run, monkeypatch):
+    seen = {}
+    def grab(state, paths, page, out, show):
+        seen['ok'] = True
+        raise SystemExit
+    monkeypatch.setattr(fcs, '_viewer_handler', grab)
+    # the first server is still holding the socket open when the second asks for it
+    first = socketserver.TCPServer(('127.0.0.1', 0), server.BaseHTTPRequestHandler)
+    port = first.server_address[1]
+    first.server_close()
+    with pytest.raises(SystemExit): # it binds rather than raising "address already in use"
+        fcs.viewer(pt=str(run), port=port, browser=False, show=False)
+    assert seen['ok']
+
+
+def test_the_gated_events_are_written_as_their_own_fcs_file(run, tmp_path):
+    source = str(run / 'Plate 1' / 'Sample1.fcs')
+    events = fcs.fcs_read(source)
+    keep = np.zeros(len(events), bool)
+    keep[::3] = True
+    out = str(tmp_path / 'gated' / 'Plate 1' / 'Sample1.fcs')
+    assert fcs.fcs_subset(source, keep, out) == int(keep.sum())
+    back = fcs.fcs_read(out)
+    assert len(back) == int(keep.sum())
+    assert list(back.columns) == list(events.columns)
+    assert np.allclose(back.to_numpy(), events[keep].to_numpy(), rtol=1e-5)
+    # the run keywords travel, so a gated file still says how much was drawn
+    assert back.attrs['keywords']['$SRC'] == 'Plate 1'
+    assert back.attrs['keywords']['$TOT'] == str(int(keep.sum())) # but not the stale counts
+
+
+def test_a_gate_that_kept_nothing_is_refused_rather_than_written(run, tmp_path):
+    source = str(run / 'Plate 1' / 'Sample1.fcs')
+    with pytest.raises(ValueError, match='kept no events'):
+        fcs.fcs_subset(source, np.zeros(120, bool), str(tmp_path / 'empty.fcs'))
+
+
+def test_the_server_lays_the_gated_files_out_the_way_the_run_is(served, run):
+    url, tmp_path, manifest = served
+    paths = list(manifest['Path'])
+    samples = []
+    for i in (0, len(paths) - 1): # 1 well from each specimen
+        n = len(fcs.fcs_read(paths[i]))
+        mask = bytearray((n + 7) // 8)
+        for ev in range(0, n, 2):
+            mask[ev >> 3] |= 1 << (ev & 7)
+        samples.append({'index': i, 'specimen': manifest['Specimen'].iloc[i],
+                        'sample': manifest['Sample'].iloc[i], 'n': n,
+                        'mask': base64.b64encode(bytes(mask)).decode()})
+    status, body = _request(url + '/export', 'POST', json.dumps(
+        {'dir': str(tmp_path / 'gated'), 'population': 'P3', 'samples': samples}).encode())
+    assert status == 200
+    assert len(body['files']) == 2 and body['events'] == sum(
+        (s['n'] + 1) // 2 for s in samples)
+    assert os.path.basename(os.path.dirname(body['files'][0])) == 'Plate_1'
+    assert os.path.basename(body['files'][0]) == 'Sample1.fcs'
+    assert os.path.dirname(os.path.dirname(body['files'][0])) == str(tmp_path / 'gated' /
+                                                                     os.path.basename(body['dir']))
+
+
+def test_the_export_refuses_a_folder_whose_parent_is_not_there(served):
+    url, tmp_path, _ = served
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _request(url + '/export', 'POST', json.dumps(
+            {'dir': str(tmp_path / 'no' / 'such' / 'place'), 'samples': []}).encode())
+    assert e.value.code == 400
