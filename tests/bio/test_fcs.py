@@ -1310,6 +1310,15 @@ def test_viewer_page_scopes_an_edit_to_a_sample_a_specimen_or_the_run():
     assert page.count('applyGate(') == 4
 
 
+def test_viewer_page_sends_every_save_to_the_folder_the_box_names():
+    page = open(fcs.viewer_html()).read()
+    assert 'id="saveDir"' in page and page.count('function saveDir(') == 1
+    assert "'&dir=' + encodeURIComponent(saveDir())" in page
+    # the plots go through the server too, rather than the browser's download folder
+    assert 'function dlCanvas' not in page and page.count('function saveCanvas(') == 1
+    assert page.count('saveCanvas(') == 5  # its own definition, plus every place a plot is written
+
+
 def test_viewer_page_copies_a_gate_from_one_sample_to_another():
     page = open(fcs.viewer_html()).read()
     assert 'id="gCopy"' in page and 'id="gPaste"' in page
@@ -1677,6 +1686,35 @@ def test_the_viewer_opens_on_a_saved_session_instead_of_reading_the_run_again(ru
     # the sample that was gated on its own carries its gate along, named for that sample
     own = [g for g in seen['state']['gates'] if g.get('sample')]
     assert len(own) == 1 and own[0]['specimen'] == 'Plate 1'
+
+
+def test_the_save_routes_write_where_the_page_asks(served, tmp_path):
+    url, out, _ = served
+    where = tmp_path / 'elsewhere'
+    for route, name, body, kind in (
+            ('/gates', 'g.json', b'{"name": "x"}', 'application/json'),
+            ('/results', 'r.csv', b'Sample,Events\n', 'text/csv'),
+            ('/results', 'plot.png', b'\x89PNG\r\n\x1a\n', 'image/png')):
+        status, got = _request(url + route + '?name=' + name + '&dir=' +
+                               urllib.parse.quote(str(where)), 'POST', body, kind)
+        assert status == 200
+        assert got['path'] == str(where / name)   # the folder is made on the way
+        assert open(got['path'], 'rb').read() == body
+    assert not (out / 'g.json').exists()          # and the out folder is left alone
+
+
+def test_a_save_folder_whose_parent_is_missing_is_refused(served, tmp_path):
+    url, _, _ = served
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _request(url + '/results?name=r.csv&dir=' +
+                 urllib.parse.quote(str(tmp_path / 'no' / 'such' / 'place')), 'POST', b'x', 'text/csv')
+    assert e.value.code == 400
+
+
+def test_a_save_with_no_folder_still_lands_in_the_out_folder(served):
+    url, out, _ = served
+    status, got = _request(url + '/results?name=r.csv&dir=', 'POST', b'x', 'text/csv')
+    assert status == 200 and got['path'] == str(out / 'r.csv')
 
 
 def test_the_server_writes_and_reads_a_session(served, run):

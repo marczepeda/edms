@@ -213,6 +213,8 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
   </details>
 
   <details open id="secExp"><summary>Save</summary>
+    <div class="row"><label for="saveDir">Save into</label><input type="text" id="saveDir"></div>
+    <p class="note" id="saveNote">Saved gates reload with <code>edms fcs viewer -g</code>.</p>
     <div class="btns">
       <button id="dlGates">Save gates (JSON)</button>
       <button id="dlCsv" class="ghost">Save results (CSV)</button>
@@ -244,7 +246,6 @@ th{font-weight:600;color:var(--muted);background:var(--rail);position:sticky;top
         <option value="jpg">JPEG, smaller file</option>
       </select></div>
     <p class="note" id="rptNote"></p>
-    <p class="note" id="saveNote">Saved gates reload with <code>edms fcs viewer -g</code>.</p>
 
     <div class="libline"></div>
     <div class="btns">
@@ -1566,16 +1567,21 @@ function loadGates(text) {
 }
 /** a file name the run owns, so saving two runs into one folder does not collide */
 function runFile(name) { return state.run ? state.run + '_' + name : name; }
+/** where the Save buttons write: the box, else the folder the viewer was started with */
+function saveDir() { return ($('#saveDir') ? $('#saveDir').value : '').trim(); }
 async function save(kind, name, body, type) {
   if (state.served) {
     try {
-      const res = await fetch(kind + '?name=' + encodeURIComponent(name), {method: 'POST', headers: {'Content-Type': type}, body});
+      const res = await fetch(kind + '?name=' + encodeURIComponent(name)
+                              + '&dir=' + encodeURIComponent(saveDir()),
+                              {method: 'POST', headers: {'Content-Type': type}, body});
       if (!res.ok) throw new Error(await res.text());
       toast('Saved to ' + (await res.json()).path);
-      return;
+      return true;
     } catch (e) { toast('Could not save on the server (' + e.message + '); downloading instead.'); }
   }
   download(name, body, type);
+  return false;
 }
 function resultsCsv() {
   const rows = state.samples.map(s => s.stats).filter(Boolean);
@@ -1607,12 +1613,15 @@ function panelCanvases(f, g, r, d) {
   }
   return out;
 }
-function dlCanvas(canvas, name) {
-  canvas.toBlob(b => {
+/** a plot written where the Save box points, or downloaded when no server is behind the page */
+function saveCanvas(canvas, name) {
+  return new Promise(done => canvas.toBlob(async b => {
+    if (state.served) { await save('results', name, b, 'image/png'); done(); return; }
     const a = document.createElement('a'); a.href = URL.createObjectURL(b);
     a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  }, 'image/png');
+    done();
+  }, 'image/png'));
 }
 /** the panels of whichever sample is open, drawn fresh at the export resolution */
 function curPanels() {
@@ -1636,14 +1645,14 @@ function exportPng() {
   c.font = '600 ' + Math.round(15 * d) + 'px "Avenir Next","Segoe UI",Arial,sans-serif';
   c.fillText(s.specimen + ' \u00b7 ' + s.sample, Math.round(10 * d), head / 2);
   ps.forEach((p, i) => c.drawImage(p.canvas, (i % cols) * w, head + Math.floor(i / cols) * h));
-  dlCanvas(out, stem(s) + '_gating.png');
+  saveCanvas(out, stem(s) + '_gating.png');
   toast('One sheet, ' + out.width + '\u00d7' + out.height + ' px.');
 }
 /** the current sample's panels, one PNG each */
-function exportPanels() {
+async function exportPanels() {
   const got = curPanels(); if (!got) return;
   const {s, ps, d} = got;
-  ps.forEach((p, i) => setTimeout(() => dlCanvas(p.canvas, stem(s) + '_' + p.key + '.png'), i * 250));
+  for (const p of ps) await saveCanvas(p.canvas, stem(s) + '_' + p.key + '.png');
   toast(ps.length + ' plots, each ' + resNote(d) + '.');
 }
 
@@ -1955,7 +1964,8 @@ async function session() {
   state.mapping = s.mapping || '';
   if (s.library) state.library = s.library;
   $('#srcNote').textContent = 'Served by edms; the files stay on this machine.';
-  $('#saveNote').textContent = 'Save writes into ' + (s.out || 'the working directory') + '.'
+  $('#saveDir').value = s.out || '';
+  $('#saveNote').textContent = 'Gates, results, plots and the page all go here.'
     + (s.opened ? ' Opened on ' + s.opened + '.' : '');
   $('#expNote').textContent = 'A folder named for the moment you press it, holding a folder per '
     + 'specimen, each sample keeping its file name.';
@@ -2113,7 +2123,7 @@ function init() {
     const g = gateOf(s), spec = buildPanel(PANELS.find(p => p.key === key), f, g, gateSample(f, g));
     if (spec.missing) { toast(spec.missing); return; }
     const c = document.createElement('canvas'); drawPlot(c, spec, res());
-    dlCanvas(c, stem(s) + '_' + key + '.png');
+    saveCanvas(c, stem(s) + '_' + key + '.png');
     toast('Saved ' + resNote(res()) + '.');
   });
   $('#zX').addEventListener('click', closeZoom);
@@ -2121,7 +2131,7 @@ function init() {
   $('#z100').addEventListener('click', () => setZoom(1));
   $('#zIn').addEventListener('click', () => setZoom(zoom.scale * 1.5));
   $('#zOut').addEventListener('click', () => setZoom(zoom.scale / 1.5));
-  $('#zPng').addEventListener('click', () => { const s = cur(); if (s && zoom.key) dlCanvas($('#zc'), stem(s) + '_' + zoom.key + '.png'); });
+  $('#zPng').addEventListener('click', () => { const s = cur(); if (s && zoom.key) saveCanvas($('#zc'), stem(s) + '_' + zoom.key + '.png'); });
   $('#zoom').addEventListener('click', e => { if (e.target === $('#zoom')) closeZoom(); });
   $('#zw').addEventListener('wheel', e => {
     if (!e.ctrlKey && !e.metaKey) return;

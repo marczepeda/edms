@@ -1681,6 +1681,26 @@ def viewer_html() -> str:
     with resources.as_file(path) as real:
         return str(real)
 
+def _viewer_dir(asked: str, out: str) -> str:
+    '''
+    _viewer_dir(): the folder the page asked to write into, made if its parent is there
+
+    Parameters:
+    asked (str): the folder the page named, or '' / None for the viewer's own out folder
+    out (str): the viewer's out folder, the fallback
+
+    Dependencies: os
+
+    Note: a folder is made inside one that already exists, the way a Save As does, but a path
+          whose parent is missing is refused rather than built out of a typo.
+    '''
+    root = os.path.abspath(os.path.expanduser((asked or '').strip() or out))
+    if not os.path.isdir(root):
+        if not os.path.isdir(os.path.dirname(root)):
+            raise ValueError(f'{root!r} is not a folder on this machine, and nor is what holds it')
+        os.makedirs(root, exist_ok=True)
+    return root
+
 def _viewer_export(spec: dict, paths: list, out: str) -> dict:
     '''
     _viewer_export(): write the events a page's gate kept as a folder of FCS files
@@ -1699,11 +1719,7 @@ def _viewer_export(spec: dict, paths: list, out: str) -> dict:
           the events the plot showed. The layout mirrors the run: a folder per specimen,
           each sample keeping its own file name.
     '''
-    root = os.path.abspath(os.path.expanduser(spec.get('dir') or out))
-    if not os.path.isdir(root): # make the folder asked for, but only inside one that is there
-        if not os.path.isdir(os.path.dirname(root)):
-            raise ValueError(f'{root!r} is not a folder on this machine, and nor is what holds it')
-        os.makedirs(root, exist_ok=True)
+    root = _viewer_dir(spec.get('dir'), out)
     stamp = datetime.datetime.now().strftime('%y%m%d_%H%M%S')
     folder = os.path.join(root, stamp)
     files, skipped, total = [], [], 0
@@ -1852,10 +1868,13 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
             if route not in ('/gates', '/results'):
                 return self._send(404, b'not found', 'text/plain')
             body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
-            name = os.path.basename(urllib.parse.parse_qs(
-                urllib.parse.urlparse(self.path).query).get('name', [''])[0])
+            query = self._query()
+            name = os.path.basename(query.get('name', ''))
             name = name or ('gates.json' if route == '/gates' else 'gating_results.csv')
-            path = os.path.join(out, name)
+            try: # the page may name a folder of its own; the out folder is the fallback
+                path = os.path.join(_viewer_dir(query.get('dir'), out), name)
+            except (OSError, ValueError) as e:
+                return self._send(400, str(e).encode(), 'text/plain')
             if route == '/gates': # refuse anything that is not the gate file it claims to be
                 try:
                     json.loads(body.decode())
