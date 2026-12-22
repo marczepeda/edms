@@ -1754,7 +1754,12 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
     page (bytes): the viewer page
     out (str): directory the page's Save buttons write into
     show (bool): print a line per request
+
+    Note: paths grows when a saved session names a file the run was not started on, so the
+          page can open that session's samples without restarting the viewer.
     '''
+    grow = threading.Lock() # 2 tabs opening sessions at once must not race over paths
+
     class Handler(server.BaseHTTPRequestHandler):
 
         def _send(self, code: int, body: bytes, kind: str):
@@ -1785,10 +1790,20 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
                 if not hit:
                     return self._send(404, b'no such session', 'text/plain')
                 try:
-                    return self._send(200, json.dumps(session_read(hit, show=False)).encode(),
-                                      'application/json')
+                    data = session_read(hit, show=False)
                 except (OSError, ValueError) as e:
                     return self._send(400, str(e).encode(), 'text/plain')
+                with grow: # a file the run never held is served too, so the page can open it
+                    for item in data.get('samples', []):
+                        full = os.path.abspath(item.get('path') or '')
+                        if not full:
+                            continue
+                        known = {os.path.abspath(f): i for i, f in enumerate(paths)}
+                        if full not in known:
+                            known[full] = len(paths)
+                            paths.append(full)
+                        item['index'] = known[full]
+                return self._send(200, json.dumps(data).encode(), 'application/json')
             if route.startswith('/fcs/'):
                 try:
                     i = int(route[len('/fcs/'):])

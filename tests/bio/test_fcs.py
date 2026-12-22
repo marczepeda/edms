@@ -1728,6 +1728,55 @@ def test_the_server_writes_and_reads_a_session(served, run):
     assert [x['path'] for x in back['samples']] == list(manifest['Path'])
 
 
+def test_a_session_opened_in_the_page_serves_the_files_the_run_never_held(run, tmp_path):
+    """the viewer started on nothing still opens a saved session, files and all."""
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    saved = fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run))
+    paths = []  # the run was started with no -i, so the server holds no file at all
+    session = {'gates': [], 'mapping': 'per_specimen', 'out': str(tmp_path),
+               'root': str(run), 'samples': []}
+    handler = fcs._viewer_handler(session, paths, b'page', str(tmp_path), show=False)
+    httpd = socketserver.ThreadingTCPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{httpd.server_address[1]}'
+    try:
+        back = json.loads(_get(url + '/session/' + os.path.basename(saved))[1])
+        # every sample comes back with the index the page asks for its events by
+        assert [x['index'] for x in back['samples']] == list(range(len(manifest)))
+        assert paths == list(manifest['Path'])
+        first = _get(url + '/fcs/0')[1]
+        assert first[:6] == b'FCS3.1'
+        assert len(first) == os.path.getsize(manifest.loc[0, 'Path'])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_session_opened_twice_does_not_serve_the_same_file_twice(served, run):
+    """the run already holds these files, so opening the session names them where they are."""
+    url, tmp_path, manifest = served
+    saved = fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run))
+    name = os.path.basename(saved)
+    first = json.loads(_get(url + '/session/' + name)[1])
+    again = json.loads(_get(url + '/session/' + name)[1])
+    assert [x['index'] for x in first['samples']] == list(range(len(manifest)))
+    assert [x['index'] for x in again['samples']] == [x['index'] for x in first['samples']]
+
+
+def test_viewer_page_opens_a_session_onto_a_run_that_holds_none_of_its_files():
+    page = open(fcs.viewer_html()).read()
+    # a sample the run never held is built from the index the server just gave it
+    assert "if (!t && isFinite(x.index))" in page
+    assert "url: 'fcs/' + x.index" in page and 'if (grew.length) addSamples(grew)' in page
+
+
+def test_viewer_page_names_the_gates_with_no_sample_picked():
+    page = open(fcs.viewer_html()).read()
+    # reading s.gateIdx with no sample selected is what broke opening a session from the page
+    assert 'pick a sample to see which one it is on' in page
+    assert 'this sample opened on' in page
+
+
 def test_the_viewer_can_rebind_a_named_port_at_once(run, monkeypatch):
     seen = {}
     def grab(state, paths, page, out, show):
