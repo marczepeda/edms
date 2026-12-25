@@ -40,7 +40,13 @@ Usage:
     - _cut_site_outcome(): Return the (id, edit) cut site outcome labels for a Signature with indels/substitutions at a pegRNA cut site
     - _cut_site_rows(): Return '{edit} (ngRNA) indels' & '{edit} (ngRNA) non-indels' rows for each pegRNA in the fastq reference library
     - _aggregate_edit_outcomes(): Return WT, Not WT, Edit, (Edit indels, Edit non-indels, Edit ngRNA indels, & Edit ngRNA non-indels) aggregate rows
-    - count_signatures(): generate signatures from fastq read region alignments to WT sequence; count signatures, plot and return fastq signatures dataframe
+    - _signature_text: a per-read table with its Python objects written as the text a .csv holds
+- signature_suffix(): the suffix count_signatures() writes its per-read Signature files with
+- signature_files(): the Signature files of a directory, whatever format they were written in
+- signature_name(): the fastq name a Signature file was written for
+- signature_convert(): rewrite 1 Signature file in another format
+- signature_convert_dir(): rewrite every Signature file of a directory in another format
+- count_signatures(): generate signatures from fastq read region alignments to WT sequence; count signatures, plot and return fastq signatures dataframe
     - count_signatures_dir(): count signatures from previously-generated signature dataframes; plot and return fastq signatures dataframe
     - signatures_per_sample(): reduce a count_signatures() table to 1 row per sample, read out of the signature of the pegRNA that sample was given
 
@@ -2031,12 +2037,171 @@ def _aggregate_edit_outcomes(fastq_df_ref_by: pd.DataFrame, id_col: str, edit_co
 
     return pd.concat([fastq_df_ref_by_agg, totals_df], ignore_index=True)
 
+# Signature file format
+# The per-read Signature table is ~99% of what a run writes & nothing reads it by eye: on a 165
+# sample run it was 633 MB of .csv, 45 MB of .parquet. Parquet also writes ~8x & reads ~10x faster,
+# which matters because checkpointing rewrites the whole growing file every align_ckpt reads.
+SIGNATURE_SUFS = ('.parquet', '.csv', '.csv.gz')
+
+def signature_suffix(signature_suf: str='.parquet', show: bool=True) -> str:
+    '''
+    signature_suffix(): the suffix count_signatures() writes its per-read Signature files with
+
+    Parameters:
+    signature_suf (str, optional): '.parquet' (Default), '.csv' (human-readable) or '.csv.gz'
+    show (bool, optional): print the fallback when one is needed (Default: True)
+
+    Note: '.parquet' falls back to '.csv.gz' where pyarrow is not installed, which keeps most of
+          the storage saving; nothing else changes.
+    '''
+    if signature_suf not in SIGNATURE_SUFS:
+        raise ValueError(f"signature_suf={signature_suf!r} needs to be one of {list(SIGNATURE_SUFS)}")
+    if signature_suf=='.parquet':
+        try:
+            import pyarrow # noqa: F401
+        except ImportError:
+            if show:
+                print("Warning: pyarrow is not installed, so the Signature files are written as "
+                      "'.csv.gz' instead of '.parquet'. `pip install pyarrow` for the faster format.")
+            return '.csv.gz'
+    return signature_suf
+
+def _signature_text(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    _signature_text: a per-read table with its Python objects written as the text a .csv holds.
+
+    The table carries Signature objects, per-event Phred lists &, with save_alignments, alignment
+    objects. to_csv() stringifies all of them on the way out; a binary writer cannot, and has no
+    reason to guess. Converting here keeps every format writing the identical table, so a run
+    written as .parquet reads back like the same run written as .csv & signature_convert() is a
+    true round trip. The caller's dataframe is left as it is.
+
+    Parameters:
+    df (dataframe): per-read table to write
+    """
+    out = df.copy()
+    for col in out.columns:
+        if out[col].dtype!=object:
+            continue
+        out[col] = [value if value is None or isinstance(value,(str,int,float,bool)) else str(value)
+                    for value in out[col]]
+    return out
+
+def signature_files(dir: str) -> list:
+    '''
+    signature_files(): the Signature files of a directory, whatever format they were written in
+
+    Parameters:
+    dir (str): directory holding per-read Signature files
+
+    Note: a run written before the binary format, or one written with -hu, holds .csv files; a
+          directory that was converted in place holds 1 format. Where both are present the files
+          are returned once each, so a half-converted directory is still read whole.
+    '''
+    return _natural_sorted_paths([os.path.join(dir,fn) for fn in os.listdir(dir)
+                                  if any(fn.endswith(suf) for suf in SIGNATURE_SUFS)], key_root=dir)
+
+def signature_name(pt: str) -> str:
+    '''
+    signature_name(): the fastq name a Signature file was written for
+
+    Parameters:
+    pt (str): Signature file path
+    '''
+    fn = os.path.basename(pt)
+    for suf in sorted(SIGNATURE_SUFS, key=len, reverse=True): # '.csv.gz' before '.csv'
+        if fn.endswith(suf):
+            return fn[:-len(suf)]
+    return fn
+
+def signature_convert(pt: str, signature_suf: str='.csv', out_dir: str=None, replace: bool=False,
+                      show: bool=True) -> str:
+    '''
+    signature_convert(): rewrite 1 Signature file in another format
+
+    Parameters:
+    pt (str): Signature file path (.parquet, .csv or .csv.gz)
+    signature_suf (str, optional): format to write (Default: '.csv', i.e. back to human-readable)
+    out_dir (str, optional): directory for the new file (Default: None => beside the original)
+    replace (bool, optional): delete the original once the new file is written (Default: False)
+    show (bool, optional): print what was written (Default: True)
+
+    Returns the path written.
+
+    Dependencies: os & io
+
+    Note: the table is not touched, so converting back & forth returns the same rows & columns.
+          A '.csv' round trip still goes through pandas' text writer, so an all-missing column
+          comes back as float rather than object, exactly as it does for a run written as .csv.
+    '''
+    if signature_suf not in SIGNATURE_SUFS:
+        raise ValueError(f"signature_suf={signature_suf!r} needs to be one of {list(SIGNATURE_SUFS)}")
+    name = signature_name(pt)
+    out = os.path.join(out_dir if out_dir is not None else os.path.dirname(pt), f'{name}{signature_suf}')
+    if os.path.abspath(out)==os.path.abspath(pt):
+        if show:
+            print(f'{os.path.basename(pt)} is already {signature_suf}')
+        return pt
+    io.save(obj=io.get(pt=pt), file=out)
+    if replace:
+        os.remove(pt)
+    if show:
+        print(f'{os.path.basename(pt)} -> {os.path.basename(out)}'
+              f' ({os.path.getsize(pt)/1e6:.1f} MB -> {os.path.getsize(out)/1e6:.1f} MB)'
+              if not replace else f'{os.path.basename(pt)} -> {os.path.basename(out)}')
+    return out
+
+def signature_convert_dir(dir: str, signature_suf: str='.csv', out_dir: str=None, replace: bool=False,
+                          recursive: bool=False, signature_folder: str='Signature', show: bool=True) -> list:
+    '''
+    signature_convert_dir(): rewrite every Signature file of a directory in another format
+
+    Parameters:
+    dir (str): directory holding Signature files, or (with recursive=True) a run directory holding
+               '{signature_folder}' directories
+    signature_suf (str, optional): format to write (Default: '.csv')
+    out_dir (str, optional): directory for the new files (Default: None => beside the originals;
+                             with recursive=True the tree below dir is recreated under it)
+    replace (bool, optional): delete each original once its new file is written (Default: False)
+    recursive (bool, optional): search dir for '{signature_folder}' directories (Default: False)
+    signature_folder (str, optional): signature directory name (Default: 'Signature')
+    show (bool, optional): print a line per file & the total (Default: True)
+
+    Returns the paths written.
+
+    Dependencies: os, io & signature_convert()
+    '''
+    dirs = list(_iter_signature_dirs(dir, signature_folder=signature_folder)) if recursive else [dir]
+    written = []
+    before = after = 0
+    for found_dir in dirs:
+        files = signature_files(found_dir)
+        if out_dir is None:
+            dest = None
+        elif recursive:
+            dest = os.path.join(out_dir, os.path.relpath(found_dir, start=dir))
+        else:
+            dest = out_dir
+        for pt in files:
+            before += os.path.getsize(pt)
+            out = signature_convert(pt=pt, signature_suf=signature_suf, out_dir=dest,
+                                    replace=replace, show=False)
+            after += os.path.getsize(out)
+            written.append(out)
+    if show:
+        print(f'{len(written)} Signature file(s) -> {signature_suf}: '
+              f'{before/1e6:.1f} MB -> {after/1e6:.1f} MB'
+              + (f' ({before/after:.1f}x smaller)' if after and after<before else
+                 f' ({after/before:.1f}x larger)' if before and after>before else ''))
+    return written
+
 def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str, edit_col: str, fastq_dir: str, 
                     out_dir: str, out_file: str, config_key: str = None, in_file: pd.DataFrame | str=None, sequence: str=None, n_extra_nt: int=0,
                     df_motif5: pd.DataFrame | str=None, df_motif3: pd.DataFrame | str=None, fastq_col: str=None,  meta: pd.DataFrame | str=None, 
                     spacer_col: str='Spacer_sequence', ngRNA_spacer_col: str=None, cut_window: int=0, match_score: float = 2, mismatch_score: float = -1, open_gap_score: float = -10, extend_gap_score: float = -0.1, 
                     align_dims: tuple=(0,0), align_ckpt: int=10000, save_alignments: bool=False, return_df: bool=False, 
                     min_phred: tuple | list | int = (0, 10, 15, 20, 25, 30), position_profile: bool=True,
+                    signature_suf: str='.parquet',
                     literal_eval: bool=True, plot_suf: str=None, show: bool=False, sh: bool=False, **plot_kwargs) -> pd.DataFrame:
     ''' 
     count_signatures(): generate signatures from fastq read region alignments to WT sequence; count signatures, plot and return fastq signatures dataframe
@@ -2069,6 +2234,10 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
           Comparing them is the cheapest check that a run is not reporting sequencer error as biology:
           if the outcome percentages move a lot between Q0 & Q20, base quality is driving them.
 
+    signature_suf (str, optional): format of the per-read Signature files: '.parquet' (Default; ~14x
+                                   smaller & ~10x faster than .csv, needs pyarrow), '.csv' to keep them
+                                   human-readable, or '.csv.gz'. The counts & aggregate outputs named by
+                                   out_file are .csv whatever this says, so the results stay readable.
     position_profile (bool, optional): save the per-position difference rate of each fastq file, which
                                        is where a bad sequencing cycle shows up (Default: True)
     n_extra_nt (int, optional): number of extra nucleotide differences allowed for Signature match (Default: 0)
@@ -2214,6 +2383,7 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     out_df_by_q = {q: pd.DataFrame() for q in extra_phred}
     out_df2_by_q = {q: pd.DataFrame() for q in extra_phred}
     position_profile_rows = []
+    signature_suf = signature_suffix(signature_suf) # '.parquet' unless pyarrow is missing
 
     out_df = pd.DataFrame() # Individual edits
     out_df2 = pd.DataFrame() # Aggregate edits
@@ -2545,7 +2715,7 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
             elif s%align_ckpt==0: # Save checkpoint
                 print(f'{s+1} out of {len(seqs)}')
                 if save_alignments==True:
-                    io.save(obj=pd.DataFrame({'Read_i': np.arange(0+align_dims[0],s+align_dims[0]),
+                    io.save(obj=_signature_text(pd.DataFrame({'Read_i': np.arange(0+align_dims[0],s+align_dims[0]),
                                             'Alignment': alignment_ls,
                                             'Signature': signature_ls,
                                             id_col: id_ls,
@@ -2558,10 +2728,10 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                                             'Signature_Phred_min': signature_phred_min_ls,
                                             'Signature_Phred_median': signature_phred_median_ls,
                                             'Signature_Phred_mean': signature_phred_mean_ls,
-                                            'Signature_Phred_max': signature_phred_max_ls}),
-                            file=os.path.join(out_dir,'Signature', f'{fastq_name}.csv'))
+                                            'Signature_Phred_max': signature_phred_max_ls})),
+                            file=os.path.join(out_dir,'Signature', f'{fastq_name}{signature_suf}'))
                 else:
-                    io.save(obj=pd.DataFrame({'Read_i': np.arange(0+align_dims[0],s+align_dims[0]),
+                    io.save(obj=_signature_text(pd.DataFrame({'Read_i': np.arange(0+align_dims[0],s+align_dims[0]),
                                             'Signature': signature_ls,
                                             id_col: id_ls,
                                             edit_col: edit_ls,
@@ -2573,8 +2743,8 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                                             'Signature_Phred_min': signature_phred_min_ls,
                                             'Signature_Phred_median': signature_phred_median_ls,
                                             'Signature_Phred_mean': signature_phred_mean_ls,
-                                            'Signature_Phred_max': signature_phred_max_ls}),
-                            file=os.path.join(out_dir,'Signature', f'{fastq_name}.csv'))
+                                            'Signature_Phred_max': signature_phred_max_ls})),
+                            file=os.path.join(out_dir,'Signature', f'{fastq_name}{signature_suf}'))
                 memories.append(memory_timer(task=f"{fastq_name} (alignment/signature {s+1} out of {len(seqs)})"))
 
             # Alignment -> Signature -> Genotype ID
@@ -2732,8 +2902,8 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
             df_fastq[f'{edit_col}_Q{q}'] = extra_edit_ls[q]
             df_fastq[f'Exact_match_Q{q}'] = extra_exact_ls[q]
 
-        io.save(obj=df_fastq,
-                file=os.path.join(out_dir,'Signature', f'{fastq_name}.csv'))
+        io.save(obj=_signature_text(df_fastq),
+                file=os.path.join(out_dir,'Signature', f'{fastq_name}{signature_suf}'))
         memories.append(memory_timer(task=f"{fastq_name} (alignment/signature)"))
 
         # Per-position difference rate for this fastq file
@@ -2925,7 +3095,8 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
     signature_col (str): signature column name in the annotated reference library
     id_col (str): id column name in the annotated reference library
     edit_col (str): edit column name in the annotated reference library
-    signature_dir (dict | str): dictionary of signature dataframes (or directory with signature .csv files) from count_signatures()
+    signature_dir (dict | str): dictionary of signature dataframes (or directory with the signature
+                                files -- .parquet, .csv or .csv.gz, whichever count_signatures() wrote)
     out_dir (str): directory for output files
     out_file (str): output filename
 
@@ -2988,15 +3159,18 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
             if len(found_dirs)==0:
                 raise ValueError(f"No '{signature_folder}' directories found in {signature_dir}")
             print(f"Found {len(found_dirs)} '{signature_folder}' directories:\n" + '\n'.join(found_dirs))
-        else: # signature_dir holds the signature .csv files
+        else: # signature_dir holds the signature files themselves
             found_dirs = [signature_dir]
 
         for found_dir in found_dirs:
             found_label = os.path.relpath(found_dir, start=signature_dir)
             if found_label=='.':
                 found_label = None
-            signature_records.extend([(fastq_name, found_label, df_signature)
-                                      for fastq_name,df_signature in io.get_dir(dir=found_dir, suf='.csv').items()])
+            # Whatever format the run was written in: .parquet by default, .csv from an older run
+            # or from -hu, .csv.gz where pyarrow was missing. A directory holding more than one is
+            # read whole rather than silently dropping the files that do not match a fixed suffix.
+            signature_records.extend([(signature_name(pt), found_label, io.get(pt=pt))
+                                      for pt in signature_files(found_dir)])
     else:
         raise ValueError(f"signature_dir needs to be a directory path or dictionary of dataframes; got {type(signature_dir)}")
     if len(signature_records)==0:

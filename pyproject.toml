@@ -29,6 +29,7 @@ dependencies = [
   "pillow",
   "dna-features-viewer",
   "openpyxl",
+  "pyarrow",
   "psutil",
   "argcomplete",
   "rich",

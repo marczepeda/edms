@@ -36,8 +36,10 @@ Covers:
   read-fate summary built from it (logs are written as fixtures, so cutadapt
   itself is not needed)
 """
+import builtins
 import gzip
 import os
+from pathlib import Path
 import warnings
 
 import numpy as np
@@ -48,6 +50,7 @@ from Bio.Align import PairwiseAligner
 from Bio.SeqRecord import SeqRecord
 
 from edms.bio import fastq
+from edms.gen import io
 from edms.bio.signature import signature_from_alignment
 
 
@@ -700,14 +703,22 @@ def _cs_write_fastq(path, reads):
             f.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
 
 
+def _cs_signature(out_dir, name="s1"):
+    """The per-read Signature table, read back whatever format it was written in."""
+    pts = [pt for pt in fastq.signature_files(os.path.join(str(out_dir), "Signature"))
+           if fastq.signature_name(pt) == name]
+    assert len(pts) == 1, f"expected 1 {name} Signature file, found {pts}"
+    return io.get(pt=pts[0])
+
+
 def _cs_run(tmp_path, df_ref, reads, **kw):
-    fq_dir = tmp_path / "fq"
-    fq_dir.mkdir(exist_ok=True)
+    fq_dir = Path(tmp_path) / "fq"
+    fq_dir.mkdir(parents=True, exist_ok=True)
     _cs_write_fastq(fq_dir / "s1.fastq", reads)
     out_dir = tmp_path / "out"
     fastq.count_signatures(df_ref=df_ref, signature_col='Signature', id_col='ID', edit_col='Edit',
                            fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv', **kw)
-    return pd.read_csv(out_dir / "Signature" / "s1.csv")
+    return _cs_signature(out_dir)
 
 
 def test_count_signatures_motif5_only_keeps_reads_with_the_motif(tmp_path):
@@ -827,11 +838,163 @@ def test_count_signatures_counts_up_when_processed_already_exists(tmp_path):
     assert (fq_dir / "processed2" / "s1.fastq").exists()
 
 
+# =========================================================================== #
+# Signature file format: parquet by default, csv on request, convertible either way
+# =========================================================================== #
+def _cs_sig_dir(tmp_path):
+    return os.path.join(str(tmp_path), "out", "Signature")
+
+
+def test_count_signatures_writes_parquet_by_default(tmp_path):
+    lib = _cs_library()
+    _cs_run(tmp_path, lib, {"wt": CS_REGION}, sequence=CS_REGION)
+    assert [os.path.basename(pt) for pt in fastq.signature_files(_cs_sig_dir(tmp_path))] == ["s1.parquet"]
+
+
+def test_count_signatures_writes_csv_when_asked_for_human_readable(tmp_path):
+    lib = _cs_library()
+    _cs_run(tmp_path, lib, {"wt": CS_REGION}, sequence=CS_REGION, signature_suf='.csv')
+    assert [os.path.basename(pt) for pt in fastq.signature_files(_cs_sig_dir(tmp_path))] == ["s1.csv"]
+
+
+def test_count_signatures_refuses_a_format_it_cannot_write(tmp_path):
+    lib = _cs_library()
+    with pytest.raises(ValueError, match="signature_suf"):
+        _cs_run(tmp_path, lib, {"wt": CS_REGION}, sequence=CS_REGION, signature_suf='.xlsx')
+
+
+def test_signature_suffix_falls_back_to_csv_gz_without_pyarrow(monkeypatch, capsys):
+    real_import = builtins.__import__
+
+    def no_pyarrow(name, *args, **kw):
+        if name == 'pyarrow':
+            raise ImportError('no pyarrow here')
+        return real_import(name, *args, **kw)
+
+    monkeypatch.setattr(builtins, '__import__', no_pyarrow)
+    assert fastq.signature_suffix('.parquet') == '.csv.gz'       # the storage win survives
+    assert fastq.signature_suffix('.csv') == '.csv'              # and nothing else is touched
+    assert 'pyarrow' in capsys.readouterr().out
+
+
+def test_both_formats_hand_back_the_same_table(tmp_path):
+    """A .parquet run and a .csv run of the same reads must be indistinguishable downstream."""
+    lib = _cs_library()
+    reads = {"wt": CS_REGION, "edit": CS_REGION[:22] + "C" + CS_REGION[23:],
+             "del_peg_nick": CS_DEL_AT_PEG_NICK}
+    pq = _cs_run(tmp_path / "a", lib, reads, sequence=CS_REGION)
+    csv = _cs_run(tmp_path / "b", lib, reads, sequence=CS_REGION, signature_suf='.csv')
+    pd.testing.assert_frame_equal(pq, csv)
+
+
+def test_convert_round_trips_a_file_through_csv_and_back(tmp_path):
+    lib = _cs_library()
+    before = _cs_run(tmp_path, lib, {"wt": CS_REGION, "edit": CS_REGION[:22] + "C" + CS_REGION[23:]},
+                     sequence=CS_REGION)
+    sig_dir = _cs_sig_dir(tmp_path)
+    parquet = fastq.signature_files(sig_dir)[0]
+
+    csv = fastq.signature_convert(pt=parquet, signature_suf='.csv', show=False)
+    assert csv.endswith('s1.csv') and os.path.exists(parquet)    # the original is kept by default
+    pd.testing.assert_frame_equal(io.get(pt=csv), before)
+
+    os.remove(parquet)
+    back = fastq.signature_convert(pt=csv, signature_suf='.parquet', replace=True, show=False)
+    assert not os.path.exists(csv)                               # replace removed the original
+    pd.testing.assert_frame_equal(io.get(pt=back), before)
+
+
+def test_convert_leaves_a_file_that_is_already_that_format(tmp_path):
+    lib = _cs_library()
+    _cs_run(tmp_path, lib, {"wt": CS_REGION}, sequence=CS_REGION)
+    pt = fastq.signature_files(_cs_sig_dir(tmp_path))[0]
+    assert fastq.signature_convert(pt=pt, signature_suf='.parquet', show=False) == pt
+
+
+def test_convert_dir_rewrites_every_file_and_shrinks_them(tmp_path, capsys):
+    lib = _cs_library()
+    out_dir = tmp_path / "out"
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir()
+    for name in ("s1.fastq", "s2.fastq"):
+        _cs_write_fastq(fq_dir / name, {"wt": CS_REGION, "edit": CS_REGION[:22] + "C" + CS_REGION[23:]})
+    fastq.count_signatures(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv',
+                           sequence=CS_REGION, signature_suf='.csv')
+
+    written = fastq.signature_convert_dir(dir=str(out_dir / "Signature"), signature_suf='.parquet',
+                                          replace=True)
+    assert sorted(os.path.basename(pt) for pt in written) == ["s1.parquet", "s2.parquet"]
+    assert sorted(os.path.basename(pt) for pt in
+                  fastq.signature_files(str(out_dir / "Signature"))) == ["s1.parquet", "s2.parquet"]
+    assert "2 Signature file(s) -> .parquet" in capsys.readouterr().out
+
+
+def test_convert_dir_finds_signature_folders_recursively(tmp_path):
+    lib = _cs_library()
+    for run in ("run1", "run2"):
+        _cs_run(tmp_path / run, lib, {"wt": CS_REGION}, sequence=CS_REGION)
+    written = fastq.signature_convert_dir(dir=str(tmp_path), signature_suf='.csv',
+                                          recursive=True, show=False)
+    assert len(written) == 2 and all(pt.endswith('.csv') for pt in written)
+
+
+def test_count_signatures_dir_reads_whichever_format_is_there(tmp_path):
+    """An old .csv run, a new .parquet run, and a half-converted directory all count the same."""
+    lib = _cs_library()
+    reads = {"wt": CS_REGION, "edit": CS_REGION[:22] + "C" + CS_REGION[23:],
+             "del_peg_nick": CS_DEL_AT_PEG_NICK}
+    counts = {}
+    for tag, suf in (("pq", '.parquet'), ("csv", '.csv')):
+        run = tmp_path / tag
+        _cs_run(run, lib, reads, sequence=CS_REGION, signature_suf=suf)
+        out = run / "recounted"
+        fastq.count_signatures_dir(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                                   signature_dir=str(run / "out" / "Signature"),
+                                   out_dir=str(out), out_file='c.csv', fastq_suf='.fastq')
+        counts[tag] = pd.read_csv(out / "c.csv")
+    pd.testing.assert_frame_equal(counts["pq"], counts["csv"])
+
+
+def test_count_signatures_dir_reads_a_directory_holding_both_formats(tmp_path):
+    lib = _cs_library()
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir()
+    for name in ("s1.fastq", "s2.fastq"):
+        _cs_write_fastq(fq_dir / name, {"wt": CS_REGION})
+    out_dir = tmp_path / "out"
+    fastq.count_signatures(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv',
+                           sequence=CS_REGION)
+    # Convert only one of the two, leaving the directory half .parquet and half .csv
+    one = [pt for pt in fastq.signature_files(str(out_dir / "Signature"))
+           if fastq.signature_name(pt) == "s1"][0]
+    fastq.signature_convert(pt=one, signature_suf='.csv', replace=True, show=False)
+
+    recounted = tmp_path / "recounted"
+    fastq.count_signatures_dir(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                               signature_dir=str(out_dir / "Signature"),
+                               out_dir=str(recounted), out_file='c.csv', fastq_suf='.fastq')
+    out = pd.read_csv(recounted / "c.csv")
+    assert set(out["fastq_file"]) == {"s1.fastq", "s2.fastq"}    # neither file was dropped
+
+
+def test_aggregate_and_per_edit_outputs_stay_csv(tmp_path):
+    """Whatever the Signature files are written as, the results a human reads stay .csv."""
+    lib = _cs_library()
+    _cs_run(tmp_path, lib, {"wt": CS_REGION}, sequence=CS_REGION)
+    out_dir = tmp_path / "out"
+    names = sorted(f for f in os.listdir(out_dir) if os.path.isfile(out_dir / f))
+    assert names, "no results were written"
+    assert all(f.endswith('.csv') for f in names), names        # counts, aggregate & per-threshold
+    assert "c.csv" in names and "c_aggregate.csv" in names
+
+
 def test_count_signatures_dir_counts_cut_site_outcomes_without_fastq_col(tmp_path):
     lib = _cs_library()
     reads = {"wt": CS_REGION, "del_peg_nick": CS_DEL_AT_PEG_NICK, "snv_peg_nick": CS_SNV_AT_PEG_NICK,
              "del_ng_nick": CS_DEL_AT_NG_NICK}
-    _cs_run(tmp_path, lib, reads, sequence=CS_REGION)              # writes out/Signature/s1.csv
+    _cs_run(tmp_path, lib, reads, sequence=CS_REGION)              # writes out/Signature/s1.parquet
 
     out_dir = tmp_path / "resumed"
     fastq.count_signatures_dir(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
@@ -1297,7 +1460,7 @@ def _cs_run_q(tmp_path, df_ref, reads, **kw):
     fastq.count_signatures(df_ref=df_ref, signature_col='Signature', id_col='ID', edit_col='Edit',
                            fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv',
                            sequence=CS_REGION, fastq_col='fastq', **kw)
-    return pd.read_csv(out_dir / "Signature" / "s1.csv"), out_dir
+    return _cs_signature(out_dir), out_dir
 
 
 _FAR = 60                                             # far from both nicks (9 & 45), so not a cut site outcome

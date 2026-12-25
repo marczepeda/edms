@@ -11,10 +11,13 @@ Usage:
 
 [Input]
 - read_fcs(): returns pandas dataframe (events x channels) from a .fcs file
+- file_format(): the format a file path names
+- read_parquet(): returns pandas dataframe from a .parquet file, with its dictionary columns read back as text
 - get(): returns pandas dataframe from a file
 - get_dir(): returns python dictionary of dataframe from files within a directory
 
 [Output]
+- save_parquet(): write a dataframe to a .parquet file, dictionary-encoding its repetitive text columns
 - save(): save .csv file to a specified output file path from obj
 - save_dir(): save .csv files to a specified output directory from dictionary of objs
 
@@ -336,12 +339,92 @@ def read_fcs(pt: str, transform: bool=True) -> pd.DataFrame:
     return df
 
 # Input
+# Binary tables
+# A text column with fewer than len(df)/CATEGORY_RATIO distinct values is dictionary-encoded by
+# parquet, which is what turns the repeated Signature, ID & Edit values of a per-read table into
+# one copy each plus an integer per row.
+CATEGORY_RATIO = 20
+
+def file_format(pt: str) -> str:
+    '''
+    file_format(): the format a file path names
+
+    Parameters:
+    pt (str): file path
+
+    Note: '.csv.gz' & '.tsv.gz' keep their compression rather than reading as 'gz'.
+    '''
+    name = os.path.basename(str(pt)).lower()
+    for double in ('.csv.gz', '.tsv.gz'):
+        if name.endswith(double):
+            return double[1:]
+    return name.split('.')[-1]
+
+def _parquet_engine():
+    '''Raise a useful error, rather than pandas\' generic one, when no parquet engine is installed.'''
+    try:
+        import pyarrow # noqa: F401
+    except ImportError:
+        raise ImportError(
+            "Parquet files need pyarrow: `pip install pyarrow`. A '.csv.gz' path keeps most of "
+            "the storage saving without it.") from None
+
+def read_parquet(pt: str, columns: list=None, **kwargs) -> pd.DataFrame:
+    '''
+    read_parquet(): returns pandas dataframe from a .parquet file, with its dictionary columns read back as text
+
+    Parameters:
+    pt (str): file path
+    columns (list, optional): only these columns are read off the disk (Default: None => all of them)
+    **kwargs: pandas.read_parquet() parameters
+
+    Dependencies: pandas & pyarrow
+
+    Note: save_parquet() dictionary-encodes repetitive text, which pandas reads back as a 'category'
+          column. They are returned as plain text here so that a merge, a groupby or a comparison
+          behaves exactly as it did when the same table was a .csv.
+    '''
+    _parquet_engine()
+    df = pd.read_parquet(pt, columns=columns, **kwargs)
+    for col in df.columns:
+        if isinstance(df[col].dtype, pd.CategoricalDtype):
+            df[col] = df[col].astype(object)
+    return df
+
+def save_parquet(df: pd.DataFrame, pt: str, compression: str='zstd', index: bool=False, **kwargs):
+    '''
+    save_parquet(): write a dataframe to a .parquet file, dictionary-encoding its repetitive text columns
+
+    Parameters:
+    df (dataframe): dataframe to write
+    pt (str): output file path
+    compression (str, optional): parquet compression codec (Default: 'zstd')
+    index (bool, optional): include the dataframe index (Default: False)
+    **kwargs: pandas.DataFrame.to_parquet() parameters
+
+    Dependencies: pandas & pyarrow
+
+    Note: a column holding lists or dicts cannot be counted for repetition, so it is written as it is.
+    '''
+    _parquet_engine()
+    out = df.copy()
+    for col in out.columns:
+        if out[col].dtype!=object:
+            continue
+        try:
+            repetitive = out[col].nunique(dropna=False) < max(1, len(out)/CATEGORY_RATIO)
+        except TypeError: # a column of lists or dicts is unhashable, so it cannot be counted
+            continue
+        if repetitive:
+            out[col] = out[col].astype('category')
+    out.to_parquet(pt, compression=compression, index=index, **kwargs)
+
 def get(pt: str, literal_eval:bool=False, **kwargs) -> pd.DataFrame | dict[pd.DataFrame]:
     ''' 
     get(): returns pandas dataframe from a file
     
     Parameters:    
-    pt (str): file path (.csv, .tsv, .xlsx, .html, or .fcs)
+    pt (str): file path (.csv, .csv.gz, .tsv, .tsv.gz, .parquet, .xlsx, .html, or .fcs)
     literal_evals (bool, optional): convert Python literals encoded as strings (Default: False)
         (1) automatically detects and parses columns containing Python literals (e.g., dict, list, set, tuple) encoded as strings
         (2) recursively evaluates nested structures
@@ -350,14 +433,14 @@ def get(pt: str, literal_eval:bool=False, **kwargs) -> pd.DataFrame | dict[pd.Da
     
     Dependencies: pandas,ast,utils[try_parse(),recursive_parse()],df_try_parse(),read_fcs()
     '''
-    suf = pt.split('.')[-1].lower()
-    if suf=='csv': 
+    suf = file_format(pt) # '.csv.gz' reads as a compressed csv, not as 'gz'
+    if suf in ('csv','csv.gz'): # pandas infers gzip from the '.gz' suffix
         if literal_eval: df = df_try_parse(pd.read_csv(filepath_or_buffer=pt,sep=',',**kwargs))
         else: df = pd.read_csv(filepath_or_buffer=pt,sep=',',**kwargs)
         print(f"CSV file: {pt}\nColumns: {', '.join([str(col) for col in df.columns])}")
         return df
 
-    elif suf=='tsv': 
+    elif suf in ('tsv','tsv.gz'): 
         if literal_eval: df = df_try_parse(pd.read_csv(filepath_or_buffer=pt,sep='\t',**kwargs))
         else: df = pd.read_csv(filepath_or_buffer=pt,sep='\t',**kwargs)
         print(f"TSV file: {pt}\nColumns: {', '.join([str(col) for col in df.columns])}")
@@ -372,6 +455,12 @@ def get(pt: str, literal_eval:bool=False, **kwargs) -> pd.DataFrame | dict[pd.Da
         for key,df in dc.items():
             print(f"Key: {key}\nColumns: {', '.join([str(col) for col in df.columns])}")
         return dc
+
+    elif suf=='parquet':
+        df = read_parquet(pt,**kwargs)
+        if literal_eval: df = df_try_parse(df)
+        print(f"Parquet file: {pt}\nColumns: {', '.join([str(col) for col in df.columns])}")
+        return df
 
     elif suf=='fcs':
         df = read_fcs(pt,**kwargs)
@@ -416,7 +505,9 @@ def save(obj, file: str, cols: list=[], id: bool=False, sort: bool=True, **kwarg
     
     Parameters:
     obj: dataframe, series, set, or list
-    file (str, required): output file path; the output directory is created if needed
+    file (str, required): output file path; the output directory is created if needed.
+                          A '.parquet' path writes a binary table (smaller & faster, needs pyarrow),
+                          a '.csv.gz' path a compressed csv; every other suffix behaves as before
     cols (str, list, optional): isolate dataframe column(s)
     id (bool, optional): include dataframe index (False)
     sort (bool, optional): sort set, list, or series before saving (True)
@@ -434,8 +525,10 @@ def save(obj, file: str, cols: list=[], id: bool=False, sort: bool=True, **kwarg
             if not isinstance(col, str):
                 raise ValueError("All elements in the list must be strings.")
         if cols!=[]: obj = obj[cols]
-        if name.split('.')[-1]=='tsv': obj.to_csv(pt, index=id, sep='\t', **kwargs)
-        elif name.split('.')[-1]=='xlsx': 
+        suf = file_format(name)
+        if suf=='parquet': save_parquet(df=obj, pt=pt, index=id, **kwargs)
+        elif suf in ('tsv','tsv.gz'): obj.to_csv(pt, index=id, sep='\t', **kwargs)
+        elif suf=='xlsx': 
             with pd.ExcelWriter(pt) as writer: 
                 obj.to_excel(writer,sheet_name='.'.join(name.split('.')[:-1]),index=id) # Dataframe per sheet
         else: obj.to_csv(pt, index=id, **kwargs)
