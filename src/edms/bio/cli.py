@@ -803,7 +803,7 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_count_signatures.add_argument("-p", "--plot_suf", type=str, help="Plot file suffix (Default: None => no plot, '.all' => .png, .pdf, & .svg)", default=argparse.SUPPRESS)
     parser_fastq_count_signatures.add_argument("-s", "--show", action="store_true", help="Display plots interactively", default=False)
     parser_fastq_count_signatures.add_argument("-sf", "--signature_suf", type=str, choices=['.parquet', '.csv', '.csv.gz'], default='.parquet', help="Format of the per-read Signature files (Default: .parquet, ~14x smaller & ~10x faster than .csv; falls back to .csv.gz without pyarrow). The counts & aggregate outputs stay .csv whatever this says.")
-    parser_fastq_count_signatures.add_argument("-hu", "--human_readable", action="store_const", dest="signature_suf", const=".csv", help="Write the per-read Signature files as .csv, as before; shorthand for '-sf .csv'")
+    parser_fastq_count_signatures.add_argument("-hr", "--human_readable", action="store_const", dest="signature_suf", const=".csv", help="Write the per-read Signature files as .csv, as before; shorthand for '-sf .csv'")
     parser_fastq_count_signatures.add_argument("-sh", "--sh", action="store_true", help="Combine output log files into a single file in working directory (Default: False)", default=False)
 
     # signature_convert_dir() [signatures_convert]:

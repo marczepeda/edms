@@ -2094,7 +2094,7 @@ def signature_files(dir: str) -> list:
     Parameters:
     dir (str): directory holding per-read Signature files
 
-    Note: a run written before the binary format, or one written with -hu, holds .csv files; a
+    Note: a run written before the binary format, or one written with -hr, holds .csv files; a
           directory that was converted in place holds 1 format. Where both are present the files
           are returned once each, so a half-converted directory is still read whole.
     '''
@@ -3167,7 +3167,7 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
             if found_label=='.':
                 found_label = None
             # Whatever format the run was written in: .parquet by default, .csv from an older run
-            # or from -hu, .csv.gz where pyarrow was missing. A directory holding more than one is
+            # or from -hr, .csv.gz where pyarrow was missing. A directory holding more than one is
             # read whole rather than silently dropping the files that do not match a fixed suffix.
             signature_records.extend([(signature_name(pt), found_label, io.get(pt=pt))
                                       for pt in signature_files(found_dir)])
