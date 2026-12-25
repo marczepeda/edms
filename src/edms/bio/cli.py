@@ -552,6 +552,7 @@ def add_subparser(subparsers, formatter_class=None):
     
     - count_signatures() [signatures]: generate signatures from fastq read region alignments to WT sequence; count signatures, plot and return fastq signatures dataframe
     - count_signatures_dir() [signatures_dir]: count signatures from previously-generated signature dataframes; plot and return fastq signatures dataframe
+    - signature_convert_dir() [signatures_convert]: rewrite Signature files in another format (.parquet <-> .csv)
     - editing_per_library(): Determine editing relative library abundance
     
     - extract_umis(): extract UMIs using umi_tools
@@ -593,6 +594,7 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_paired_regions = subparsers_fastq.add_parser("paired_regions", help="Extract paired regions from FASTQ files", description="Extract paired regions from FASTQ files", formatter_class=formatter_class)
     
     parser_fastq_count_signatures = subparsers_fastq.add_parser("signatures", help="Generate signatures from fastq read region alignments to WT sequence", description="Generate signatures from fastq read region alignments to WT sequence", formatter_class=formatter_class)
+    parser_fastq_signatures_convert = subparsers_fastq.add_parser("signatures_convert", help="Rewrite Signature files in another format", description="Rewrite the per-read Signature files of a directory in another format: '.parquet' (small & fast) or '.csv' (human-readable). The counts & aggregate outputs are .csv either way.", formatter_class=formatter_class)
     parser_fastq_count_signatures_dir = subparsers_fastq.add_parser("signatures_dir", help="Count signatures from previously-generated signature dataframes", description="Count signatures from previously-generated signature dataframes (skips fastq processing & alignments)", formatter_class=formatter_class)
     parser_fastq_editing_per_library = subparsers_fastq.add_parser("editing_per_library", help="Determine editing relative library abundance", description="Determine editing relative library abundance", formatter_class=formatter_class)
     
@@ -799,7 +801,18 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_count_signatures.add_argument("-l", "--literal_eval", action='store_true', dest='literal_eval', help="Convert string representations", default=False)
     parser_fastq_count_signatures.add_argument("-p", "--plot_suf", type=str, help="Plot file suffix (Default: None => no plot, '.all' => .png, .pdf, & .svg)", default=argparse.SUPPRESS)
     parser_fastq_count_signatures.add_argument("-s", "--show", action="store_true", help="Display plots interactively", default=False)
+    parser_fastq_count_signatures.add_argument("-sf", "--signature_suf", type=str, choices=['.parquet', '.csv', '.csv.gz'], default='.parquet', help="Format of the per-read Signature files (Default: .parquet, ~14x smaller & ~10x faster than .csv; falls back to .csv.gz without pyarrow). The counts & aggregate outputs stay .csv whatever this says.")
+    parser_fastq_count_signatures.add_argument("-hu", "--human_readable", action="store_const", dest="signature_suf", const=".csv", help="Write the per-read Signature files as .csv, as before; shorthand for '-sf .csv'")
     parser_fastq_count_signatures.add_argument("-sh", "--sh", action="store_true", help="Combine output log files into a single file in working directory (Default: False)", default=False)
+
+    # signature_convert_dir() [signatures_convert]:
+    parser_fastq_signatures_convert.add_argument("-i", "--dir", help="Directory holding Signature files (or, with -r, a run directory holding 'Signature' directories)", required=True)
+    parser_fastq_signatures_convert.add_argument("-sf", "--signature_suf", type=str, choices=['.parquet', '.csv', '.csv.gz'], default='.csv', help="Format to write (Default: .csv, i.e. back to human-readable)")
+    parser_fastq_signatures_convert.add_argument("-o", "--out_dir", type=str, help="Directory for the new files (Default: beside the originals)", default=None)
+    parser_fastq_signatures_convert.add_argument("-rp", "--replace", action="store_true", help="Delete each original once its new file is written (Default: False)", default=False)
+    parser_fastq_signatures_convert.add_argument("-r", "--recursive", action="store_true", help="Search the directory for 'Signature' directories (Default: False)", default=False)
+    parser_fastq_signatures_convert.add_argument("-sg", "--signature_folder", type=str, help="Signature directory name (Default: 'Signature')", default='Signature')
+    parser_fastq_signatures_convert.add_argument("-s", "--show", action="store_true", help="Print a line per file & the total (Default: False)", default=False)
 
     # count_signatures_dir() [signatures_dir]:
     parser_fastq_count_signatures_dir.add_argument("-i", "--df_ref", help="Annotated reference library file path", required=True)
@@ -953,6 +966,7 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_plot_paired.set_defaults(func=fq.plot_paired)
     parser_fastq_paired_regions.set_defaults(func=fq.paired_regions)
     parser_fastq_count_signatures.set_defaults(func=fq.count_signatures)
+    parser_fastq_signatures_convert.set_defaults(func=fq.signature_convert_dir)
     parser_fastq_count_signatures_dir.set_defaults(func=fq.count_signatures_dir)
     parser_fastq_editing_per_library.set_defaults(func=fq.editing_per_library)
     parser_fastq_extract_umis.set_defaults(func=fq.extract_umis)
