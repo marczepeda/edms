@@ -1211,6 +1211,7 @@ function syncUI() {
   if (s) sel.value = String(s.gateIdx);
   sel.disabled = state.gates.length < 2;
   $('#gateNote').textContent = state.gates.length < 2 ? 'One gate for every sample.'
+    : !s ? `${state.gates.length} gates; pick a sample to see which one it is on.`
     : `${state.gates.length} gates; this sample opened on “${(state.gates[s.gateIdx] || {}).name}”.`;
   if (g) {
     for (const [id, k] of [['nB530', 'b530'], ['nY615', 'y615']]) {
@@ -1340,19 +1341,27 @@ function sessionApply(d) {
       if (isFinite(d.display[k])) { state[k] = d.display[k]; $('#' + id).value = d.display[k]; }
     if (typeof d.display.density === 'boolean') { state.density = d.display.density; $('#dens').checked = d.display.density; }
   }
-  let hit = 0, miss = [];
+  let hit = 0, miss = [], grew = [];
   for (const x of (d.samples || [])) {
-    const t = state.samples.find(y => y.specimen === x.specimen && y.sample === x.sample);
+    let t = state.samples.find(y => y.specimen === x.specimen && y.sample === x.sample);
+    if (!t && isFinite(x.index)) { // the server serves that file now, so the run grows into it
+      t = {id: 's' + x.index, specimen: x.specimen, sample: x.sample, file: x.file,
+           url: 'fcs/' + x.index, gateIdx: 0, override: null, stats: null, verdict: null};
+      grew.push(t);
+    }
     if (!t) { miss.push(x.sample); continue; }
     t.gateIdx = Math.max(0, Math.min(x.gate || 0, state.gates.length - 1));
     t.override = x.override ? readGate(x.override, 0) : null;
     if (x.verdict) t.verdict = x.verdict;
     hit++;
   }
+  if (d.out && state.served) { state.out = d.out; $('#saveDir').value = d.out; }
   $('#lo').value = state.lo;
   $('#chFscA').dataset.sig = ''; // the channel map changed, so let syncUI() rebuild the selects
+  if (grew.length) addSamples(grew); // sorts the run & puts the first sample up
   markStale(); syncUI(); schedule();
   toast(hit + ' sample(s) back on the saved session'
+        + (grew.length ? ', ' + grew.length + ' of them opened from the file' : '')
         + (miss.length ? '; ' + miss.length + ' not in this run (' + miss.slice(0, 3).join(', ') + ')' : '') + '.');
 }
 async function sessionList() {

@@ -1728,6 +1728,123 @@ def test_the_server_writes_and_reads_a_session(served, run):
     assert [x['path'] for x in back['samples']] == list(manifest['Path'])
 
 
+def _open(run, tmp_path, monkeypatch, **kwargs):
+    """start the viewer, grab what it would have served, & stop before the socket opens."""
+    seen = {}
+    def stop(state, paths, page, out, show):
+        seen.update(state=state, paths=paths, out=out)
+        raise SystemExit
+    monkeypatch.setattr(fcs, '_viewer_handler', stop)
+    monkeypatch.setattr(fcs, 'fcs_glitch', lambda df, *a, **k: df.assign(Verdict='clean'))
+    with pytest.raises(SystemExit):
+        fcs.viewer(browser=False, show=False, **kwargs)
+    return seen
+
+
+def test_a_run_comes_back_up_on_the_newest_saved_session(run, tmp_path, monkeypatch):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    old = _session(run, tmp_path)
+    old['gates'] = [{'name': 'last night', 'P1': {'pts': [[1, 2], [3, 4], [5, 2]]}}]
+    older = fcs.session_write(old, list(manifest['Path']), str(run), name='250101_000000.fcsv')
+    new = dict(old, gates=[{'name': 'this morning', 'P1': {'pts': [[0, 0], [1, 1], [2, 0]]}}])
+    fcs.session_write(new, list(manifest['Path']), str(run), name='250102_000000.fcsv')
+    seen = _open(run, tmp_path, monkeypatch, pt=str(run))
+    assert seen['state']['opened'] == '250102_000000.fcsv' # the newest, not the first found
+    assert [g['name'] for g in seen['state']['gates']] == ['this morning']
+    assert os.path.isfile(older) # and nothing was moved or rewritten to do it
+
+
+@pytest.mark.parametrize('kwargs, why', [
+    ({'fresh': True}, 'the run was told to start fresh'),
+    ({'gates': 'named.json'}, 'the run was handed its gates'),
+])
+def test_a_run_that_says_what_it_wants_is_not_given_a_session(run, tmp_path, monkeypatch,
+                                                              kwargs, why):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run))
+    if 'gates' in kwargs:
+        kwargs['gates'] = str(tmp_path / 'named.json')
+        open(kwargs['gates'], 'w').write(json.dumps({'name': 'named', 'P1': {'pts': [[1, 1]]}}))
+    seen = _open(run, tmp_path, monkeypatch, pt=str(run), **kwargs)
+    assert not seen['state']['opened'], why
+
+
+def test_files_named_one_by_one_are_the_run_a_session_does_not_replace(run, tmp_path,
+                                                                       monkeypatch):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run))
+    two = list(manifest['Path'])[:2] # the session names 24; these 2 are what was asked for
+    seen = _open(run, tmp_path, monkeypatch, pt=two)
+    assert not seen['state']['opened'] and seen['paths'] == two
+
+
+def test_a_session_whose_files_have_moved_away_is_passed_over(run, tmp_path, monkeypatch):
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    good = _session(run, tmp_path)
+    fcs.session_write(good, list(manifest['Path']), str(run), name='250101_000000.fcsv')
+    stale = fcs.session_write(good, list(manifest['Path']), str(run), name='250102_000000.fcsv')
+    raw = json.loads(open(stale).read()) # the newest names files that are not there any more
+    for sample in raw['samples']:
+        sample['path'] = sample['path'].replace('.fcs', '.gone.fcs')
+    open(stale, 'w').write(json.dumps(raw))
+    seen = _open(run, tmp_path, monkeypatch, pt=str(run))
+    assert seen['state']['opened'] == '250101_000000.fcsv' # so the next newest is taken
+
+
+def test_a_run_with_no_saved_session_opens_on_the_library(run, tmp_path, monkeypatch):
+    seen = _open(run, tmp_path, monkeypatch, pt=str(run))
+    assert not seen['state']['opened'] and len(seen['paths']) == 24
+
+
+def test_a_session_opened_in_the_page_serves_the_files_the_run_never_held(run, tmp_path):
+    """the viewer started on nothing still opens a saved session, files and all."""
+    manifest = fcs.viewer_manifest(str(run), show=False)
+    saved = fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run))
+    paths = []  # the run was started with no -i, so the server holds no file at all
+    session = {'gates': [], 'mapping': 'per_specimen', 'out': str(tmp_path),
+               'root': str(run), 'samples': []}
+    handler = fcs._viewer_handler(session, paths, b'page', str(tmp_path), show=False)
+    httpd = socketserver.ThreadingTCPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{httpd.server_address[1]}'
+    try:
+        back = json.loads(_get(url + '/session/' + os.path.basename(saved))[1])
+        # every sample comes back with the index the page asks for its events by
+        assert [x['index'] for x in back['samples']] == list(range(len(manifest)))
+        assert paths == list(manifest['Path'])
+        first = _get(url + '/fcs/0')[1]
+        assert first[:6] == b'FCS3.1'
+        assert len(first) == os.path.getsize(manifest.loc[0, 'Path'])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_session_opened_twice_does_not_serve_the_same_file_twice(served, run):
+    """the run already holds these files, so opening the session names them where they are."""
+    url, tmp_path, manifest = served
+    saved = fcs.session_write(_session(run, tmp_path), list(manifest['Path']), str(run))
+    name = os.path.basename(saved)
+    first = json.loads(_get(url + '/session/' + name)[1])
+    again = json.loads(_get(url + '/session/' + name)[1])
+    assert [x['index'] for x in first['samples']] == list(range(len(manifest)))
+    assert [x['index'] for x in again['samples']] == [x['index'] for x in first['samples']]
+
+
+def test_viewer_page_opens_a_session_onto_a_run_that_holds_none_of_its_files():
+    page = open(fcs.viewer_html()).read()
+    # a sample the run never held is built from the index the server just gave it
+    assert "if (!t && isFinite(x.index))" in page
+    assert "url: 'fcs/' + x.index" in page and 'if (grew.length) addSamples(grew)' in page
+
+
+def test_viewer_page_names_the_gates_with_no_sample_picked():
+    page = open(fcs.viewer_html()).read()
+    # reading s.gateIdx with no sample selected is what broke opening a session from the page
+    assert 'pick a sample to see which one it is on' in page
+    assert 'this sample opened on' in page
+
+
 def test_the_viewer_can_rebind_a_named_port_at_once(run, monkeypatch):
     seen = {}
     def grab(state, paths, page, out, show):

@@ -1744,6 +1744,40 @@ def _viewer_export(spec: dict, paths: list, out: str) -> dict:
     return {'dir': folder, 'files': files, 'events': total, 'skipped': skipped,
             'population': spec.get('population') or ''}
 
+def _viewer_recent(lone, pt, out: str, show: bool) -> str:
+    """
+    _viewer_recent(): the newest saved session a run should come back up on, if there is one
+
+    Parameters:
+    lone: what -i named, already unwrapped from a 1-item list
+    pt: what -i named, as it was given
+    out (str): what -o named, if anything
+    show (bool): print the session picked up
+
+    Dependencies: os, session_list(), & session_read()
+
+    Returns: the .fcsv path, or None to start on the gate library
+
+    Note: only a folder, or nothing at all, picks 1 up. Files named 1 by 1 or a glob say what
+          the run is, & a session naming its own files would quietly replace them.
+    """
+    if isinstance(lone, str) and os.path.isdir(lone):
+        where = lone
+    elif pt is None:
+        where = out if isinstance(out, str) and os.path.isdir(out) else os.getcwd()
+    else:
+        return None
+    for candidate in session_list(where, show=False):
+        try: # a session whose files have all moved away is skipped, not raised over
+            if session_read(candidate, show=False)['samples']:
+                if show:
+                    print(f'Picking up {os.path.relpath(candidate, where)}, the newest saved '
+                          f'session here; -f starts on the gate library instead')
+                return candidate
+        except (OSError, ValueError, KeyError):
+            continue
+    return None
+
 def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: bool):
     '''
     _viewer_handler(): build the request handler viewer() serves the page & the run with
@@ -1754,7 +1788,12 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
     page (bytes): the viewer page
     out (str): directory the page's Save buttons write into
     show (bool): print a line per request
+
+    Note: paths grows when a saved session names a file the run was not started on, so the
+          page can open that session's samples without restarting the viewer.
     '''
+    grow = threading.Lock() # 2 tabs opening sessions at once must not race over paths
+
     class Handler(server.BaseHTTPRequestHandler):
 
         def _send(self, code: int, body: bytes, kind: str):
@@ -1785,10 +1824,20 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
                 if not hit:
                     return self._send(404, b'no such session', 'text/plain')
                 try:
-                    return self._send(200, json.dumps(session_read(hit, show=False)).encode(),
-                                      'application/json')
+                    data = session_read(hit, show=False)
                 except (OSError, ValueError) as e:
                     return self._send(400, str(e).encode(), 'text/plain')
+                with grow: # a file the run never held is served too, so the page can open it
+                    for item in data.get('samples', []):
+                        full = os.path.abspath(item.get('path') or '')
+                        if not full:
+                            continue
+                        known = {os.path.abspath(f): i for i, f in enumerate(paths)}
+                        if full not in known:
+                            known[full] = len(paths)
+                            paths.append(full)
+                        item['index'] = known[full]
+                return self._send(200, json.dumps(data).encode(), 'application/json')
             if route.startswith('/fcs/'):
                 try:
                     i = int(route[len('/fcs/'):])
@@ -1892,7 +1941,8 @@ def _viewer_handler(session: dict, paths: list, page: bytes, out: str, show: boo
     return Handler
 
 def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='normal_bubble',
-           session: str=None, out: str=None, port: int=0, browser: bool=True, show: bool=True):
+           session: str=None, fresh: bool=False, out: str=None, port: int=0, browser: bool=True,
+           show: bool=True):
     '''
     viewer(): open the gating viewer on a sample, a plate, or a whole run
 
@@ -1907,6 +1957,8 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
                                   (Default: 'normal_bubble'; see viewer_assign())
     session (str, optional): a saved .fcsv session to open on, or a folder to take the newest
                              one from (Default: None; pt may also be a .fcsv on its own)
+    fresh (bool, optional): start on the gate library rather than picking the run's newest
+                            saved session up (Default: False)
     out (str, optional): directory the page's Save buttons write into (Default: None; the
                          directory handed in, else the working directory)
     port (int, optional): port to serve on (Default: 0; a free one the operating system picks)
@@ -1919,11 +1971,17 @@ def viewer(pt: str | list=None, gates: str | list=None, gate_mapping: str='norma
 
     Note: the page runs in the browser & the server only hands it the files, so nothing leaves
           this machine. It serves on 127.0.0.1 until Ctrl-C.
+
+    Note: a run pointed at a folder, or at nothing at all, opens on that folder's newest saved
+          session when one is there, so the viewer comes back up where it was left. Naming
+          files 1 by 1, naming gates with -g, or passing fresh starts on the library instead.
     '''
     # a .fcsv names its own files, gates & which sample is on which, so it replaces all 3
     lone = pt[0] if isinstance(pt, (list, tuple)) and len(pt) == 1 else pt
     if session is None and isinstance(lone, str) and lone.lower().endswith(SESSION_EXT):
         session, pt = lone, None
+    if session is None and gates is None and not fresh:
+        session = _viewer_recent(lone, pt, out, show)
     saved = session_read(session, show=show) if session else None
     if saved:
         manifest = pd.DataFrame([
