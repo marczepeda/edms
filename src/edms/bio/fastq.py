@@ -2357,23 +2357,129 @@ def _iter_fastq_regions(fastq_dir: str, fastq_file: str, tally: dict, align_dims
     finally:
         handle.close()
 
-def _join_signature_parts(out_dir: str, fastq_name: str) -> pd.DataFrame:
+def _unified_part_schema(parts: list):
     """
-    _join_signature_parts(): the whole per-read table of a fastq file, from the blocks on disk
+    _unified_part_schema(): 1 schema every block can be written under
 
-    Each block was written as it was aligned, so this is where the one file everything downstream
-    reads gets put back together: in read order, & read with literal_eval so the per-event Phred
-    columns come back as the lists they were written from.
+    Blocks are written independently, so their schemas can differ in ways that are all legitimate:
+    a block whose reads all had a region has an int64 Phred column while one holding a read without
+    a region has a double, a block where a whole column is empty has arrow's 'null' type, & a block
+    repetitive enough for save_parquet() to dictionary-encode has a dictionary type where another
+    has plain text. A dictionary is flattened to the text it encodes (the parquet writer encodes
+    repeated text on its own anyway) & the rest are promoted against each other.
+
+    Parameters:
+    parts (list): block file paths
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    schemas = []
+    for pt in parts: # read_schema() reads the footer, not the reads
+        schema = pq.read_schema(pt)
+        schemas.append(pa.schema([pa.field(f.name, f.type.value_type if pa.types.is_dictionary(f.type) else f.type)
+                                  for f in schema]))
+    try:
+        return pa.unify_schemas(schemas, promote_options="permissive")
+    except TypeError: # pyarrow older than the promote_options argument
+        return pa.unify_schemas(schemas)
+
+def _write_signature_streamed(out_dir: str, fastq_name: str, signature_suf: str) -> str:
+    """
+    _write_signature_streamed(): write the finished Signature file straight from the blocks
+
+    Joining the blocks into 1 dataframe & writing that was the most expensive thing left in a run:
+    the alignment holds only a block at a time, but the finished table was still built whole in
+    memory to be written once. A block is read, written & let go of here instead, so the finished
+    file costs a block rather than a sample.
+
+    It is written in the part directory & moved into place, so a file in 'Signature' is still proof
+    that the fastq file was aligned all the way through.
 
     Parameters:
     out_dir (str): count_signatures() output directory
     fastq_name (str): fastq name (no suffix)
+    signature_suf (str): format to write
     """
     parts = signature_parts(out_dir=out_dir, fastq_name=fastq_name)
-    if len(parts)==0:
-        return pd.DataFrame()
-    frames = [io.get(pt=pt, literal_eval=True) for pt in parts]
-    return pd.concat(frames, ignore_index=True) if len(frames)>1 else frames[0]
+    pt = os.path.join(out_dir,'Signature', f'{fastq_name}{signature_suf}')
+    os.makedirs(os.path.dirname(pt), exist_ok=True)
+    tmp = os.path.join(_signature_part_dir(out_dir), f'{fastq_name}.writing{signature_suf}')
+
+    if len(parts)==0: # no reads: an empty table still has to be written, & needs its columns
+        io.save(obj=pd.DataFrame(), file=tmp)
+
+    elif signature_suf=='.parquet':
+        import pyarrow.parquet as pq
+        schema = _unified_part_schema(parts)
+        writer = pq.ParquetWriter(tmp, schema, compression='zstd')
+        try:
+            for part in parts:
+                writer.write_table(pq.read_table(part).cast(schema))
+        finally:
+            writer.close()
+
+    else: # .csv or .csv.gz: the header once, then every block's rows as they were written
+        opener = (lambda f, mode: gzip.open(f, mode)) if signature_suf.endswith('.gz') else (lambda f, mode: open(f, mode))
+        with opener(tmp,'wb') as out:
+            for i,part in enumerate(parts):
+                with opener(part,'rb') as handle:
+                    header = handle.readline() # a block always has one
+                    if i==0:
+                        out.write(header)
+                    shutil.copyfileobj(handle, out)
+
+    os.replace(tmp, pt)
+    for suf in SIGNATURE_SUFS:
+        if suf==signature_suf:
+            continue
+        stale = os.path.join(out_dir,'Signature', f'{fastq_name}{suf}')
+        if os.path.exists(stale):
+            os.remove(stale)
+            print(f'Removed {os.path.basename(stale)}: {fastq_name} is written as {signature_suf} now')
+    signature_part_clear(out_dir=out_dir, fastq_name=fastq_name) # the blocks are spent
+    return pt
+
+def signature_counting_columns(id_col: str, extra_phred: list, signature_col: str='Signature',
+                               n_extra_nt: int=0) -> list:
+    """
+    signature_counting_columns(): the per-read columns the counts are worked out from
+
+    Counting needs the outcome of each read & the Phred columns it takes medians of, & nothing
+    else. Reading only these off the disk leaves out what costs the most to hold: the per-event
+    Phred lists, the alignments, & the edit & exact columns of every threshold, none of which the
+    counts touch.
+
+    Parameters:
+    id_col (str): id column name
+    extra_phred (list): Phred thresholds above 0
+    signature_col (str, optional): signature column name (Default: 'Signature')
+    n_extra_nt (int, optional): extra nucleotide differences allowed (Default: 0)
+    """
+    # 'Signature' is what the per-read table calls it & what the per-position profile reads;
+    # signature_col is what the caller calls it & what the counts drop their empty rows on. They
+    # are the same name in every ordinary run, & both are here so neither use can miss it.
+    cols = ['Signature', signature_col, id_col]
+    cols += ['Read_Phred_min','Read_Phred_median','Read_Phred_mean','Read_Phred_max',
+             'Signature_Phred_min','Signature_Phred_median','Signature_Phred_mean','Signature_Phred_max']
+    cols += [f'{id_col}_Q{q}' for q in extra_phred]
+    if n_extra_nt>0:
+        cols.append('Exact_match')
+    return list(dict.fromkeys(cols)) # in order, without repeating a name
+
+def _read_signature_columns(pt: str, columns: list) -> pd.DataFrame:
+    """
+    _read_signature_columns(): read only these columns of a Signature file
+
+    Parameters:
+    pt (str): Signature file path
+    columns (list): columns to read
+    """
+    suf = io.file_format(pt)
+    if suf=='parquet':
+        import pyarrow.parquet as pq
+        have = set(pq.read_schema(pt).names) # a name the file does not hold raises in pyarrow
+        return io.read_parquet(pt, columns=[col for col in columns if col in have])
+    return pd.read_csv(pt, usecols=lambda col: col in columns)
 
 def _position_profile_from(df_fastq: pd.DataFrame, ref_seq: str, upto: int, align_dims: tuple,
                            position_reads: int, position_hits) -> tuple:
@@ -3140,18 +3246,24 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
             memories.append(memory_timer(task=f"{fastq_file} (region)"))
 
         # Create and save fastq_file dataframe w or w/o aligntments
+        counting_cols = signature_counting_columns(id_col=id_col, extra_phred=extra_phred,
+                                                   signature_col=signature_col, n_extra_nt=n_extra_nt)
         if recount_pt is None:
-            # Join the blocks into the 1 per-read file everything downstream already reads
-            df_fastq = _join_signature_parts(out_dir=out_dir, fastq_name=fastq_name)
-            _save_signature(obj=df_fastq, out_dir=out_dir, fastq_name=fastq_name, signature_suf=signature_suf)
-            # The reads this run did not align are in the blocks it read back, so their Signatures
-            # never passed through the loop that counts the per-position profile.
-            if position_profile and start_s>0:
-                position_reads, position_hits = _position_profile_from(
-                    df_fastq=df_fastq, ref_seq=ref_seq, upto=start_s, align_dims=align_dims,
-                    position_reads=position_reads, position_hits=position_hits)
+            # Write the 1 per-read file everything downstream reads, a block at a time
+            signature_pt = _write_signature_streamed(out_dir=out_dir, fastq_name=fastq_name,
+                                                     signature_suf=signature_suf)
         else: # Already written by the run that aligned it; counted here, not written again
-            df_fastq = io.get(pt=recount_pt, literal_eval=True)
+            signature_pt = recount_pt
+
+        # Only the columns the counts are worked out from come back off the disk
+        df_fastq = _read_signature_columns(pt=signature_pt, columns=counting_cols)
+
+        # The reads this run did not align never passed through the loop that counts the
+        # per-position profile, so their Signatures are counted off the file instead.
+        if recount_pt is None and position_profile and start_s>0:
+            position_reads, position_hits = _position_profile_from(
+                df_fastq=df_fastq, ref_seq=ref_seq, upto=start_s, align_dims=align_dims,
+                position_reads=position_reads, position_hits=position_hits)
         memories.append(memory_timer(task=f"{fastq_name} (alignment/signature)"))
 
         # Per-position difference rate for this fastq file
