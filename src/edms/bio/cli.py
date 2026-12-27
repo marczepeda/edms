@@ -720,6 +720,7 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_count_region.add_argument("-p","--plot_suf", type=str, default=None, help="Plot file suffix (Default: None => no plot, '.all' => .png, .pdf, & .svg)")
     parser_fastq_count_region.add_argument("-s","--show", action="store_true", help="Display plots interactively", default=False)
     parser_fastq_count_region.add_argument("-e","--exact", action="store_true", help="Perform exact matching only", default=False)
+    parser_fastq_count_region.add_argument("-rs", "--resume", action=argparse.BooleanOptionalAction, default=True, help="Pick earlier runs up: skip a fastq file that was aligned all the way through, & carry a killed one on from the read its checkpoint reached (Default: True)")
     parser_fastq_count_region.add_argument("-sh", "--sh", action="store_true", help="Combine output log files into a single file in working directory (Default: False)", default=False)
 
     # count_alignments() [alignments]:
@@ -739,6 +740,7 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_count_alignments.add_argument("-p","--plot_suf", type=str, default=None, help="Plot file suffix (Default: None => no plot, '.all' => .png, .pdf, & .svg)")
     parser_fastq_count_alignments.add_argument("-s","--show", action="store_true", help="Show plots interactively")
     parser_fastq_count_alignments.add_argument("-e","--exact", action="store_true", help="Perform exact matching only", default=False)
+    parser_fastq_count_alignments.add_argument("-rs", "--resume", action=argparse.BooleanOptionalAction, default=True, help="Pick earlier runs up: skip a fastq file that was aligned all the way through, & carry a killed one on from the read its checkpoint reached (Default: True)")
     parser_fastq_count_alignments.add_argument("-sh", "--sh", action="store_true", help="Combine output log files into a single file in working directory (Default: False)", default=False)
 
     # plot_paired():

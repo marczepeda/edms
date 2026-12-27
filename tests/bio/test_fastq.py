@@ -2374,3 +2374,169 @@ def test_a_fastq_with_no_motif_rows_still_streams(tmp_path):
     assert tally['processed'] == 3
     assert tally['empty'] == 1
     assert tally['regions'] == 2
+
+
+# =========================================================================== #
+# count_region() / count_alignments(): picking a killed run back up
+# =========================================================================== #
+def _cr_kill_after(n):
+    """Make the aligner raise once it has been called n times, as a time or memory limit would,
+    and give back a callable that puts it straight."""
+    real = fastq.PairwiseAligner.align
+    calls = {"n": 0}
+
+    def killed(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] > n:
+            raise MemoryError("simulated kill")
+        return real(self, *a, **k)
+
+    fastq.PairwiseAligner.align = killed
+    return lambda: setattr(fastq.PairwiseAligner, "align", real)
+
+
+def _cr_run_alignments(fq_dir, out_dir, **kw):
+    fastq.count_alignments(df_ref=_cr_library(), align_col="Align", id_col="ID",
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), **kw)
+
+
+def test_a_killed_run_leaves_a_checkpoint_and_no_finished_table(tmp_path):
+    fq_dir = _cr_write(tmp_path / "fq", [CR_R1, CR_R2] * 6)
+    out_dir = tmp_path / "out"
+    restore = _cr_kill_after(5)
+    try:
+        with pytest.raises(MemoryError):
+            _cr_run_alignments(fq_dir, out_dir, align_ckpt=2, exact=True)
+    finally:
+        restore()
+    assert not fastq.align_done(out_dir=str(out_dir), fastq_name="s1"), \
+        "a table in out_dir should mean the pass ran to the end"
+    assert os.path.exists(fastq._align_part_pt(out_dir=str(out_dir), fastq_name="s1"))
+    part = io.get(pt=fastq._align_part_pt(out_dir=str(out_dir), fastq_name="s1"), literal_eval=True)
+    for col in ['Align', 'alignments', 'reads_aligned', 'mismatch_num', 'mismatch_pos',
+                fastq.ALIGN_UPTO_COL]:
+        assert col in part.columns, f"{col} is not in the checkpoint, so it cannot be resumed from"
+
+
+def test_a_resumed_run_gives_what_an_uninterrupted_one_gives(tmp_path):
+    reads = [CR_R1, CR_R2, CR_R1, CR_R1, CR_R2, CR_R1, CR_R2, CR_R1, CR_R1, CR_R2, CR_R1, CR_R2]
+    whole_dir = tmp_path / "whole"
+    _cr_run_alignments(_cr_write(whole_dir / "fq", reads), whole_dir / "out",
+                       align_ckpt=3, exact=True)
+    whole = io.get(pt=os.path.join(str(whole_dir / "out"), "s1.csv"), literal_eval=True)
+
+    killed_dir = tmp_path / "killed"
+    fq_dir = _cr_write(killed_dir / "fq", reads)
+    out_dir = killed_dir / "out"
+    restore = _cr_kill_after(7)
+    try:
+        with pytest.raises(MemoryError):
+            _cr_run_alignments(fq_dir, out_dir, align_ckpt=3, exact=True)
+    finally:
+        restore()
+    _cr_run_alignments(fq_dir, out_dir, align_ckpt=3, exact=True)   # pick it back up
+    resumed = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    assert resumed.equals(whole), "resuming changed the answer"
+    assert not os.path.exists(fastq._align_part_pt(out_dir=str(out_dir), fastq_name="s1")), \
+        "the checkpoint should be spent once the table is written"
+
+
+def test_a_resumed_run_does_not_align_the_same_read_twice(tmp_path):
+    reads = [CR_R1, CR_R2] * 6
+    fq_dir = _cr_write(tmp_path / "fq", reads)
+    out_dir = tmp_path / "out"
+    restore = _cr_kill_after(7)
+    try:
+        with pytest.raises(MemoryError):
+            _cr_run_alignments(fq_dir, out_dir, align_ckpt=3, exact=True)
+    finally:
+        restore()
+    before = io.get(pt=fastq._align_part_pt(out_dir=str(out_dir), fastq_name="s1"),
+                    literal_eval=True)
+    done = int(before[fastq.ALIGN_UPTO_COL].iloc[0])
+    assert 0 < done < len(reads), f"the kill left nothing useful to resume from: {done}"
+
+    aligned = {"n": 0}
+    real = fastq.PairwiseAligner.align
+
+    def counted(self, *a, **k):
+        aligned["n"] += 1
+        return real(self, *a, **k)
+    fastq.PairwiseAligner.align = counted
+    try:
+        _cr_run_alignments(fq_dir, out_dir, align_ckpt=3, exact=True)
+    finally:
+        fastq.PairwiseAligner.align = real
+    assert aligned["n"] == len(reads) - done, (
+        f"the second run aligned {aligned['n']} reads; {len(reads) - done} were left")
+    resumed = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    assert dict(zip(resumed['Align'], resumed['alignments'])) == {CR_R1: 6, CR_R2: 6}
+    assert dict(zip(resumed['Align'], resumed['reads_aligned'])) == {
+        CR_R1: list(range(0, 12, 2)), CR_R2: list(range(1, 12, 2))}
+
+
+def test_a_finished_sample_is_skipped_and_keeps_its_stats_row(tmp_path):
+    fq_dir = _cr_write(tmp_path / "fq", [CR_R1, CR_R1], name="s1.fastq")
+    out_dir = tmp_path / "out"
+    _cr_run_alignments(fq_dir, out_dir, exact=True)
+    _cr_write(fq_dir, [CR_R2], name="s2.fastq")      # a 2nd sample turns up later
+
+    aligned = {"n": 0}
+    real = fastq.PairwiseAligner.align
+
+    def counted(self, *a, **k):
+        aligned["n"] += 1
+        return real(self, *a, **k)
+    fastq.PairwiseAligner.align = counted
+    try:
+        _cr_run_alignments(fq_dir, out_dir, exact=True)
+    finally:
+        fastq.PairwiseAligner.align = real
+    assert aligned["n"] == 1, f"s1 was aligned again: {aligned['n']} alignments for 1 new read"
+    stats = _cr_stats(out_dir, '.count_alignments')
+    assert sorted(stats['file']) == ['s1', 's2'], "the skipped sample lost its stats row"
+    assert dict(zip(stats['file'], stats['reads_total'])) == {'s1': 2, 's2': 1}
+
+
+def test_resume_off_aligns_every_sample_again(tmp_path):
+    fq_dir = _cr_write(tmp_path / "fq", [CR_R1, CR_R2])
+    out_dir = tmp_path / "out"
+    _cr_run_alignments(fq_dir, out_dir, exact=True)
+
+    aligned = {"n": 0}
+    real = fastq.PairwiseAligner.align
+
+    def counted(self, *a, **k):
+        aligned["n"] += 1
+        return real(self, *a, **k)
+    fastq.PairwiseAligner.align = counted
+    try:
+        _cr_run_alignments(fq_dir, out_dir, exact=True, resume=False)
+    finally:
+        fastq.PairwiseAligner.align = real
+    assert aligned["n"] == 2, f"resume=False skipped something: {aligned['n']} alignments for 2 reads"
+    stats = _cr_stats(out_dir, '.count_alignments')
+    assert list(stats['file']) == ['s1'], "resume=False should not carry earlier rows over"
+
+
+def test_count_region_resumes_too(tmp_path):
+    reads = [CR_R1, CR_R2] * 5
+    whole, _ = _cr_region(tmp_path / "whole", reads, align_ckpt=3, exact=True)
+
+    killed_dir = tmp_path / "killed"
+    fq_dir = _cr_write(killed_dir / "fq", reads, flanked=True)
+    m5, m3 = _cr_motifs(reads)
+    out_dir = killed_dir / "out"
+    restore = _cr_kill_after(6)
+    try:
+        with pytest.raises(MemoryError):
+            fastq.count_region(df_ref=_cr_library(), align_col="Align", id_col="ID",
+                               fastq_dir=str(fq_dir), df_motif5=m5, df_motif3=m3,
+                               out_dir=str(out_dir), align_ckpt=3, exact=True)
+    finally:
+        restore()
+    fastq.count_region(df_ref=_cr_library(), align_col="Align", id_col="ID",
+                       fastq_dir=str(fq_dir), df_motif5=m5, df_motif3=m3,
+                       out_dir=str(out_dir), align_ckpt=3, exact=True)
+    resumed = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    assert resumed.equals(whole), "resuming count_region changed the answer"

@@ -870,10 +870,158 @@ def plot_motif(df: pd.DataFrame | str, out_dir: str=None, plot_suf='.all',numeri
     if return_df: return (df_mismatches,df_locations,df_windows)
 
 ### Region/read alignments: spacer,..., & ngRNA-epegRNA
+ALIGN_PART_DIR = '.part'
+COUNT_REGION_STATS_COLS = ['file', 'reads_total', 'reads_processed',
+                           'reads_w_region', 'reads_wo_motif5', 'reads_wo_motif3', 'reads_w_motif_overlap',
+                           'reads_processed_fraction', 'reads_w_region_fraction',
+                           'reads_processed_percent', 'reads_w_region_percent']
+COUNT_ALIGNMENTS_STATS_COLS = ['file', 'reads_total',
+                               'reads_processed', 'reads_empty', 'reads_nonempty', 'reads_aligned',
+                               'reads_processed_fraction', 'reads_empty_fraction', 'reads_nonempty_fraction', 'reads_aligned_fraction',
+                               'reads_processed_percent', 'reads_empty_percent', 'reads_nonempty_percent', 'reads_aligned_percent']
+ALIGN_STATS_PROGRESS = '.stats_progress.csv'
+ALIGN_UPTO_COL = 'reads_aligned_upto'
+
+def _align_part_dir(out_dir: str) -> str:
+    """_align_part_dir(): where a run that is still going keeps its working files"""
+    return os.path.join(out_dir, ALIGN_PART_DIR)
+
+def _align_part_pt(out_dir: str, fastq_name: str) -> str:
+    """_align_part_pt(): the checkpoint of a fastq file that has not been aligned all the way"""
+    return os.path.join(_align_part_dir(out_dir), f'{fastq_name}.csv')
+
+def align_done(out_dir: str, fastq_name: str) -> bool:
+    """
+    align_done(): has this fastq file already been aligned all the way through?
+
+    The checkpoint used to be written to the finished file's own path, so a table in out_dir could
+    be either a sample that finished or a sample that was killed half way. They are kept apart now:
+    a checkpoint lives in the part directory & the finished table is moved into place in 1 step, so
+    a table in out_dir is proof the pass ran to the end.
+
+    Parameters:
+    out_dir (str): count_region()/count_alignments() output directory
+    fastq_name (str): fastq name (no suffix)
+    """
+    return os.path.exists(os.path.join(out_dir, f'{fastq_name}.csv'))
+
+def align_part_clear(out_dir: str, fastq_name: str):
+    """
+    align_part_clear(): throw away a fastq file's checkpoint
+
+    Parameters:
+    out_dir (str): count_region()/count_alignments() output directory
+    fastq_name (str): fastq name (no suffix)
+    """
+    pt = _align_part_pt(out_dir=out_dir, fastq_name=fastq_name)
+    if os.path.exists(pt):
+        os.remove(pt)
+
+def _restore_alignment_state(out_dir: str, fastq_name: str, align_col: str) -> tuple:
+    """
+    _restore_alignment_state(): pick an alignment pass up from its checkpoint
+
+    Everything the pass accumulates is in the checkpoint already -- the count per reference, the
+    read indexes behind it, the uncovered positions & their total -- so a killed run does not have
+    to align those reads again. What is NOT in the table is how far the pass had got, because
+    reads_processed counts the reads the stream had handed over, which is 1 ahead of the reads the
+    alignment had finished with. That index is written into the checkpoint as its own column.
+
+    Returns (dc_alignments, dc_aligned_reads, dc_mismatch_num, dc_mismatch_pos, start_s), or None
+    when there is no checkpoint to pick up.
+
+    Parameters:
+    out_dir (str): count_region()/count_alignments() output directory
+    fastq_name (str): fastq name (no suffix)
+    align_col (str): align column name in the annotated reference library
+    """
+    pt = _align_part_pt(out_dir=out_dir, fastq_name=fastq_name)
+    if not os.path.exists(pt):
+        return None
+    df = io.get(pt=pt, literal_eval=True)
+    for col in [align_col, 'alignments', 'reads_aligned', 'mismatch_num', 'mismatch_pos', ALIGN_UPTO_COL]:
+        if col not in df.columns:
+            print(f'Warning: {os.path.basename(pt)} has no {col} column; starting {fastq_name} over')
+            return None
+    dc_alignments = {ref:int(n) for ref,n in zip(df[align_col], df['alignments'])}
+    dc_aligned_reads = {ref:list(reads) for ref,reads in zip(df[align_col], df['reads_aligned'])}
+    dc_mismatch_num = {ref:int(n) for ref,n in zip(df[align_col], df['mismatch_num'])}
+    dc_mismatch_pos = {ref:Counter({int(pos):int(n) for pos,n in (counts or {}).items()})
+                       for ref,counts in zip(df[align_col], df['mismatch_pos'])}
+    return dc_alignments, dc_aligned_reads, dc_mismatch_num, dc_mismatch_pos, int(df[ALIGN_UPTO_COL].iloc[0])
+
+def _align_stats_pt(out_dir: str) -> str:
+    """_align_stats_pt(): where the stats rows of samples that finished are kept between runs"""
+    return os.path.join(_align_part_dir(out_dir), ALIGN_STATS_PROGRESS)
+
+def _align_stats_read(out_dir: str, columns: list) -> list:
+    """
+    _align_stats_read(): the stats rows of samples earlier runs finished
+
+    A resumed run skips the samples it already did, so their counts never pass through it again.
+    They are kept here instead, & go into the stats file with this run's own.
+
+    Parameters:
+    out_dir (str): count_region()/count_alignments() output directory
+    columns (list): stats columns, in order
+    """
+    pt = _align_stats_pt(out_dir)
+    if not os.path.exists(pt):
+        return []
+    df = io.get(pt=pt)
+    if [col for col in columns if col not in df.columns]:
+        print(f'Warning: {ALIGN_STATS_PROGRESS} does not match these stats; its rows are left out')
+        return []
+    return [tuple(row) for row in df[columns].itertuples(index=False, name=None)]
+
+def _align_stats_append(out_dir: str, columns: list, row: tuple):
+    """
+    _align_stats_append(): keep 1 finished sample's stats row for a run that picks up after this one
+
+    Parameters:
+    out_dir (str): count_region()/count_alignments() output directory
+    columns (list): stats columns, in order
+    row (tuple): the finished sample's row
+    """
+    rows = _align_stats_read(out_dir=out_dir, columns=columns) + [row]
+    os.makedirs(_align_part_dir(out_dir), exist_ok=True)
+    io.save(obj=pd.DataFrame(rows, columns=columns), file=_align_stats_pt(out_dir))
+
+def _align_start(out_dir: str, resume: bool, stats_cols: list) -> list:
+    """
+    _align_start(): the stats rows already on disk, & a clean slate when resume is off
+
+    Parameters:
+    out_dir (str): count_region()/count_alignments() output directory
+    resume (bool): pick earlier runs up, rather than starting every sample over
+    stats_cols (list): stats columns, in order
+    """
+    if resume:
+        return _align_stats_read(out_dir=out_dir, columns=stats_cols)
+    part_dir = _align_part_dir(out_dir) # resume off means start over, so nothing is carried
+    if os.path.isdir(part_dir):
+        print(f'resume=False: clearing {ALIGN_PART_DIR}, so every sample is aligned again')
+        shutil.rmtree(part_dir)
+    return []
+
+def _align_skip(out_dir: str, fastq_name: str, resume: bool) -> bool:
+    """
+    _align_skip(): has an earlier run already finished this fastq file?
+
+    Parameters:
+    out_dir (str): count_region()/count_alignments() output directory
+    fastq_name (str): fastq name (no suffix)
+    resume (bool): pick earlier runs up, rather than starting every sample over
+    """
+    if resume and align_done(out_dir=out_dir, fastq_name=fastq_name):
+        print(f'{fastq_name} was already aligned all the way through; skipping it')
+        return True
+    return False
+
 def mismatch_alignments(align_col: str, out_dir: str, fastq_name: str,
                         fastq_df_ref: pd.DataFrame, dc_alignments: dict, dc_aligned_reads: dict,
                         dc_alignments_mismatch_pos: dict, dc_alignments_mismatch_num: dict, 
-                        return_df: bool=False, exact: bool=False) -> pd.DataFrame:
+                        return_df: bool=False, exact: bool=False, part_at: int=None) -> pd.DataFrame:
     '''
     mismatch_alignments(): Compute & save mismatch number and position per alignment; enables checkpoints
 
@@ -889,6 +1037,9 @@ def mismatch_alignments(align_col: str, out_dir: str, fastq_name: str,
     dc_alignments_mismatch_num (dict): dictionary of mismatch numbers
     return_df (bool, optional): return dataframe (Default: False)
     exact (bool): perform exact matching only
+    part_at (int, optional): reads whose alignment is finished; given one, this is a checkpoint &
+                             goes to the part directory carrying that index, rather than the
+                             finished table (Default: None => the finished table)
     
     Dependencies: count_region(), count_alignments(), perform_alignments(), pandas, tidy
     '''
@@ -921,14 +1072,28 @@ def mismatch_alignments(align_col: str, out_dir: str, fastq_name: str,
         df_fastq['mismatch_num_per_alignment'] = mismatch_num_per_alignment_ls
         df_fastq['mismatch_pos_per_alignment'] = mismatch_pos_per_alignment_ls
     
-    # Save & return fastq dataframe
+    # Save & return fastq dataframe. Either way it is written in the part directory & moved into
+    # place, so neither file is ever seen half written.
     print('Save & return fastq dataframe')
-    io.save(obj=df_fastq, file=os.path.join(out_dir, f'{fastq_name}.csv'))
+    part_dir = _align_part_dir(out_dir)
+    os.makedirs(part_dir, exist_ok=True)
+    if part_at is not None: # A checkpoint, carrying how far the pass got
+        df_fastq = df_fastq.copy()
+        df_fastq[ALIGN_UPTO_COL] = [part_at]*len(df_fastq)
+        pt = _align_part_pt(out_dir=out_dir, fastq_name=fastq_name)
+    else: # The finished table; a file at this path means the pass ran to the end
+        pt = os.path.join(out_dir, f'{fastq_name}.csv')
+    tmp = os.path.join(part_dir, f'{fastq_name}.writing.csv')
+    io.save(obj=df_fastq, file=tmp)
+    os.makedirs(os.path.dirname(pt), exist_ok=True)
+    os.replace(tmp, pt)
+    if part_at is None: # The checkpoint is spent
+        align_part_clear(out_dir=out_dir, fastq_name=fastq_name)
     if return_df: return df_fastq
 
 def perform_alignments(align_col: str, out_dir: str, fastq_name: str, fastq_df_ref: pd.DataFrame,
                        aligner: PairwiseAligner, seqs, memories: list, align_ckpt: int, exact: bool,
-                       tally: dict=None, align_dims: tuple=(0,0)) -> pd.DataFrame:
+                       tally: dict=None, align_dims: tuple=(0,0), resume: bool=True) -> pd.DataFrame:
     '''
     perform_alignments(): perform alignments on fastq reads using PairwiseAligner and compute mismatches using mismatch_alignments()
 
@@ -947,6 +1112,8 @@ def perform_alignments(align_col: str, out_dir: str, fastq_name: str, fastq_df_r
                             totals are written onto the table here, once they are known (Default:
                             None => the caller has already written them)
     align_dims (tuple, optional): (start_i, end_i) the run is aligning (Default: (0,0) => all)
+    resume (bool, optional): pick up from a checkpoint this fastq file already has, rather than
+                             aligning it from the 1st read again (Default: True)
     
     Dependencies: Bio.SeqIO, gzip, os, pandas, Bio.Seq.Seq, Bio.PairwiseAligner, count_region(), count_alignments(), perform_alignments(), io, tidy
     '''
@@ -960,9 +1127,21 @@ def perform_alignments(align_col: str, out_dir: str, fastq_name: str, fastq_df_r
     # was as a histogram over the reference, which is what it now holds.
     dc_alignments_mismatch_pos = {ref:Counter() for ref in fastq_df_ref[align_col]}
 
+    # Pick up where a killed run left off, if it left anything
+    start_s = 0
+    if resume:
+        restored = _restore_alignment_state(out_dir=out_dir, fastq_name=fastq_name, align_col=align_col)
+        if restored is not None:
+            dc_alignments, dc_aligned_reads, dc_alignments_mismatch_num, dc_alignments_mismatch_pos, start_s = restored
+            print(f'Resuming {fastq_name} from read {start_s+1}')
+
     # The file is no longer read before this loop, so how many reads there are is not known yet.
+    # The reads before start_s are still parsed -- the stream has to run past them to reach the
+    # rest, & the counts of the whole file are rebuilt as it does -- but they are not aligned again.
     for s,seq in enumerate(seqs): # Iterate though sequences
-        if s==0: # Initial alignment status
+        if s<start_s:
+            continue
+        if s==start_s: # Initial alignment status
             print(f'{s+1} reads in')
         elif s%align_ckpt==0: # Alignment status; save checkpoint
             print(f'{s+1} reads in')
@@ -970,7 +1149,8 @@ def perform_alignments(align_col: str, out_dir: str, fastq_name: str, fastq_df_r
                 _attach_read_totals(fastq_df_ref=fastq_df_ref, tally=tally, align_dims=align_dims)
             mismatch_alignments(align_col=align_col, out_dir=out_dir, fastq_name=fastq_name, fastq_df_ref=fastq_df_ref,
                                 dc_alignments=dc_alignments, dc_aligned_reads=dc_aligned_reads,
-                                dc_alignments_mismatch_pos=dc_alignments_mismatch_pos, dc_alignments_mismatch_num=dc_alignments_mismatch_num, exact=exact)
+                                dc_alignments_mismatch_pos=dc_alignments_mismatch_pos, dc_alignments_mismatch_num=dc_alignments_mismatch_num, exact=exact,
+                                part_at=s) # reads 0..s-1 are done; read s has not been aligned yet
             memories.append(memory_timer(task=f"{fastq_name} (align {s+1} reads in)"))
 
         if seq is None: # Missing region or empty read
@@ -1092,7 +1272,8 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
                  fastq_dir: str, df_motif5: pd.DataFrame | str, df_motif3: pd.DataFrame | str,
                  out_dir: str, fastq_col: str=None, match_score: float = 2, mismatch_score: float = -1, 
                  open_gap_score: float = -10, extend_gap_score: float = -0.1, align_dims: tuple=(0,0),
-                 align_ckpt: int=10000, plot_suf: str=None, show: bool=False, return_dc: bool=False, exact: bool=False, sh: bool=False,
+                 align_ckpt: int=10000, plot_suf: str=None, show: bool=False, return_dc: bool=False, exact: bool=False,
+                 resume: bool=True, sh: bool=False,
                  **plot_kwargs) -> dict[pd.DataFrame]:
     ''' 
     count_region(): align read region from fastq directory to the annotated library with mismatches; plot and return fastq alignments dictionary
@@ -1116,6 +1297,9 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     show (bool, optional): show plots (Default: False)
     return_dc (bool, optional): return fastqs dictionary (Default: False)
     exact (bool, optional): perform exact matching only (Default: False)
+    resume (bool, optional): carry on from what earlier runs finished -- skip a fastq file that was
+                             aligned all the way through, & pick a killed one up from its
+                             checkpoint (Default: True)
     sh (bool, optional): combine output log files into a single file in working directory (Default: False)
     **plot_kwargs (optional): plot key word arguments
 
@@ -1175,9 +1359,10 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     if not isinstance(align_ckpt, int) or align_ckpt <= 0:
         raise ValueError(f"align_ckpt={align_ckpt} needs to be a positive integer")
     
-    # Memory & stats reporting
+    # Memory & stats reporting. A resumed run never sees the samples it skipped, so their rows
+    # come back from the part directory rather than from this pass.
     memories = []
-    stats = []
+    stats = _align_start(out_dir=out_dir, resume=resume, stats_cols=COUNT_REGION_STATS_COLS)
 
     # Make fastqs dictionary
     if return_dc: fastqs = dict()
@@ -1190,6 +1375,9 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
             fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
         else: # Not a fastq file
             print("Not a fastq file")
+            continue
+        if _align_skip(out_dir=out_dir, fastq_name=fastq_name, resume=resume): # Done by an earlier run
+            if return_dc: fastqs[fastq_name] = io.get(pt=os.path.join(out_dir, f'{fastq_name}.csv'), literal_eval=True)
             continue
         fastq_motif5 = df_motif5[df_motif5['fastq_file']==fastq_file].reset_index(drop=True) # Isolate fastq motif5 info
         fastq_motif3 = df_motif3[df_motif3['fastq_file']==fastq_file].reset_index(drop=True) # Isolate fastq motif3 info
@@ -1206,17 +1394,19 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
         # Perform alignments, compute mismatches, & append to fastq dataframe to dictionary
         df_fastq = perform_alignments(align_col=align_col, out_dir=out_dir, fastq_name=fastq_name, fastq_df_ref=fastq_df_ref,
                                       aligner=aligner, seqs=seqs, memories=memories, align_ckpt=align_ckpt, exact=exact,
-                                      tally=tally, align_dims=align_dims)
+                                      tally=tally, align_dims=align_dims, resume=resume)
         if return_dc: fastqs[fastq_name]=df_fastq
 
         # Now the pass is over, the read counts are known
         reads = tally['reads']
         processed_reads = tally['processed']
         print(f'{fastq_name}:\t{processed_reads} reads\t=>\t{tally["regions"]} reads;\t{tally["missing5"]} missing motif5;\t{tally["missing3"]} missing motif3;\t{tally["overlap53"]} motif overlaps')
-        stats.append((fastq_name, reads, processed_reads,
-                    tally['regions'], tally['missing5'], tally['missing3'], tally['overlap53'],
-                    processed_reads/reads, tally['regions']/processed_reads,
-                    processed_reads/reads*100, tally['regions']/processed_reads*100))
+        row = (fastq_name, reads, processed_reads,
+               tally['regions'], tally['missing5'], tally['missing3'], tally['overlap53'],
+               processed_reads/reads, tally['regions']/processed_reads,
+               processed_reads/reads*100, tally['regions']/processed_reads*100)
+        stats.append(row)
+        _align_stats_append(out_dir=out_dir, columns=COUNT_REGION_STATS_COLS, row=row) # for a later run
         memories.append(memory_timer(task=f"{fastq_name} (region/aligned)"))
 
         # Plot mismatch position per alignment
@@ -1226,10 +1416,7 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
         
     # Save and return
     memories.append(memory_timer(task='count_region()'))
-    io.save(obj=pd.DataFrame(stats, columns=['file', 'reads_total', 'reads_processed',
-                                            'reads_w_region', 'reads_wo_motif5', 'reads_wo_motif3', 'reads_w_motif_overlap',
-                                            'reads_processed_fraction', 'reads_w_region_fraction',
-                                            'reads_processed_percent', 'reads_w_region_percent']),
+    io.save(obj=pd.DataFrame(stats, columns=COUNT_REGION_STATS_COLS),
             file=os.path.join(out_dir,'.count_region', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_stats.csv'))
     io.save(obj=pd.DataFrame(memories, columns=['Task','Memory, MB','Time, s']),
             file=os.path.join(out_dir,'.count_region', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_memories.csv'))
@@ -1239,7 +1426,8 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
 def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
                      fastq_dir: str, out_dir: str, fastq_col: str=None, match_score: float = 2, mismatch_score: float = -1, 
                      open_gap_score: float = -10, extend_gap_score: float = -0.1, align_dims: tuple=(0,0),
-                     align_ckpt: int=10000, plot_suf: str=None, show: bool=False, return_dc: bool=False, exact: bool=False, sh: bool=False,
+                     align_ckpt: int=10000, plot_suf: str=None, show: bool=False, return_dc: bool=False, exact: bool=False,
+                     resume: bool=True, sh: bool=False,
                      **plot_kwargs) -> dict[pd.DataFrame]:
     ''' 
     count_alignments(): align reads from fastq directory to annotated library with mismatches; plot and return fastq alignments dictionary
@@ -1261,6 +1449,9 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     show (bool, optional): show plots (Default: False)
     return_dc (bool, optional): return fastqs dictionary (Default: False)
     exact (bool, optional): perform exact matching only (Default: False)
+    resume (bool, optional): carry on from what earlier runs finished -- skip a fastq file that was
+                             aligned all the way through, & pick a killed one up from its
+                             checkpoint (Default: True)
     sh (bool, optional): combine output log files into a single file in working directory (Default: False)
     **plot_kwargs (optional): plot key word arguments
 
@@ -1291,9 +1482,10 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
             raise Exception(f'Missing fastq column: {fastq_col}')
     df_ref[align_col] = df_ref[align_col].str.upper() 
     
-    # Memory & stats reporting
+    # Memory & stats reporting. A resumed run never sees the samples it skipped, so their rows
+    # come back from the part directory rather than from this pass.
     memories = []
-    stats = []
+    stats = _align_start(out_dir=out_dir, resume=resume, stats_cols=COUNT_ALIGNMENTS_STATS_COLS)
 
     # Make fastqs dictionary
     if return_dc: fastqs = dict()
@@ -1306,6 +1498,9 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
             fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
         else: # Not a fastq file
             print("Not a fastq file")
+            continue
+        if _align_skip(out_dir=out_dir, fastq_name=fastq_name, resume=resume): # Done by an earlier run
+            if return_dc: fastqs[fastq_name] = io.get(pt=os.path.join(out_dir, f'{fastq_name}.csv'), literal_eval=True)
             continue
         if fastq_col is not None: fastq_df_ref = df_ref[df_ref[fastq_col]==fastq_file].reset_index(drop=True) # Isolate fastq reference library info (if needed)
         else: fastq_df_ref = df_ref.copy()
@@ -1320,7 +1515,7 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
         # Perform alignments, compute mismatches, & append to fastq dataframe to dictionary
         df_fastq = perform_alignments(align_col=align_col, out_dir=out_dir, fastq_name=fastq_name, fastq_df_ref=fastq_df_ref,
                                       aligner=aligner, seqs=seqs, memories=memories, align_ckpt=align_ckpt, exact=exact,
-                                      tally=tally, align_dims=align_dims)
+                                      tally=tally, align_dims=align_dims, resume=resume)
         if return_dc: fastqs[fastq_name]=df_fastq
 
         # Now the pass is over, the read counts are known
@@ -1332,10 +1527,12 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
         print(f'{fastq_name}:\t{reads} reads;\t {processed_reads} processed reads;\t {nonempty_reads} nonempty reads;\t{empty_reads} empty reads')
         print(f'{fastq_name}:\t{reads} reads;\t {processed_reads} processed reads;\t {aligned_reads} aligned reads')
         memories.append(memory_timer(task=f"{fastq_name} (reads/aligned)"))
-        stats.append((fastq_name, reads,
-                    processed_reads, empty_reads, nonempty_reads, aligned_reads,
-                    processed_reads/reads, empty_reads/processed_reads, nonempty_reads/processed_reads, aligned_reads/processed_reads,
-                    processed_reads/reads*100, empty_reads/processed_reads*100, nonempty_reads/processed_reads*100, aligned_reads/processed_reads*100))
+        row = (fastq_name, reads,
+               processed_reads, empty_reads, nonempty_reads, aligned_reads,
+               processed_reads/reads, empty_reads/processed_reads, nonempty_reads/processed_reads, aligned_reads/processed_reads,
+               processed_reads/reads*100, empty_reads/processed_reads*100, nonempty_reads/processed_reads*100, aligned_reads/processed_reads*100)
+        stats.append(row)
+        _align_stats_append(out_dir=out_dir, columns=COUNT_ALIGNMENTS_STATS_COLS, row=row) # for a later run
 
         # Plot mismatch position per alignment
         if plot_suf is not None: 
@@ -1344,10 +1541,7 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
 
     # Save and return
     memories.append(memory_timer(task='count_alignments()'))
-    io.save(obj=pd.DataFrame(stats, columns=['file', 'reads_total', 
-                                            'reads_processed', 'reads_empty', 'reads_nonempty', 'reads_aligned',
-                                            'reads_processed_fraction', 'reads_empty_fraction', 'reads_nonempty_fraction', 'reads_aligned_fraction',
-                                            'reads_processed_percent', 'reads_empty_percent', 'reads_nonempty_percent', 'reads_aligned_percent']),
+    io.save(obj=pd.DataFrame(stats, columns=COUNT_ALIGNMENTS_STATS_COLS),
             file=os.path.join(out_dir,'.count_alignments', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_stats.csv'))
     io.save(obj=pd.DataFrame(memories, columns=['Task','Memory, MB','Time, s']),
             file=os.path.join(out_dir,'.count_alignments', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_memories.csv'))
