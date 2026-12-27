@@ -119,3 +119,87 @@ def test_make_html_index_output_file_relative_to_dir(tmp_path):
     out_path = ht.make_html_index(dir=str(tmp_path), file="custom_index.html", preview=False)
     assert out_path == tmp_path / "custom_index.html"
     assert out_path.exists()
+
+
+# ------------------------------ markdown -> PDF ------------------------------
+# md_to_html() is pure and tested properly; md_to_pdf() needs a browser, so it
+# is only exercised for the paths that fail before one is ever launched.
+
+def test_md_to_html_headings_and_inline():
+    h = ht.md_to_html("# Title *em* **bold** [x](http://e.com)\n")
+    assert "<h1>" in h and "<em>em</em>" in h and "<strong>bold</strong>" in h
+    assert '<a href="http://e.com">x</a>' in h
+
+
+def test_md_to_html_code_span_escaped_once():
+    """A '<' inside backticks must print as '<', not as a literal '&lt;'."""
+    h = ht.md_to_html("Use `|x| < 0.5` here.")
+    assert "<code>|x| &lt; 0.5</code>" in h
+    assert "&amp;lt;" not in h
+
+
+def test_md_to_html_no_emphasis_inside_code_span():
+    h = ht.md_to_html("`a**b**c`")
+    assert "<strong>" not in h
+    assert "<code>a**b**c</code>" in h
+
+
+def test_md_to_html_table_alignment():
+    h = ht.md_to_html("| a | b | c |\n|---|---:|:---:|\n| 1 | 2 | 3 |\n")
+    assert "<table>" in h and "</table>" in h
+    assert '<th class="r">b</th>' in h
+    assert '<th class="c">c</th>' in h
+
+
+def test_md_to_html_table_escaped_pipe_stays_in_cell():
+    h = ht.md_to_html("| a | b |\n|---|---|\n| x \\| y | 2 |\n")
+    assert "x | y" in h
+
+
+def test_md_to_html_table_pads_short_rows():
+    h = ht.md_to_html("| a | b | c |\n|---|---|---|\n| 1 |\n")
+    assert h.count("<td") == 3
+
+
+def test_md_to_html_rule_not_read_as_heading():
+    h = ht.md_to_html("para\n\n---\n\nnext\n")
+    assert "<hr>" in h
+
+
+def test_md_to_html_lists_and_quote_and_fence():
+    h = ht.md_to_html("- a\n  - b\n\n1. one\n\n> q\n\n```\ncode\n```\n")
+    assert "<ul>" in h and "<ol>" in h
+    assert "<blockquote>" in h and "<pre><code>code</code></pre>" in h
+
+
+def test_md_to_html_unsupported_markup_survives_as_text():
+    h = ht.md_to_html("a ~~b~~ c")
+    assert "~~b~~" in h
+
+
+def test_md_to_html_escapes_raw_tags():
+    h = ht.md_to_html("<script>alert(1)</script>")
+    assert "<script>" not in h
+
+
+def test_md_to_pdf_missing_path_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        ht.md_to_pdf(tmp_path / "nope.md")
+
+
+def test_md_to_pdf_no_matching_files_raises(tmp_path):
+    (tmp_path / "a.txt").write_text("x")
+    with pytest.raises(FileNotFoundError):
+        ht.md_to_pdf(tmp_path)
+
+
+def test_md_to_pdf_file_arg_rejected_for_directory(tmp_path):
+    (tmp_path / "a.md").write_text("# x")
+    with pytest.raises(ValueError):
+        ht.md_to_pdf(tmp_path, file=tmp_path / "out.pdf")
+
+
+def test_md_to_pdf_bad_chrome_path_raises(tmp_path):
+    (tmp_path / "a.md").write_text("# x")
+    with pytest.raises(FileNotFoundError):
+        ht.md_to_pdf(tmp_path / "a.md", chrome="/no/such/chrome")

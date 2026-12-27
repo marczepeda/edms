@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from itertools import groupby
+from fnmatch import fnmatch
 import html
+import os
 import re
+import subprocess
+import tempfile
 from typing import Iterable, Optional
 import shutil
 import importlib.resources as pkg_resources
@@ -329,3 +333,323 @@ def make_html_index(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(page, encoding="utf-8")
     return out_path
+
+# ============================== Markdown -> PDF ==============================
+# Renders markdown write-ups to PDF without any third-party package, by going
+# markdown -> HTML -> headless browser. The browser route is used because the
+# usual converters (pandoc, wkhtmltopdf, weasyprint, typst, ghostscript) are
+# frequently absent on lab machines and clusters, whereas Chrome or Chromium
+# almost always is, and it already renders the tables and print CSS correctly.
+
+MD_CSS = """
+@page { size: Letter; margin: 15mm 14mm 15mm 14mm; }
+* { box-sizing: border-box; }
+body {
+  font: 10.5pt/1.5 -apple-system, "Helvetica Neue", Arial, sans-serif;
+  color: #16191d; margin: 0; -webkit-print-color-adjust: exact;
+}
+h1 { font-size: 19pt; margin: 0 0 2pt; letter-spacing: -0.2pt; }
+h2 { font-size: 13.5pt; margin: 20pt 0 6pt; padding-bottom: 3pt;
+     border-bottom: 1px solid #d7dbe0; }
+h3 { font-size: 11.5pt; margin: 14pt 0 4pt; }
+h4 { font-size: 10.5pt; margin: 12pt 0 3pt; color: #44505f; }
+h1, h2, h3, h4 { break-after: avoid; }
+p { margin: 0 0 7pt; }
+ul, ol { margin: 0 0 8pt; padding-left: 17pt; }
+li { margin: 0 0 3pt; }
+hr { border: 0; border-top: 1px solid #d7dbe0; margin: 16pt 0; }
+a { color: #1a4f8a; text-decoration: none; }
+code { font: 9.2pt/1.4 "SF Mono", Menlo, Consolas, monospace;
+       background: #f1f3f5; padding: 1px 4px; border-radius: 3px; }
+pre { background: #f6f8fa; border: 1px solid #e2e6ea; border-radius: 4px;
+      padding: 8pt 10pt; overflow-x: auto; break-inside: avoid; margin: 0 0 9pt; }
+pre code { background: none; padding: 0; font-size: 8.8pt; }
+blockquote { margin: 0 0 8pt; padding: 2pt 0 2pt 11pt;
+             border-left: 3px solid #c9d1d9; color: #44505f; }
+table { border-collapse: collapse; width: 100%; margin: 0 0 11pt;
+        font-size: 9.3pt; break-inside: avoid; }
+th, td { border: 1px solid #dde1e6; padding: 4pt 7pt; vertical-align: top; }
+th { background: #f2f4f7; font-weight: 600; text-align: left; }
+tbody tr:nth-child(even) { background: #fafbfc; }
+.r { text-align: right; } .c { text-align: center; }
+"""
+
+_MD_CODE_SPAN = re.compile(r"`([^`]+)`")
+_MD_INLINE = [
+    (re.compile(r"\*\*([^*]+)\*\*"), r"<strong>\1</strong>"),
+    (re.compile(r"(?<![\w*])\*([^*\n]+)\*(?!\w)"), r"<em>\1</em>"),
+    (re.compile(r"\[([^\]]+)\]\(([^)]+)\)"), r'<a href="\2">\1</a>'),
+]
+
+_CHROME_PATHS = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/snap/bin/chromium",
+]
+
+
+def _find_chrome(chrome: str | None = None) -> str:
+    """Locate a Chrome/Chromium binary, or say precisely where we looked."""
+    if chrome:
+        if not os.path.exists(chrome):
+            raise FileNotFoundError(f"chrome not found at {chrome}")
+        return chrome
+    env = os.environ.get("EDMS_CHROME")
+    if env and os.path.exists(env):
+        return env
+    for p in _CHROME_PATHS:
+        if os.path.exists(p):
+            return p
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise FileNotFoundError(
+        "No Chrome/Chromium found. md_to_pdf() renders through a headless "
+        "browser because pandoc/wkhtmltopdf/weasyprint are usually absent.\n"
+        "Looked at:\n  " + "\n  ".join(_CHROME_PATHS) +
+        "\nand on PATH for google-chrome, chromium, chromium-browser, chrome."
+        "\nSet the EDMS_CHROME environment variable or pass chrome=... to "
+        "point at one."
+    )
+
+
+def _md_inline(text: str) -> str:
+    """
+    Escape once, then re-introduce only the inline markup we support.
+
+    Code spans are lifted out to placeholders before the other passes run and
+    restored afterwards. Two reasons: escaping them a second time would print a
+    literal '&lt;' for a '<' inside backticks, and lifting them out also stops
+    '**' inside a code span being read as emphasis.
+    """
+    out = html.escape(text)
+    spans: list[str] = []
+
+    def stash(m):
+        spans.append(m.group(1))
+        return f"\x00{len(spans) - 1}\x00"
+
+    out = _MD_CODE_SPAN.sub(stash, out)
+    for pat, rep in _MD_INLINE:
+        out = pat.sub(rep, out)
+    for k, s in enumerate(spans):
+        out = out.replace(f"\x00{k}\x00", f"<code>{s}</code>")
+    return out
+
+
+def _md_align(spec: str) -> str:
+    s = spec.strip()
+    if s.startswith(":") and s.endswith(":"):
+        return ' class="c"'
+    if s.endswith(":"):
+        return ' class="r"'
+    return ""
+
+
+def _md_row(line: str) -> list[str]:
+    """Split a table row on unescaped pipes; '\\|' is a literal pipe in a cell."""
+    line = line.strip().replace("\\|", "\x01")
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|"):
+        line = line[:-1]
+    return [c.strip().replace("\x01", "|") for c in line.split("|")]
+
+
+def md_to_html(md: str, title: str = "", css: str = "") -> str:
+    """
+    md_to_html(): Convert markdown text to a standalone, print-styled HTML document.
+
+    Covers ATX headings, pipe tables with per-column alignment, fenced and inline
+    code, bullet and numbered lists, blockquotes, horizontal rules, links, bold
+    and italic. Anything it does not recognise falls through as a paragraph, so
+    an unsupported construct degrades to plain text rather than disappearing.
+    This is deliberately a small subset, not a CommonMark implementation.
+
+    Parameters:
+    md (str): Markdown source text.
+    title (str, optional): <title> for the document.
+    css (str, optional): CSS to embed; defaults to MD_CSS.
+
+    Dependencies: html, re
+    """
+    lines = md.split("\n")
+    out: list[str] = []
+    stack: list[str] = []
+    i = 0
+
+    def close_lists():
+        while stack:
+            out.append(f"</{stack.pop()}>")
+
+    while i < len(lines):
+        ln = lines[i]
+
+        if ln.lstrip().startswith("```"):                       # fenced code
+            close_lists()
+            i += 1
+            buf = []
+            while i < len(lines) and not lines[i].lstrip().startswith("```"):
+                buf.append(lines[i]); i += 1
+            i += 1
+            out.append("<pre><code>%s</code></pre>"
+                       % html.escape("\n".join(buf)))
+            continue
+
+        if (ln.strip().startswith("|") and i + 1 < len(lines)                # table
+                and re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", lines[i + 1])
+                and "-" in lines[i + 1]):
+            close_lists()
+            head = _md_row(ln)
+            aligns = [_md_align(c) for c in _md_row(lines[i + 1])]
+            aligns += [""] * (len(head) - len(aligns))
+            i += 2
+            body = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                body.append(_md_row(lines[i])); i += 1
+            out.append("<table><thead><tr>" + "".join(
+                f"<th{aligns[k]}>{_md_inline(c)}</th>"
+                for k, c in enumerate(head)) + "</tr></thead><tbody>")
+            for r in body:
+                r = r + [""] * (len(head) - len(r))
+                out.append("<tr>" + "".join(
+                    f"<td{aligns[k]}>{_md_inline(c)}</td>"
+                    for k, c in enumerate(r[:len(head)])) + "</tr>")
+            out.append("</tbody></table>")
+            continue
+
+        # rule, checked before headings so '---' is never read as setext
+        if re.match(r"^\s*([-*_])\s*(\1\s*){2,}$", ln):
+            close_lists(); out.append("<hr>"); i += 1; continue
+
+        m = re.match(r"^(#{1,6})\s+(.*)$", ln)                  # heading
+        if m:
+            close_lists()
+            lvl = min(len(m.group(1)), 4)
+            txt = _md_inline(m.group(2).rstrip("#").strip())
+            out.append(f"<h{lvl}>{txt}</h{lvl}>")
+            i += 1
+            continue
+
+        if ln.lstrip().startswith(">"):                         # blockquote
+            close_lists()
+            buf = []
+            while i < len(lines) and lines[i].lstrip().startswith(">"):
+                buf.append(re.sub(r"^\s*>\s?", "", lines[i])); i += 1
+            out.append("<blockquote>%s</blockquote>"
+                       % _md_inline(" ".join(b for b in buf if b.strip())))
+            continue
+
+        m = re.match(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$", ln)      # list item
+        if m:
+            depth = len(m.group(1)) // 2
+            kind = "ul" if m.group(2) in "-*+" else "ol"
+            while len(stack) > depth + 1:
+                out.append(f"</{stack.pop()}>")
+            if len(stack) == depth + 1 and stack[-1] != kind:
+                out.append(f"</{stack.pop()}>")
+            while len(stack) < depth + 1:
+                out.append(f"<{kind}>"); stack.append(kind)
+            out.append(f"<li>{_md_inline(m.group(3))}</li>")
+            i += 1
+            continue
+
+        if not ln.strip():                                      # blank
+            close_lists(); i += 1; continue
+
+        close_lists()                                           # paragraph
+        buf = []
+        while i < len(lines) and lines[i].strip() and not re.match(
+                r"^(\s*)([-*+]|\d+[.)])\s+|^#{1,6}\s|^\s*>|^\s*```|^\s*\|",
+                lines[i]):
+            buf.append(lines[i].strip()); i += 1
+        if buf:
+            out.append("<p>%s</p>" % _md_inline(" ".join(buf)))
+
+    close_lists()
+    return ('<!DOCTYPE html><html><head><meta charset="utf-8">'
+            f'<title>{html.escape(title)}</title>'
+            f'<style>{css or MD_CSS}</style></head><body>'
+            + "\n".join(out) + "</body></html>")
+
+
+def md_to_pdf(pt: str | Path, file: str | Path = "", recursive: bool = False,
+              match: str = ".md", css: str = "", chrome: str = "",
+              verbose: bool = True) -> list[Path]:
+    """
+    md_to_pdf(): Render markdown file(s) to PDF through a headless browser.
+
+    Takes a single markdown file or a directory of them. Each PDF is written
+    beside its source with the same stem, unless `file` names an output for a
+    single input.
+
+    Parameters:
+    pt (str | Path): Markdown file, or a directory containing markdown files.
+    file (str | Path, optional): Output PDF path; only valid when `pt` is a file.
+    recursive (bool, optional): Search subdirectories when `pt` is a directory.
+    match (str, optional): Which files to pick up from a directory. An
+        extension (".md") matches by suffix; anything else is matched against
+        the filename as a glob, so "README.md" and "*_report.md" both work.
+    css (str, optional): CSS to embed; defaults to MD_CSS.
+    chrome (str, optional): Path to a Chrome/Chromium binary. Falls back to
+        $EDMS_CHROME, then to the usual install locations, then to PATH.
+    verbose (bool, optional): Print each file as it is written.
+
+    Dependencies: md_to_html(), fnmatch, os, re, shutil, subprocess, tempfile, pathlib
+
+    Note: Chrome is launched with a throwaway --user-data-dir. Without that it
+    would attach to the user's real profile, which fails outright if their
+    browser is already open and writes into their actual browser state.
+    """
+    pt = Path(pt).expanduser().resolve()
+    if pt.is_dir():
+        if file:
+            raise ValueError("`file` only applies when `pt` is a single file")
+        m = match.lower()
+        targets = sorted(
+            p for p in pt.glob("**/*" if recursive else "*")
+            if p.is_file() and (p.suffix.lower() == m if m.startswith(".")
+                                else fnmatch(p.name.lower(), m)))
+    elif pt.is_file():
+        targets = [pt]
+    else:
+        raise FileNotFoundError(f"no such file or directory: {pt}")
+    if not targets:
+        raise FileNotFoundError(f"no files matching {match!r} in {pt}")
+
+    exe = _find_chrome(chrome or None)
+    written: list[Path] = []
+    for src in targets:
+        out_pdf = Path(file) if (file and len(targets) == 1) \
+            else src.with_suffix(".pdf")
+        mkdir(str(out_pdf.parent))
+        doc = md_to_html(src.read_text(encoding="utf-8"),
+                         title=src.parent.name or src.stem, css=css)
+        tmp = tempfile.mkdtemp(prefix="edms_md2pdf_")
+        try:
+            htm = Path(tmp) / "doc.html"
+            htm.write_text(doc, encoding="utf-8")
+            r = subprocess.run(
+                [exe, "--headless", "--disable-gpu", "--no-sandbox",
+                 "--no-first-run", "--no-pdf-header-footer",
+                 f"--user-data-dir={Path(tmp) / 'profile'}",
+                 "--virtual-time-budget=4000",
+                 f"--print-to-pdf={out_pdf}", f"file://{htm}"],
+                capture_output=True, text=True, timeout=180)
+            if not out_pdf.exists() or out_pdf.stat().st_size < 1000:
+                raise RuntimeError(
+                    f"{src.name}: browser produced no usable PDF\n"
+                    + (r.stderr or "")[-1500:])
+            written.append(out_pdf)
+            if verbose:
+                print(f"{out_pdf}  ({out_pdf.stat().st_size / 1024:.1f} KB)")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return written
