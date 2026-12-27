@@ -2759,3 +2759,140 @@ def test_a_read_index_past_the_read_count_is_reported_not_written(tmp_path, caps
     got, _ = _pr_run(tmp_path, meta_dir, r1_out, r2_out)
     assert len(got) == 2, "the stray index made a row"
     assert "outside its 2 processed reads" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# genotyping(): a sample at a time, written & let go of before the next one
+# ---------------------------------------------------------------------------
+GT_F5, GT_F3 = "GGCCAATT", "AATTGGCC"
+GT_WT = "ATGGCTTGTGACGAATTCAAG"   # 21 nt, in frame -> MACDEFK
+GT_MUT = "ATGGGTTGTGACGAATTCAAG"  # GCT -> GGT, so A2G
+
+
+def _gt_fastqs(tmp_path, samples):
+    """samples: {name: [sequences]}; each read gets both flanks."""
+    fq = Path(tmp_path) / "fq"
+    fq.mkdir(parents=True, exist_ok=True)
+    for name, reads in samples.items():
+        with open(fq / f"{name}.fastq", "w") as f:
+            for i, r in enumerate(reads):
+                seq = GT_F5 + r + GT_F3
+                f.write(f"@r{i}\n{seq}\n+\n{'I' * len(seq)}\n")
+    return fq
+
+
+def _gt_run(fq, out, **kwargs):
+    return fastq.genotyping(in_dir=str(fq), sequence=f"{GT_F5}({GT_WT}){GT_F3}", res=1,
+                            out_dir=str(out), return_dc=True, **kwargs)
+
+
+def _gt_counts(df, col):
+    """{(sample, value): count}"""
+    return {(r["fastq_file"], r[col]): int(r["count"]) for _, r in df.iterrows()}
+
+
+def test_every_sample_is_counted_and_the_edits_are_right(tmp_path):
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT, GT_WT, GT_MUT], "s2": [GT_WT, GT_MUT, GT_MUT, GT_MUT]})
+    dc = _gt_run(fq, tmp_path / "out")
+    assert _gt_counts(dc["Edit"], "Edit") == {("s1", "WT"): 2, ("s1", "A2G"): 1,
+                                              ("s2", "WT"): 1, ("s2", "A2G"): 3}
+    assert _gt_counts(dc["Category"], "Category") == {("s1", "WT"): 2, ("s1", "Substitution"): 1,
+                                                      ("s2", "WT"): 1, ("s2", "Substitution"): 3}
+
+
+def test_a_sample_is_on_disk_before_the_next_one_starts(tmp_path):
+    out = tmp_path / "out"
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT], "s2": [GT_MUT]})
+    _gt_run(fq, out)
+    part = Path(fastq._genotype_part_dir(str(out)))
+    assert sorted(f.name for f in part.glob("s*.parquet")) == ["s1.parquet", "s2.parquet"]
+    assert (part / fastq.GENOTYPE_PROGRESS).is_file()
+
+
+def test_each_samples_stage_files_are_its_own(tmp_path):
+    """Both samples' stage files survive: the name carries the sample, not just the second."""
+    out = tmp_path / "out"
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT], "s2": [GT_MUT]})
+    _gt_run(fq, out, save=True)   # genotype() only writes its stage file when asked to
+    stages = [f.name for f in (out / ".genotyping").glob("*_s*_*.csv")]
+    for sample in ("s1", "s2"):
+        for stage in ("get_fastqs", "region", "genotype"):
+            assert any(f.endswith(f"_{sample}_{stage}.csv") for f in stages), (sample, stage, stages)
+
+
+def test_a_finished_sample_is_not_genotyped_again(tmp_path, capsys):
+    out = tmp_path / "out"
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT], "s2": [GT_MUT]})
+    _gt_run(fq, out)
+    capsys.readouterr()
+    dc = _gt_run(fq, out)
+    printed = capsys.readouterr().out
+    assert "s1 was already genotyped" in printed and "s2 was already genotyped" in printed
+    assert _gt_counts(dc["Edit"], "Edit") == {("s1", "WT"): 1, ("s2", "A2G"): 1}, "skipped samples still counted"
+
+
+def test_resume_off_genotypes_every_sample_again(tmp_path, capsys):
+    out = tmp_path / "out"
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT], "s2": [GT_MUT]})
+    _gt_run(fq, out)
+    capsys.readouterr()
+    dc = _gt_run(fq, out, resume=False)
+    printed = capsys.readouterr().out
+    assert "was already genotyped" not in printed
+    assert _gt_counts(dc["Edit"], "Edit") == {("s1", "WT"): 1, ("s2", "A2G"): 1}, "no sample counted twice"
+
+
+def test_a_run_killed_between_samples_picks_up_where_it_stopped(tmp_path):
+    """The 1st run finishes s1 only; the 2nd does s2 & the counts are the whole plate's."""
+    out = tmp_path / "out"
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT, GT_WT], "s2": [GT_MUT]})
+    (fq / "s2.fastq").rename(fq / "s2.hold")
+    _gt_run(fq, out)
+    (fq / "s2.hold").rename(fq / "s2.fastq")
+    dc = _gt_run(fq, out)
+    assert _gt_counts(dc["Edit"], "Edit") == {("s1", "WT"): 2, ("s2", "A2G"): 1}
+
+
+@pytest.mark.parametrize("suf", [".parquet", ".csv", ".csv.gz"])
+def test_the_per_sample_table_is_written_in_the_format_asked_for(tmp_path, suf):
+    out = tmp_path / "out"
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT, GT_MUT]})
+    dc = _gt_run(fq, out, genotype_suf=suf)
+    pt = Path(fastq._genotype_part_dir(str(out))) / f"s1{suf}"
+    assert pt.is_file(), sorted(p.name for p in pt.parent.iterdir())
+    got = io.get(pt=str(pt))
+    assert len(got) == 2, "1 row per read"
+    assert sorted(got["Edit"]) == ["A2G", "WT"]
+    assert _gt_counts(dc["Edit"], "Edit") == {("s1", "WT"): 1, ("s1", "A2G"): 1}
+
+
+def test_a_finished_sample_is_recognised_whatever_format_it_was_written_in(tmp_path, capsys):
+    out = tmp_path / "out"
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT]})
+    _gt_run(fq, out, genotype_suf=".csv")
+    capsys.readouterr()
+    _gt_run(fq, out, genotype_suf=".parquet")   # a different format this time round
+    assert "s1 was already genotyped" in capsys.readouterr().out
+
+
+def test_a_sequence_with_no_flanks_still_genotypes(tmp_path):
+    """No '(' or ')' means region() is skipped; the reads are the genotype region."""
+    fq = Path(tmp_path) / "fq"
+    fq.mkdir(parents=True)
+    with open(fq / "s1.fastq", "w") as f:
+        for i, r in enumerate([GT_WT, GT_MUT]):
+            f.write(f"@r{i}\n{r}\n+\n{'I' * len(r)}\n")
+    dc = fastq.genotyping(in_dir=str(fq), sequence=GT_WT, res=1,
+                          out_dir=str(tmp_path / "out"), return_dc=True)
+    assert _gt_counts(dc["Edit"], "Edit") == {("s1", "WT"): 1, ("s1", "A2G"): 1}
+
+
+def test_the_outcome_files_are_written_next_to_the_run(tmp_path):
+    out = tmp_path / "out"
+    fq = _gt_fastqs(tmp_path, {"s1": [GT_WT, GT_MUT]})
+    _gt_run(fq, out, out_file_prefix="run1")
+    edits = io.get(pt=str(out / "run1_edit_outcomes.csv"))
+    cats = io.get(pt=str(out / "run1_category_outcomes.csv"))
+    assert _gt_counts(edits, "Edit") == {("s1", "WT"): 1, ("s1", "A2G"): 1}
+    assert _gt_counts(cats, "Category") == {("s1", "WT"): 1, ("s1", "Substitution"): 1}
+    assert float(edits["percent"].sum()) == pytest.approx(100.0)

@@ -660,6 +660,9 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_genotyping.add_argument("-ogs","--open_gap_score", type=float, help="Open gap score for pairwise alignment", default=argparse.SUPPRESS)
     parser_fastq_genotyping.add_argument("-egs","--extend_gap_score", type=float, help="Extend gap score for pairwise alignment", default=argparse.SUPPRESS)
 
+    parser_fastq_genotyping.add_argument("-rs", "--resume", action=argparse.BooleanOptionalAction, default=True, help="Skip a fastq file an earlier run genotyped all the way through (Default: True)")
+    parser_fastq_genotyping.add_argument("-gs", "--genotype_suf", type=str, choices=[".parquet",".csv",".csv.gz"], default=".parquet", help="Format for the per-sample genotype tables (Default: '.parquet'; falls back to .csv.gz without pyarrow)")
+
     parser_fastq_genotyping.add_argument("-sh", "--sh", action="store_true", help="Combine output log files into a single file in working directory (Default: False)", default=False)
     
     # abundances():

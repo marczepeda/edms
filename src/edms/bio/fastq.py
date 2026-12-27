@@ -4342,8 +4342,22 @@ def trim_filter(record, qall:int, qavg:int, qtrim:int, qmask:int, alls:int,
         else: return None,None,None,None,alls,avgs+1,trims,masks # Avg threshold not met
     else: return None,None,None,None,alls+1,avgs,trims,masks # All threshold not met
 
+def _stage_label(out_label: str) -> str:
+    """
+    _stage_label(): the part of a stage's file name that says which sample it is for
+
+    These files are named by the second they were written. genotyping() runs the stages once per
+    sample now, so 2 samples that finish inside the same second would otherwise write over each
+    other's stats.
+
+    Parameters:
+    out_label (str): sample name, or None when the stage ran over the whole directory
+    """
+    return '' if out_label is None else f'_{out_label}'
+
 def get_fastqs(in_dir: str, qall:int=10, qavg:int=30, qtrim:int=0, qmask:int=0, save:bool=True, 
-               return_memories: bool=False, out_dir: str=None) -> tuple[dict[pd.DataFrame], list] | dict[pd.DataFrame]:
+               return_memories: bool=False, out_dir: str=None,
+               files: list=None, out_label: str=None) -> tuple[dict[pd.DataFrame], list] | dict[pd.DataFrame]:
     ''' 
     get_fastqs(): get fastq files from directory and store records in dataframes in a dictionary
     
@@ -4356,8 +4370,13 @@ def get_fastqs(in_dir: str, qall:int=10, qavg:int=30, qtrim:int=0, qmask:int=0, 
     save (bool, optional): save reads statistics file to local directory (Default: True)
     return_memories (bool, optional): return memories (Default: False)
     out_dir (str, optional): directory to save reads statistics file (Default: None)
+    files (list, optional): read only these fastq file names, rather than every one in the
+                            directory (Default: None => all of them)
 
     Dependencies: Bio.SeqIO, gzip, os, pandas, Bio.Seq.Seq, & trim_filter()
+
+    Note: every file named is held at once, each as a table of its reads with a quality list per
+          read. genotyping() asks for 1 file at a time for that reason.
     '''
     # Memory reporting
     memories = []
@@ -4365,7 +4384,7 @@ def get_fastqs(in_dir: str, qall:int=10, qavg:int=30, qtrim:int=0, qmask:int=0, 
     # Make fastqs dictionary
     fastqs = dict()
     if save == True: out = pd.DataFrame()
-    for fastq_file in os.listdir(in_dir): # Iterate through fastq files
+    for fastq_file in (os.listdir(in_dir) if files is None else files): # Iterate through fastq files
         reads = 0 
         alls = 0 # Keep track of reads & outcomes
         avgs = 0
@@ -4422,13 +4441,13 @@ def get_fastqs(in_dir: str, qall:int=10, qavg:int=30, qtrim:int=0, qmask:int=0, 
 
     if save==True: 
         if out_dir is None: out_dir = '.'
-        io.save(obj=out, file=os.path.join(out_dir,'.genotyping', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_get_fastqs.csv'))
+        io.save(obj=out, file=os.path.join(out_dir,'.genotyping', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}{_stage_label(out_label)}_get_fastqs.csv'))
     
     if return_memories: return fastqs,memories
     else: return fastqs
 
 def region(fastqs: dict, flank5: str='', flank3: str='', save: bool=True, masks: bool=False, 
-           return_memories: bool=False, out_dir: str=None) -> tuple[dict[pd.DataFrame], list] | dict[pd.DataFrame]:
+           return_memories: bool=False, out_dir: str=None, out_label: str=None) -> tuple[dict[pd.DataFrame], list] | dict[pd.DataFrame]:
     ''' 
     region(): gets DNA and AA sequence for records within flanks
     
@@ -4553,7 +4572,7 @@ def region(fastqs: dict, flank5: str='', flank3: str='', save: bool=True, masks:
     
     if save==True: 
         if out_dir is None: out_dir = '.'
-        io.save(obj=out, file=os.path.join(out_dir,'.genotyping', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_region.csv'))
+        io.save(obj=out, file=os.path.join(out_dir,'.genotyping', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}{_stage_label(out_label)}_region.csv'))
     
     if return_memories: return fastqs_1,memories
     else: return fastqs_1
@@ -4768,7 +4787,7 @@ def find_indel(wt:str|Seq, mut:str|Seq, res: int, show:bool=False,
 
 def genotype(fastqs: dict, res: int, wt: str, save: bool=False, masks: bool=False, keepX: bool=False,
              match_score: float = 2, mismatch_score: float = -1, open_gap_score: float = -10, 
-             extend_gap_score: float = -0.1, return_memories: bool=False, out_dir: str=None) -> tuple[dict[pd.DataFrame], list] | dict[pd.DataFrame]:
+             extend_gap_score: float = -0.1, return_memories: bool=False, out_dir: str=None, out_label: str=None) -> tuple[dict[pd.DataFrame], list] | dict[pd.DataFrame]:
     ''' 
     genotype(): assign genotypes to sequence records
     
@@ -4852,7 +4871,7 @@ def genotype(fastqs: dict, res: int, wt: str, save: bool=False, masks: bool=Fals
     
     if save==True: 
         if out_dir is None: out_dir = '.'
-        io.save(obj=t.reorder_cols(df=t.join(dc=fastqs,col='fastq_file'),cols=['fastq_file']), file=os.path.join(out_dir,'.genotyping', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_genotype.csv'))
+        io.save(obj=t.reorder_cols(df=t.join(dc=fastqs,col='fastq_file'),cols=['fastq_file']), file=os.path.join(out_dir,'.genotyping', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}{_stage_label(out_label)}_genotype.csv'))
     
     if return_memories: return fastqs,memories
     else: return fastqs
@@ -4884,8 +4903,98 @@ def outcomes(fastqs: dict, col: str='Edit', return_memories: bool=False) -> tupl
     if return_memories: return df,memories
     else: return df
 
+def _genotype_text(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    _genotype_text(): the genotype table with what a binary writer cannot take written as text
+
+    The table carries Bio.Seq objects & a Phred list per read. A list of numbers is what parquet
+    stores best, so those are left as they are; the Seq objects & anything else that is not a
+    plain value go out as the text a .csv would have held.
+
+    Parameters:
+    df (dataframe): genotype table to write
+    """
+    out = df.copy()
+    for col in out.columns:
+        if out[col].dtype!=object:
+            continue
+        first = next((value for value in out[col] if value is not None), None)
+        if isinstance(first, (list, tuple, np.ndarray)) and not isinstance(first, str):
+            if isinstance(first, tuple): # arrow takes a list, not a tuple
+                out[col] = [None if value is None else list(value) for value in out[col]]
+            continue # a list of numbers is what parquet is good at
+        out[col] = [value if value is None or isinstance(value,(str,int,float,bool)) else str(value)
+                    for value in out[col]]
+    return out
+
+GENOTYPE_DIR = 'genotype'
+GENOTYPE_PROGRESS = '.outcomes_progress.csv'
+GENOTYPE_PROGRESS_COLS = ['col', 'fastq_file', 'value', 'count', 'fraction', 'percent']
+
+def _genotype_part_dir(out_dir: str) -> str:
+    """_genotype_part_dir(): where a genotyping run keeps what it has finished"""
+    return os.path.join(out_dir, '.genotyping', GENOTYPE_DIR)
+
+def genotype_done(out_dir: str, fastq_name: str) -> bool:
+    """
+    genotype_done(): has this fastq file already been genotyped all the way through?
+
+    Parameters:
+    out_dir (str): genotyping() output directory
+    fastq_name (str): fastq name (no suffix)
+    """
+    return _align_pt(out_dir=_genotype_part_dir(out_dir), fastq_name=fastq_name) is not None
+
+def _genotype_outcomes_read(out_dir: str) -> pd.DataFrame:
+    """
+    _genotype_outcomes_read(): the outcome rows of samples earlier runs finished
+
+    Parameters:
+    out_dir (str): genotyping() output directory
+    """
+    pt = os.path.join(_genotype_part_dir(out_dir), GENOTYPE_PROGRESS)
+    if not os.path.exists(pt):
+        return pd.DataFrame(columns=GENOTYPE_PROGRESS_COLS)
+    df = io.get(pt=pt)
+    if [col for col in GENOTYPE_PROGRESS_COLS if col not in df.columns]:
+        print(f'Warning: {GENOTYPE_PROGRESS} does not match these outcomes; its rows are left out')
+        return pd.DataFrame(columns=GENOTYPE_PROGRESS_COLS)
+    return df[GENOTYPE_PROGRESS_COLS]
+
+def _genotype_outcomes_append(out_dir: str, fastq_name: str, rows: pd.DataFrame):
+    """
+    _genotype_outcomes_append(): keep 1 finished sample's outcome rows for a later run
+
+    A resumed run never sees the samples it skipped, so their counts cannot come from this pass.
+    They are small -- 1 row per distinct edit per sample -- so they are kept whole rather than
+    worked out again from the per-read table.
+
+    Parameters:
+    out_dir (str): genotyping() output directory
+    fastq_name (str): fastq name (no suffix)
+    rows (dataframe): this sample's rows, with a 'col' column saying which outcome they are
+    """
+    kept = _genotype_outcomes_read(out_dir=out_dir)
+    kept = kept[kept['fastq_file']!=fastq_name] # 1 set of rows per sample, not 1 per run
+    parts = [df for df in (kept, rows) if len(df)>0] # an empty frame would only muddy the dtypes
+    os.makedirs(_genotype_part_dir(out_dir), exist_ok=True)
+    io.save(obj=pd.concat(parts, ignore_index=True)[GENOTYPE_PROGRESS_COLS] if parts else kept,
+            file=os.path.join(_genotype_part_dir(out_dir), GENOTYPE_PROGRESS))
+
+def _genotype_outcomes_frame(kept: pd.DataFrame, col: str) -> pd.DataFrame:
+    """
+    _genotype_outcomes_frame(): 1 outcome's rows, shaped as outcomes() shapes them
+
+    Parameters:
+    kept (dataframe): every sample's rows, as _genotype_outcomes_read() gives them
+    col (str): 'Edit' or 'Category'
+    """
+    out = kept[kept['col']==col].drop(columns=['col']).rename(columns={'value': col})
+    return out[['fastq_file', col, 'count', 'fraction', 'percent']].reset_index(drop=True)
+
 def genotyping(in_dir: str, config_key: str=None, sequence: str=None, res: int=None,
-               out_dir: str='./genotyping', out_file_prefix: str=None, return_dc:bool=False, sh: bool=False, **kwargs) -> dict[pd.DataFrame]:
+               out_dir: str='./genotyping', out_file_prefix: str=None, return_dc:bool=False,
+               resume: bool=True, genotype_suf: str='.parquet', sh: bool=False, **kwargs) -> dict[pd.DataFrame]:
     ''' 
     genotying(): quantify edit outcomes workflow
     
@@ -4897,6 +5006,10 @@ def genotyping(in_dir: str, config_key: str=None, sequence: str=None, res: int=N
     out_dir (str, optional): output directory (Default: None)
     out_file (str, optional): output file (Default: None)
     return_dc (bool, optional): return dictionary containing edit & category outcomes dataframes (Default: False)
+    resume (bool, optional): skip a fastq file an earlier run genotyped all the way through
+                             (Default: True)
+    genotype_suf (str, optional): '.parquet' (Default), '.csv' or '.csv.gz' for the per-sample
+                                  genotype tables
     sh (bool, optional): combine output log files into a single file in working directory (Default: False)
 
     **kwargs:
@@ -4954,25 +5067,63 @@ def genotyping(in_dir: str, config_key: str=None, sequence: str=None, res: int=N
     genotype_kwargs = {k:kwargs[k] for k in genotype_kw if k in kwargs}
     outcomes_kwargs = {k:kwargs[k] for k in outcomes_kw if k in kwargs}
 
-    # Quantify edit outcomes workflow
-    memories.append(memory_timer(task='get_fastqs()'))
-    dc,memories1 = get_fastqs(in_dir=in_dir,out_dir=out_dir,**get_fastqs_kwargs)
-    memories.extend(memories1)
+    # Quantify edit outcomes workflow, 1 fastq file at a time.
+    #
+    # It used to be 1 stage at a time instead: get_fastqs() read EVERY sample into a table of its
+    # reads, each carrying a quality list per read, & that whole dictionary stayed alive while
+    # region() copied it, genotype() added to it & outcomes() counted it. Nothing reached disk
+    # until the end, so a run that was killed had nothing to show & a deep plate could not be run
+    # at all. A sample now goes through all 4 stages & is written & let go of before the next one
+    # starts, so what is held is a sample rather than the plate.
+    genotype_suf = align_suffix(genotype_suf) # falls back to .csv.gz where pyarrow is not installed
+    if not resume: # resume off means start over, so nothing is carried
+        part_dir = _genotype_part_dir(out_dir)
+        if os.path.isdir(part_dir):
+            print(f'resume=False: clearing {GENOTYPE_DIR}, so every sample is genotyped again')
+            shutil.rmtree(part_dir)
 
-    memories.append(memory_timer(task='region()'))
-    dc,memories1 = region(fastqs=dc,flank5=flank5,flank3=flank3,out_dir=out_dir,**region_kwargs)
-    memories.extend(memories1)
+    for fastq_file in sorted(_iter_fastq_files(in_dir), key=t.natural_key):
+        fastq_file = os.path.basename(fastq_file)
+        fastq_name = fastq_file[:-len('.fastq.gz')] if fastq_file.endswith('.fastq.gz') else fastq_file[:-len('.fastq')]
+        if resume and genotype_done(out_dir=out_dir, fastq_name=fastq_name):
+            print(f'{fastq_name} was already genotyped; skipping it')
+            continue
 
-    memories.append(memory_timer(task='genotype()'))
-    dc,memories1 = genotype(fastqs=dc,res=res,wt=wt,out_dir=out_dir,**genotype_kwargs)
-    memories.extend(memories1)
+        memories.append(memory_timer(task=f'{fastq_name} get_fastqs()'))
+        dc,memories1 = get_fastqs(in_dir=in_dir,out_dir=out_dir,files=[fastq_file],out_label=fastq_name,**get_fastqs_kwargs)
+        memories.extend(memories1)
+        if len(dc)==0: # not a fastq file after all
+            continue
 
-    memories.append(memory_timer(task='outcomes()'))
-    df_edits,memories1 = outcomes(fastqs=dc, **outcomes_kwargs)
-    memories.extend(memories1)
-    df_categories,memories1  = outcomes(fastqs=dc, col='Category', **outcomes_kwargs)
-    memories.extend(memories1)
-    del dc # Remove dc to save memory
+        memories.append(memory_timer(task=f'{fastq_name} region()'))
+        dc,memories1 = region(fastqs=dc,flank5=flank5,flank3=flank3,out_dir=out_dir,out_label=fastq_name,**region_kwargs)
+        memories.extend(memories1)
+
+        memories.append(memory_timer(task=f'{fastq_name} genotype()'))
+        dc,memories1 = genotype(fastqs=dc,res=res,wt=wt,out_dir=out_dir,out_label=fastq_name,**genotype_kwargs)
+        memories.extend(memories1)
+
+        memories.append(memory_timer(task=f'{fastq_name} outcomes()'))
+        rows = []
+        for col in ('Edit','Category'):
+            one,memories1 = outcomes(fastqs=dc, col=col, **outcomes_kwargs)
+            memories.extend(memories1)
+            one = one.rename(columns={col:'value'})
+            one['col'] = col
+            one['fastq_file'] = fastq_name
+            rows.append(one[GENOTYPE_PROGRESS_COLS])
+
+        # Written before it is let go of, so a run killed after this point keeps this sample
+        os.makedirs(_genotype_part_dir(out_dir), exist_ok=True)
+        io.save(obj=_genotype_text(pd.concat(list(dc.values()), ignore_index=True)),
+                file=os.path.join(_genotype_part_dir(out_dir), f'{fastq_name}{genotype_suf}'))
+        _genotype_outcomes_append(out_dir=out_dir, fastq_name=fastq_name, rows=pd.concat(rows, ignore_index=True))
+        del dc # this sample's reads are spent
+
+    # Every sample's rows, this run's & any earlier run's
+    kept = _genotype_outcomes_read(out_dir=out_dir)
+    df_edits = _genotype_outcomes_frame(kept=kept, col='Edit')
+    df_categories = _genotype_outcomes_frame(kept=kept, col='Category')
 
     # Save and return edit outcomes dataframe
     memories.append(memory_timer(task='genotyping()'))
