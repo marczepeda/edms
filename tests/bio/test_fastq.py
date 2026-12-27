@@ -2540,3 +2540,15 @@ def test_count_region_resumes_too(tmp_path):
                        out_dir=str(out_dir), align_ckpt=3, exact=True)
     resumed = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
     assert resumed.equals(whole), "resuming count_region changed the answer"
+
+
+def test_a_sample_run_again_does_not_get_a_second_stats_row(tmp_path):
+    """Deleting a finished table by hand leaves its progress row behind; the sample is aligned
+    again on the next run & should replace that row, not add to it."""
+    fq_dir = _cr_write(tmp_path / "fq", [CR_R1, CR_R2])
+    out_dir = tmp_path / "out"
+    _cr_run_alignments(fq_dir, out_dir, exact=True)
+    os.remove(os.path.join(str(out_dir), "s1.csv"))
+    _cr_run_alignments(fq_dir, out_dir, exact=True)
+    stats = _cr_stats(out_dir, '.count_alignments')
+    assert list(stats['file']) == ['s1'], f"s1 got more than 1 row: {list(stats['file'])}"

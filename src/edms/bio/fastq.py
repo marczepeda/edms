@@ -983,26 +983,31 @@ def _align_stats_append(out_dir: str, columns: list, row: tuple):
     columns (list): stats columns, in order
     row (tuple): the finished sample's row
     """
-    rows = _align_stats_read(out_dir=out_dir, columns=columns) + [row]
+    # A sample gets 1 row, not 1 per time it was run: a finished table that was deleted by hand
+    # leaves the progress row behind, & that sample is aligned again on the next run.
+    rows = [kept for kept in _align_stats_read(out_dir=out_dir, columns=columns) if kept[0]!=row[0]]
+    rows.append(row)
     os.makedirs(_align_part_dir(out_dir), exist_ok=True)
     io.save(obj=pd.DataFrame(rows, columns=columns), file=_align_stats_pt(out_dir))
 
-def _align_start(out_dir: str, resume: bool, stats_cols: list) -> list:
+def _align_start(out_dir: str, resume: bool):
     """
-    _align_start(): the stats rows already on disk, & a clean slate when resume is off
+    _align_start(): a clean slate when resume is off, & nothing to do when it is on
+
+    The stats rows themselves are not carried in memory: every sample that finishes writes its row
+    to the progress file, & the stats file is written from that at the end. 1 place holds them, so
+    a sample cannot end up with a row from this run & a row from an earlier one.
 
     Parameters:
     out_dir (str): count_region()/count_alignments() output directory
     resume (bool): pick earlier runs up, rather than starting every sample over
-    stats_cols (list): stats columns, in order
     """
     if resume:
-        return _align_stats_read(out_dir=out_dir, columns=stats_cols)
+        return
     part_dir = _align_part_dir(out_dir) # resume off means start over, so nothing is carried
     if os.path.isdir(part_dir):
         print(f'resume=False: clearing {ALIGN_PART_DIR}, so every sample is aligned again')
         shutil.rmtree(part_dir)
-    return []
 
 def _align_skip(out_dir: str, fastq_name: str, resume: bool) -> bool:
     """
@@ -1362,7 +1367,7 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     # Memory & stats reporting. A resumed run never sees the samples it skipped, so their rows
     # come back from the part directory rather than from this pass.
     memories = []
-    stats = _align_start(out_dir=out_dir, resume=resume, stats_cols=COUNT_REGION_STATS_COLS)
+    _align_start(out_dir=out_dir, resume=resume)
 
     # Make fastqs dictionary
     if return_dc: fastqs = dict()
@@ -1405,8 +1410,7 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
                tally['regions'], tally['missing5'], tally['missing3'], tally['overlap53'],
                processed_reads/reads, tally['regions']/processed_reads,
                processed_reads/reads*100, tally['regions']/processed_reads*100)
-        stats.append(row)
-        _align_stats_append(out_dir=out_dir, columns=COUNT_REGION_STATS_COLS, row=row) # for a later run
+        _align_stats_append(out_dir=out_dir, columns=COUNT_REGION_STATS_COLS, row=row) # & for a later run
         memories.append(memory_timer(task=f"{fastq_name} (region/aligned)"))
 
         # Plot mismatch position per alignment
@@ -1416,7 +1420,7 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
         
     # Save and return
     memories.append(memory_timer(task='count_region()'))
-    io.save(obj=pd.DataFrame(stats, columns=COUNT_REGION_STATS_COLS),
+    io.save(obj=pd.DataFrame(_align_stats_read(out_dir=out_dir, columns=COUNT_REGION_STATS_COLS), columns=COUNT_REGION_STATS_COLS),
             file=os.path.join(out_dir,'.count_region', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_stats.csv'))
     io.save(obj=pd.DataFrame(memories, columns=['Task','Memory, MB','Time, s']),
             file=os.path.join(out_dir,'.count_region', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_memories.csv'))
@@ -1485,7 +1489,7 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     # Memory & stats reporting. A resumed run never sees the samples it skipped, so their rows
     # come back from the part directory rather than from this pass.
     memories = []
-    stats = _align_start(out_dir=out_dir, resume=resume, stats_cols=COUNT_ALIGNMENTS_STATS_COLS)
+    _align_start(out_dir=out_dir, resume=resume)
 
     # Make fastqs dictionary
     if return_dc: fastqs = dict()
@@ -1531,8 +1535,7 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
                processed_reads, empty_reads, nonempty_reads, aligned_reads,
                processed_reads/reads, empty_reads/processed_reads, nonempty_reads/processed_reads, aligned_reads/processed_reads,
                processed_reads/reads*100, empty_reads/processed_reads*100, nonempty_reads/processed_reads*100, aligned_reads/processed_reads*100)
-        stats.append(row)
-        _align_stats_append(out_dir=out_dir, columns=COUNT_ALIGNMENTS_STATS_COLS, row=row) # for a later run
+        _align_stats_append(out_dir=out_dir, columns=COUNT_ALIGNMENTS_STATS_COLS, row=row) # & for a later run
 
         # Plot mismatch position per alignment
         if plot_suf is not None: 
@@ -1541,7 +1544,7 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
 
     # Save and return
     memories.append(memory_timer(task='count_alignments()'))
-    io.save(obj=pd.DataFrame(stats, columns=COUNT_ALIGNMENTS_STATS_COLS),
+    io.save(obj=pd.DataFrame(_align_stats_read(out_dir=out_dir, columns=COUNT_ALIGNMENTS_STATS_COLS), columns=COUNT_ALIGNMENTS_STATS_COLS),
             file=os.path.join(out_dir,'.count_alignments', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_stats.csv'))
     io.save(obj=pd.DataFrame(memories, columns=['Task','Memory, MB','Time, s']),
             file=os.path.join(out_dir,'.count_alignments', f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}_memories.csv'))
