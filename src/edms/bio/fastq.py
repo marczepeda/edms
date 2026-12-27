@@ -2952,7 +2952,7 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                     df_motif5: pd.DataFrame | str=None, df_motif3: pd.DataFrame | str=None, fastq_col: str=None,  meta: pd.DataFrame | str=None, 
                     spacer_col: str='Spacer_sequence', ngRNA_spacer_col: str=None, cut_window: int=0, match_score: float = 2, mismatch_score: float = -1, open_gap_score: float = -10, extend_gap_score: float = -0.1, 
                     align_dims: tuple=(0,0), align_ckpt: int=10000, save_alignments: bool=False, return_df: bool=False, 
-                    min_phred: tuple | list | int = (0, 10, 15, 20, 25, 30), position_profile: bool=True,
+                    min_phred: tuple | list | int = (0, 10, 20, 30), position_profile: bool=True,
                     signature_suf: str='.parquet', resume: bool=True, fastq_suf: str='.fastq.gz', chunk: int=None,
                     literal_eval: bool=True, plot_suf: str=None, show: bool=False, sh: bool=False, **plot_kwargs) -> pd.DataFrame:
     ''' 
@@ -2975,7 +2975,7 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     sequence (str, option 2): Target sequence; retrieved from 'config_key' or 'in_file' if not provided
     in_file (dataframe | str, option 3): Input file (.txt or .csv) with sequences for PrimeDesign. Format: target_name,target_sequence,aa_index (column names required)
 
-    min_phred (tuple | list | int, optional): Phred+33 thresholds to score every read at (Default: (0, 10, 15, 20, 25, 30))
+    min_phred (tuple | list | int, optional): Phred+33 thresholds to score every read at (Default: (0, 10, 20, 30))
 
     Note: a read is classified by an exact match of its whole Signature, so 1 base the instrument is
           unsure of is enough to hold it out of both 'WT' & its edit & drop it into 'Not WT'. Each
@@ -3775,7 +3775,7 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
                     recursive: bool=False, signature_folder: str='Signature',
                     n_extra_nt: int=0, fastq_col: str=None, meta: pd.DataFrame | str=None,
                     stats: pd.DataFrame | str=None, fastq_suf: str='.fastq.gz', align_dims: tuple=(0,0),
-                    min_phred: tuple | list | int = (0, 10, 15, 20, 25, 30),
+                    min_phred: tuple | list | int = (0, 10, 20, 30),
                     return_df: bool=False, literal_eval: bool=True, plot_suf: str=None, show: bool=False,
                     sh: bool=False, **plot_kwargs) -> pd.DataFrame:
     '''
@@ -3797,7 +3797,7 @@ def count_signatures_dir(df_ref: pd.DataFrame | str, signature_col: str, id_col:
     out_dir (str): directory for output files
     out_file (str): output filename
 
-    min_phred (tuple | list | int, optional): Phred+33 thresholds to recount at (Default: (0, 10, 15, 20, 25, 30)).
+    min_phred (tuple | list | int, optional): Phred+33 thresholds to recount at (Default: (0, 10, 20, 30)).
                                               Read from the '{id_col}_Q{threshold}' columns count_signatures()
                                               wrote; a threshold with no such column is skipped with a warning,
                                               which is what happens with a 'Signature' directory from an older run.
