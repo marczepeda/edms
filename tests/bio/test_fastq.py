@@ -2299,3 +2299,17 @@ def test_a_gzipped_fastq_gives_the_same_table_as_a_plain_one(tmp_path):
                            fastq_dir=str(fq_dir), out_dir=str(out_dir))
     gz = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
     assert gz.equals(plain)
+
+
+def test_a_read_missing_only_its_5_motif_is_counted_against_motif3(tmp_path):
+    """BUG, pinned as it stands: the branch that should catch a missing 5' motif tests start_i==0
+    rather than start_i==-1, so by the time 1 motif is missing & the other is not, a missing 5'
+    motif always falls through to the 3' count."""
+    reads = [CR_R1, CR_R2, CR_R1]
+    m5, m3 = _cr_motifs(reads)
+    m5.loc[1, 'end_i'] = -1                       # read 1 loses its 5' motif, & only that
+    df, out_dir = _cr_region(tmp_path, reads, df_motif5=m5, df_motif3=m3)
+    stats = _cr_stats(out_dir, '.count_region')
+    assert list(stats['reads_w_region']) == [2]
+    assert list(stats['reads_wo_motif5']) == [0], "pinning the miscount, not endorsing it"
+    assert list(stats['reads_wo_motif3']) == [1]
