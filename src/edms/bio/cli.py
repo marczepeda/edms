@@ -804,6 +804,8 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_count_signatures.add_argument("-s", "--show", action="store_true", help="Display plots interactively", default=False)
     parser_fastq_count_signatures.add_argument("-sf", "--signature_suf", type=str, choices=['.parquet', '.csv', '.csv.gz'], default='.parquet', help="Format of the per-read Signature files (Default: .parquet, ~14x smaller & ~10x faster than .csv; falls back to .csv.gz without pyarrow). The counts & aggregate outputs stay .csv whatever this says.")
     parser_fastq_count_signatures.add_argument("-hr", "--human_readable", action="store_const", dest="signature_suf", const=".csv", help="Write the per-read Signature files as .csv, as before; shorthand for '-sf .csv'")
+    parser_fastq_count_signatures.add_argument("-rs", "--resume", action=argparse.BooleanOptionalAction, default=True, help="Pick a killed run up where it stopped: fastq files still in the fastq directory are aligned (from the read their checkpoint reached), & samples an earlier run finished are counted from their Signature files without being aligned again (Default: True)")
+    parser_fastq_count_signatures.add_argument("-fs", "--fastq_suf", type=str, default='.fastq.gz', help="Fastq suffix used to name a sample counted from a Signature file an earlier run left (Default: .fastq.gz)")
     parser_fastq_count_signatures.add_argument("-sh", "--sh", action="store_true", help="Combine output log files into a single file in working directory (Default: False)", default=False)
 
     # signature_convert_dir() [signatures_convert]:
