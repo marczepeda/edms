@@ -1760,7 +1760,7 @@ def plot_paired(df: pd.DataFrame | str, title: str, out_dir: str,
             title=title,file=os.path.join(out_dir, title, f'alignment_status{plot_suf}'),show=show,**plot_kwargs)
 
     # Create, save & plot alignment distribution
-    paired_regions_alignment_distribution_df = df[df['alignment_status']=='region 1 & 2']
+    paired_regions_alignment_distribution_df = df[df['alignment_status']=='region 1 & 2'].copy() # a slice of df, & the next thing done is to write a column
     desired_ID = []
     for id,desired in t.zip_cols(df=paired_regions_alignment_distribution_df,cols=[id_col,desired_col]):
         if desired==True or id=='chimera': desired_ID.append(id)
@@ -1777,7 +1777,7 @@ def plot_paired(df: pd.DataFrame | str, title: str, out_dir: str,
     io.save(obj=paired_regions_alignment_distribution_df, file=os.path.join(out_dir, title, 'alignment_distribution.csv'))
 
     p.stack(df=paired_regions_alignment_distribution_df,
-            x=desired_col,y=y,cols=id_col,palette_or_cmap='Spectral',x_ord=[True,False],vertical=False,
+            x=desired_col,y=y,cols=id_col,palette_or_cmap='Spectral',x_order=[True,False],vertical=False,
             cols_order=list(paired_regions_alignment_distribution_df[id_col]),
             legend_ncol=4,legend_bbox_to_anchor=(0,-.3),figsize=(10,2),
             title=title,file=os.path.join(out_dir, title, f'alignment_distribution{plot_suf}'),show=show,**plot_kwargs)
