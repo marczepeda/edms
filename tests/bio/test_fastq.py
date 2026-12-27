@@ -704,6 +704,12 @@ def _cs_write_fastq(path, reads):
             f.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
 
 
+def _cs_sig_names(sig_dir):
+    """The Signature files of a directory by name, leaving out the part directory of a run still
+    going (or of one that was killed), which is not a sample."""
+    return sorted(fn for fn in os.listdir(str(sig_dir)) if fn != fastq.SIGNATURE_PART_DIR)
+
+
 def _cs_signature(out_dir, name="s1"):
     """The per-read Signature table, read back whatever format it was written in."""
     pts = [pt for pt in fastq.signature_files(os.path.join(str(out_dir), "Signature"))
@@ -988,7 +994,7 @@ def test_re_running_in_the_other_format_leaves_only_the_new_one(tmp_path):
     assert [os.path.basename(pt) for pt in fastq.signature_files(_cs_sig_dir(tmp_path))] == ["s1.parquet"]
 
     _cs_run(tmp_path, lib, reads, sequence=CS_REGION, signature_suf='.csv')  # same out_dir, -hr
-    assert sorted(os.listdir(_cs_sig_dir(tmp_path))) == ["s1.csv"]           # not both
+    assert _cs_sig_names(_cs_sig_dir(tmp_path)) == ["s1.csv"]                # not both
 
 
 def test_a_re_run_counts_the_sample_once(tmp_path):
@@ -1015,7 +1021,7 @@ def test_signature_files_keeps_the_newest_when_a_directory_holds_both(tmp_path, 
     parquet = fastq.signature_files(sig_dir)[0]
     time.sleep(0.01)
     csv = fastq.signature_convert(pt=parquet, signature_suf='.csv', show=False)  # keeps both
-    assert sorted(os.listdir(sig_dir)) == ["s1.csv", "s1.parquet"]
+    assert _cs_sig_names(sig_dir) == ["s1.csv", "s1.parquet"]
 
     got = fastq.signature_files(sig_dir)
     assert got == [csv]                                                      # the newer one
@@ -1681,3 +1687,203 @@ def test_count_signatures_dir_warns_when_a_threshold_was_never_scored(tmp_path, 
     assert "Phred threshold(s) [20]" in capsys.readouterr().out
     assert not (resumed_dir / "c_Q20.csv").exists()
     assert (resumed_dir / "c.csv").exists()                        # the unfiltered counts still land
+
+
+# =========================================================================== #
+# count_signatures(): resume a run that was killed part way through
+# =========================================================================== #
+CS_EDITED = CS_REGION[:22] + "C" + CS_REGION[23:]
+CS_INS = CS_REGION[:30] + "TT" + CS_REGION[30:]
+
+
+def _cs_resume_reads(n_wt=5, n_edit=4, n_ins=3):
+    reads = {}
+    for i in range(n_wt):
+        reads[f"wt{i}"] = CS_REGION
+    for i in range(n_edit):
+        reads[f"ed{i}"] = CS_EDITED
+    for i in range(n_ins):
+        reads[f"in{i}"] = CS_INS
+    return reads
+
+
+def _cs_kill_after(n):
+    """Make signature_from_alignment() raise once it has been called n times, as a time or memory
+    limit would, and give back a callable that puts it straight."""
+    real = fastq.signature_from_alignment
+    calls = {"n": 0}
+
+    def killed(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] > n:
+            raise MemoryError("simulated kill")
+        return real(*args, **kwargs)
+
+    fastq.signature_from_alignment = killed
+    return lambda: setattr(fastq, "signature_from_alignment", real)
+
+
+def _cs_outputs(out_dir):
+    return {fn: io.get(pt=os.path.join(str(out_dir), fn))
+            for fn in sorted(os.listdir(str(out_dir))) if fn.endswith('.csv')}
+
+
+def test_a_checkpoint_holds_every_column_the_finished_file_does(tmp_path):
+    lib = _cs_library()
+    restore = _cs_kill_after(6)
+    try:
+        with pytest.raises(MemoryError):
+            _cs_run(tmp_path, lib, _cs_resume_reads(), sequence=CS_REGION, align_ckpt=4, min_phred=(0, 20))
+    finally:
+        restore()
+    part = fastq.signature_part(out_dir=str(tmp_path / "out"), fastq_name="s1")
+    assert part is not None, "a killed run left no checkpoint"
+    df_part = io.get(pt=part)
+    for col in ['Read_i', 'Signature', 'ID', 'Edit', 'Exact_match',
+                'Signature_SNV_Phred', 'Signature_Indel_Phred', 'ID_Q20', 'Edit_Q20', 'Exact_match_Q20']:
+        assert col in df_part.columns, f"{col} is not in the checkpoint, so it cannot be resumed from"
+
+
+def test_a_checkpoint_is_not_counted_as_a_finished_file(tmp_path):
+    lib = _cs_library()
+    restore = _cs_kill_after(6)
+    try:
+        with pytest.raises(MemoryError):
+            _cs_run(tmp_path, lib, _cs_resume_reads(), sequence=CS_REGION, align_ckpt=4)
+    finally:
+        restore()
+    # The part directory sits inside Signature/, where a reader must not mistake it for a sample
+    assert fastq.signature_files(str(tmp_path / "out" / "Signature")) == []
+    assert fastq.signature_done(out_dir=str(tmp_path / "out"), fastq_name="s1") is None
+
+
+def test_a_resumed_run_matches_an_uninterrupted_one(tmp_path):
+    reads = _cs_resume_reads()
+    kw = dict(sequence=CS_REGION, align_ckpt=4, min_phred=(0, 20), fastq_suf='.fastq')
+
+    whole = _cs_run(tmp_path / "whole", _cs_library(), reads, **kw)
+
+    restore = _cs_kill_after(9)                       # dies at read 10 of 12, after 2 checkpoints
+    try:
+        with pytest.raises(MemoryError):
+            _cs_run(tmp_path / "killed", _cs_library(), reads, **kw)
+    finally:
+        restore()
+    assert fastq.signature_part(out_dir=str(tmp_path / "killed" / "out"), fastq_name="s1") is not None
+
+    # the resubmit: the fastq file is still in fastq_dir, so count_signatures() is called again as it was
+    fq_dir = tmp_path / "killed" / "fq"
+    out_dir = tmp_path / "killed" / "out"
+    fastq.count_signatures(df_ref=_cs_library(), signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv', **kw)
+    resumed = _cs_signature(out_dir)
+
+    assert list(resumed.columns) == list(whole.columns)
+    assert resumed.equals(whole), "the resumed per-read table is not the uninterrupted one"
+    for fn, df in _cs_outputs(tmp_path / "whole" / "out").items():
+        assert df.equals(_cs_outputs(out_dir)[fn]), f"{fn} differs after a resume"
+
+
+def test_a_resumed_run_counts_the_samples_it_did_not_align(tmp_path):
+    """The killed run finished s1 & moved it to processed/, so the resubmit never sees that fastq
+    file. Its reads still have to reach the counts."""
+    kw = dict(sequence=CS_REGION, align_ckpt=4, min_phred=(0, 20), fastq_suf='.fastq')
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir(parents=True)
+    _cs_write_fastq(fq_dir / "s1.fastq", _cs_resume_reads(5, 4, 3))
+    _cs_write_fastq(fq_dir / "s2.fastq", _cs_resume_reads(4, 2, 1))
+    out_dir = tmp_path / "out"
+
+    restore = _cs_kill_after(17)                      # 12 reads of s1, then dies inside s2
+    try:
+        with pytest.raises(MemoryError):
+            fastq.count_signatures(df_ref=_cs_library(), signature_col='Signature', id_col='ID',
+                                   edit_col='Edit', fastq_dir=str(fq_dir), out_dir=str(out_dir),
+                                   out_file='c.csv', **kw)
+    finally:
+        restore()
+    assert "s1.fastq" not in os.listdir(fq_dir), "s1 was finished, so it should have been moved"
+    assert "s2.fastq" in os.listdir(fq_dir)
+
+    fastq.count_signatures(df_ref=_cs_library(), signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv', **kw)
+
+    counts = io.get(pt=os.path.join(str(out_dir), 'c.csv'))
+    assert sorted(counts['fastq_file'].dropna().unique()) == ['s1.fastq', 's2.fastq']
+    assert counts['count'].sum() == 12 + 7, "the resubmit did not count every read that was sequenced"
+    # & the read totals of the sample it did not align survive the kill, via the progress stats file
+    s1 = counts[counts['fastq_file'] == 's1.fastq']
+    assert set(s1['reads_total']) == {12}
+    assert set(s1['reads_processed']) == {12}
+
+
+def test_resume_false_aligns_the_whole_fastq_again(tmp_path):
+    reads = _cs_resume_reads()
+    kw = dict(sequence=CS_REGION, align_ckpt=4, fastq_suf='.fastq')
+    restore = _cs_kill_after(9)
+    try:
+        with pytest.raises(MemoryError):
+            _cs_run(tmp_path, _cs_library(), reads, **kw)
+    finally:
+        restore()
+    out_dir = tmp_path / "out"
+    assert fastq.signature_part(out_dir=str(out_dir), fastq_name="s1") is not None
+
+    calls = {"n": 0}
+    real = fastq.signature_from_alignment
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+    fastq.signature_from_alignment = counted
+    try:
+        fastq.count_signatures(df_ref=_cs_library(), signature_col='Signature', id_col='ID', edit_col='Edit',
+                               fastq_dir=str(tmp_path / "fq"), out_dir=str(out_dir), out_file='c.csv',
+                               resume=False, **kw)
+    finally:
+        fastq.signature_from_alignment = real
+    assert calls["n"] == len(reads), "resume=False should align every read again"
+
+
+def test_a_checkpoint_from_an_older_schema_is_not_resumed_from(tmp_path, capsys):
+    """A checkpoint written before the per-threshold columns were in it cannot be resumed from
+    without losing them for those reads, so the fastq file is aligned from the start instead."""
+    reads = _cs_resume_reads()
+    kw = dict(sequence=CS_REGION, align_ckpt=4, min_phred=(0, 20), fastq_suf='.fastq')
+    restore = _cs_kill_after(9)
+    try:
+        with pytest.raises(MemoryError):
+            _cs_run(tmp_path, _cs_library(), reads, **kw)
+    finally:
+        restore()
+    part = fastq.signature_part(out_dir=str(tmp_path / "out"), fastq_name="s1")
+    df_part = io.get(pt=part)
+    io.save(obj=df_part.drop(columns=['ID_Q20', 'Edit_Q20', 'Exact_match_Q20']), file=part)
+
+    capsys.readouterr()
+    fastq.count_signatures(df_ref=_cs_library(), signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(tmp_path / "fq"), out_dir=str(tmp_path / "out"),
+                           out_file='c.csv', **kw)
+    out = capsys.readouterr().out
+    assert "was not resumed" in out and "Aligning s1 from the start" in out
+    assert len(_cs_signature(tmp_path / "out")) == len(reads)
+
+
+def test_a_finished_signature_file_is_never_half_written(tmp_path):
+    """_save_signature() builds the file in the part directory & moves it into place, so a reader
+    that takes a file in Signature/ as proof the fastq is done is never handed a truncated one."""
+    lib = _cs_library()
+    seen = {}
+    real_replace = os.replace
+
+    def watched(src, dst):
+        seen['dst_existed_before'] = os.path.exists(dst)
+        seen['src_in_part'] = fastq.SIGNATURE_PART_DIR in src
+        return real_replace(src, dst)
+    os.replace = watched
+    try:
+        _cs_run(tmp_path, lib, {"wt": CS_REGION}, sequence=CS_REGION)
+    finally:
+        os.replace = real_replace
+    assert seen['src_in_part'], "the finished file was not built in the part directory"
+    assert seen['dst_existed_before'] is False
