@@ -41,6 +41,7 @@ Usage:
     - _cut_site_rows(): Return '{edit} (ngRNA) indels' & '{edit} (ngRNA) non-indels' rows for each pegRNA in the fastq reference library
     - _aggregate_edit_outcomes(): Return WT, Not WT, Edit, (Edit indels, Edit non-indels, Edit ngRNA indels, & Edit ngRNA non-indels) aggregate rows
     - _signature_text: a per-read table with its Python objects written as the text a .csv holds
+- _save_signature: write 1 per-read Signature file & leave no same-name file in another format
 - signature_suffix(): the suffix count_signatures() writes its per-read Signature files with
 - signature_files(): the Signature files of a directory, whatever format they were written in
 - signature_name(): the fastq name a Signature file was written for
@@ -2095,11 +2096,27 @@ def signature_files(dir: str) -> list:
     dir (str): directory holding per-read Signature files
 
     Note: a run written before the binary format, or one written with -hr, holds .csv files; a
-          directory that was converted in place holds 1 format. Where both are present the files
-          are returned once each, so a half-converted directory is still read whole.
+          directory that was converted in place holds 1 format. Formats may be mixed across fastq
+          names, so a half-converted directory is still read whole.
+
+    Note: 1 fastq name may only contribute 1 file. Two formats of the same name hold the same
+          reads, so returning both would count that sample twice -- the newest is kept & the rest
+          are named in a warning, because a stale one is a sign the directory needs tidying.
     '''
-    return _natural_sorted_paths([os.path.join(dir,fn) for fn in os.listdir(dir)
-                                  if any(fn.endswith(suf) for suf in SIGNATURE_SUFS)], key_root=dir)
+    by_name = {}
+    for fn in os.listdir(dir):
+        if any(fn.endswith(suf) for suf in SIGNATURE_SUFS):
+            by_name.setdefault(signature_name(fn), []).append(os.path.join(dir,fn))
+
+    kept = []
+    for name,pts in by_name.items():
+        if len(pts)>1: # newest wins: it is what the last run or conversion wrote
+            pts = sorted(pts, key=os.path.getmtime, reverse=True)
+            print(f"Warning: {name} is in {len(pts)} formats; reading {os.path.basename(pts[0])} & "
+                  f"ignoring {', '.join(os.path.basename(pt) for pt in pts[1:])}. Counting both would "
+                  f"double that sample; delete the stale file(s) or convert the directory with replace=True.")
+        kept.append(pts[0])
+    return _natural_sorted_paths(kept, key_root=dir)
 
 def signature_name(pt: str) -> str:
     '''
@@ -2113,6 +2130,32 @@ def signature_name(pt: str) -> str:
         if fn.endswith(suf):
             return fn[:-len(suf)]
     return fn
+
+def _save_signature(obj: pd.DataFrame, out_dir: str, fastq_name: str, signature_suf: str) -> str:
+    """
+    _save_signature: write 1 per-read Signature file & leave no same-name file in another format.
+
+    count_signatures() writing .parquet into a directory where an earlier run left a .csv of the
+    same name would leave both, and count_signatures_dir() reads a directory by fastq name, so
+    that sample would be counted twice with nothing downstream to show it. The stale file is
+    removed after the new one is written, so a failed write still leaves the previous result.
+
+    Parameters:
+    obj (dataframe): per-read table to write
+    out_dir (str): count_signatures() output directory
+    fastq_name (str): fastq name the table belongs to
+    signature_suf (str): format to write
+    """
+    pt = os.path.join(out_dir,'Signature', f'{fastq_name}{signature_suf}')
+    io.save(obj=_signature_text(obj), file=pt)
+    for suf in SIGNATURE_SUFS:
+        if suf==signature_suf:
+            continue
+        stale = os.path.join(out_dir,'Signature', f'{fastq_name}{suf}')
+        if os.path.exists(stale):
+            os.remove(stale)
+            print(f'Removed {os.path.basename(stale)}: {fastq_name} is written as {signature_suf} now')
+    return pt
 
 def signature_convert(pt: str, signature_suf: str='.csv', out_dir: str=None, replace: bool=False,
                       show: bool=True) -> str:
@@ -2129,6 +2172,9 @@ def signature_convert(pt: str, signature_suf: str='.csv', out_dir: str=None, rep
     Returns the path written.
 
     Dependencies: os & io
+
+    Note: replace=False leaves both formats of that fastq name in the directory. count_signatures_dir()
+          then reads the newest & warns; pass replace=True, or convert into an out_dir, to avoid it.
 
     Note: the table is not touched, so converting back & forth returns the same rows & columns.
           A '.csv' round trip still goes through pandas' text writer, so an all-missing column
@@ -2715,7 +2761,7 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
             elif s%align_ckpt==0: # Save checkpoint
                 print(f'{s+1} out of {len(seqs)}')
                 if save_alignments==True:
-                    io.save(obj=_signature_text(pd.DataFrame({'Read_i': np.arange(0+align_dims[0],s+align_dims[0]),
+                    _save_signature(obj=pd.DataFrame({'Read_i': np.arange(0+align_dims[0],s+align_dims[0]),
                                             'Alignment': alignment_ls,
                                             'Signature': signature_ls,
                                             id_col: id_ls,
@@ -2728,10 +2774,10 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                                             'Signature_Phred_min': signature_phred_min_ls,
                                             'Signature_Phred_median': signature_phred_median_ls,
                                             'Signature_Phred_mean': signature_phred_mean_ls,
-                                            'Signature_Phred_max': signature_phred_max_ls})),
-                            file=os.path.join(out_dir,'Signature', f'{fastq_name}{signature_suf}'))
+                                            'Signature_Phred_max': signature_phred_max_ls}),
+                            out_dir=out_dir, fastq_name=fastq_name, signature_suf=signature_suf)
                 else:
-                    io.save(obj=_signature_text(pd.DataFrame({'Read_i': np.arange(0+align_dims[0],s+align_dims[0]),
+                    _save_signature(obj=pd.DataFrame({'Read_i': np.arange(0+align_dims[0],s+align_dims[0]),
                                             'Signature': signature_ls,
                                             id_col: id_ls,
                                             edit_col: edit_ls,
@@ -2743,8 +2789,8 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                                             'Signature_Phred_min': signature_phred_min_ls,
                                             'Signature_Phred_median': signature_phred_median_ls,
                                             'Signature_Phred_mean': signature_phred_mean_ls,
-                                            'Signature_Phred_max': signature_phred_max_ls})),
-                            file=os.path.join(out_dir,'Signature', f'{fastq_name}{signature_suf}'))
+                                            'Signature_Phred_max': signature_phred_max_ls}),
+                            out_dir=out_dir, fastq_name=fastq_name, signature_suf=signature_suf)
                 memories.append(memory_timer(task=f"{fastq_name} (alignment/signature {s+1} out of {len(seqs)})"))
 
             # Alignment -> Signature -> Genotype ID
@@ -2902,8 +2948,8 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
             df_fastq[f'{edit_col}_Q{q}'] = extra_edit_ls[q]
             df_fastq[f'Exact_match_Q{q}'] = extra_exact_ls[q]
 
-        io.save(obj=_signature_text(df_fastq),
-                file=os.path.join(out_dir,'Signature', f'{fastq_name}{signature_suf}'))
+        _save_signature(obj=df_fastq, out_dir=out_dir, fastq_name=fastq_name,
+                        signature_suf=signature_suf)
         memories.append(memory_timer(task=f"{fastq_name} (alignment/signature)"))
 
         # Per-position difference rate for this fastq file
