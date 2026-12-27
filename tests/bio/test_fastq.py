@@ -2909,3 +2909,40 @@ def test_the_default_thresholds_are_0_10_20_and_30(tmp_path):
     assert [col for col in out.columns if col.startswith('ID_Q')] == ['ID_Q10', 'ID_Q20', 'ID_Q30']
     for gone in ['ID_Q15', 'ID_Q25', 'Edit_Q15', 'Edit_Q25', 'Exact_match_Q15', 'Exact_match_Q25']:
         assert gone not in out.columns, f"{gone} is still being written by default"
+
+
+# ---------------------------------------------------------------------------
+# plot_paired(): the keyword names have to be the ones p.stack() answers to
+# ---------------------------------------------------------------------------
+def _pp_frame():
+    """A paired_regions()-shaped frame: 1 row per read."""
+    return pd.DataFrame({
+        "read": [0, 1, 2, 3, 4, 5],
+        "ID": ["a", "a", "b", "chimera", "a", "b"],
+        "desired": [True, True, False, False, True, False],
+        "alignment_status": ["region 1 & 2"] * 4 + ["region 1", "neither"],
+    })
+
+
+def test_plot_paired_draws_both_plots(tmp_path):
+    """p.stack() takes x_order, not x_ord: a name it does not know lands in **kwargs &
+    is handed to matplotlib, which raises on the artist rather than on the call."""
+    import matplotlib
+    matplotlib.use("Agg")
+    fastq.plot_paired(df=_pp_frame(), title="run", out_dir=str(tmp_path), plot_suf=".png", show=False)
+    made = sorted(f.name for f in (tmp_path / "run").iterdir())
+    assert made == ["alignment_distribution.csv", "alignment_distribution.png",
+                    "alignment_distribution_per_read.csv", "alignment_status.csv",
+                    "alignment_status.png"], made
+
+
+def test_plot_paired_counts_what_it_plots(tmp_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    fastq.plot_paired(df=_pp_frame(), title="run", out_dir=str(tmp_path), plot_suf=".png", show=False)
+    status = io.get(pt=str(tmp_path / "run" / "alignment_status.csv"))
+    assert int(status["count"].sum()) == 6, "every read is in the status plot"
+    dist = io.get(pt=str(tmp_path / "run" / "alignment_distribution.csv"))
+    assert int(dist["count"].sum()) == 4, "only the reads that aligned on both sides"
+    # a read that is not desired & not a chimera is pooled, not named
+    assert set(dist["ID"]) == {"a", "chimera", "not chimera"}, sorted(set(dist["ID"]))

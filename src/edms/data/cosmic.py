@@ -297,7 +297,7 @@ def editor_mutations(df_cosmic: pd.DataFrame | str, df_bescan: pd.DataFrame | st
                 file=os.path.join(out_dir, f"{df_bescan.iloc[0]['gene']}_editor_COSMIC.csv"))
 
         p.stack(df=df_editor_cosmic,x='gene',y='fraction',cols='mutation',
-                cols_ord=['Substitution (ABE/CBE)','Substitution (PE)','Indel (PE)','Complex'],
+                cols_order=['Substitution (ABE/CBE)','Substitution (PE)','Indel (PE)','Complex'],
                 x_ticks_rot=0,x_ticks_ha='center',x_axis='COSMIC',
                 title=df_bescan.iloc[0]['gene'],
                 figsize=(1,5),
