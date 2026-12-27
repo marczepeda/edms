@@ -1823,7 +1823,11 @@ def paired_regions(meta_dir: str, region1_dir: str, region2_dir: str, out_dir: s
     # Get meta, region 1 and 2 file names. The region tables are named by fastq name here, not by
     # file name, because count_region() may have written them as .parquet, .csv or .csv.gz; the
     # pairing works off the names either way, since it only ever compares their common prefix.
-    meta_file_names = io.sorted_file_names(dir=meta_dir)
+    #
+    # All 3 are sorted the same way. alignment_files() sorts naturally, so the meta names have to
+    # as well: plain sorted() puts MUZ228_1201 before MUZ228_201 & natural_key puts it after, which
+    # pairs each meta file with the wrong sample's region tables.
+    meta_file_names = sorted(io.sorted_file_names(dir=meta_dir), key=t.natural_key)
     region1_file_names = [alignment_name(pt) for pt in alignment_files(dir=region1_dir)]
     region2_file_names = [alignment_name(pt) for pt in alignment_files(dir=region2_dir)]
 
