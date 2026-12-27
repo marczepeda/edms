@@ -770,6 +770,8 @@ def add_subparser(subparsers, formatter_class=None):
     parser_fastq_paired_regions.add_argument("-p", "--reads_processed_col", default="reads_processed", help="Column name for processed reads (Default: 'reads_processed')")
     parser_fastq_paired_regions.add_argument("-P", "--plot_suf", default=".all", help="Plot file suffix (Default: '.all' => .png, .pdf, & .svg)")
     parser_fastq_paired_regions.add_argument("-s", "--show", action="store_true", help="Display plots interactively")
+    parser_fastq_paired_regions.add_argument("-rs", "--resume", action=argparse.BooleanOptionalAction, default=True, help="Skip a sample whose paired table is already written (Default: True)")
+    parser_fastq_paired_regions.add_argument("-ps", "--paired_suf", type=str, default=".parquet", choices=[".parquet",".csv",".csv.gz"], help="Format for the paired tables (Default: '.parquet')")
     parser_fastq_paired_regions.add_argument("-sh", "--sh", action="store_true", help="Combine output log files into a single file in working directory (Default: False)", default=False)
 
     # count_signatures() [signatures]:
