@@ -39,6 +39,7 @@ Covers:
 import builtins
 import gzip
 import os
+import shutil
 import time
 from pathlib import Path
 import warnings
@@ -2094,3 +2095,207 @@ def test_counting_reads_only_the_columns_it_uses(tmp_path):
         assert col not in seen['columns'], f"{col} is not needed for the counts but was read"
     for col in ['Signature', 'ID', 'ID_Q20', 'Read_Phred_min', 'Signature_Phred_max']:
         assert col in seen['columns'], f"{col} is needed for the counts but was not read"
+
+
+# =========================================================================== #
+# count_region() / count_alignments() / perform_alignments()
+#
+# These pin the behaviour as it stands before the reads were streamed, so that
+# the refactor has something to be measured against. 'mismatch' here means a
+# reference position the alignment did NOT cover (a gap), not a substitution:
+# two equal-length sequences align end to end & record nothing, which is why
+# only the deletion read below has any.
+# =========================================================================== #
+CR_R1 = "ACGTACGTACGTACGTACGT"
+CR_R2 = "TTTTCCCCGGGGAAAATTTT"
+CR_F5 = "GGCCAATT"
+CR_F3 = "AATTGGCC"
+
+
+def _cr_library():
+    return pd.DataFrame({"Align": [CR_R1, CR_R2], "ID": ["a", "b"]})
+
+
+def _cr_write(fq_dir, reads, flanked=False, name="s1.fastq"):
+    """reads: list of sequences, in read order."""
+    fq_dir = Path(fq_dir)
+    fq_dir.mkdir(parents=True, exist_ok=True)
+    with open(fq_dir / name, "w") as f:
+        for i, seq in enumerate(reads):
+            if flanked:
+                seq = CR_F5 + seq + CR_F3
+            f.write(f"@r{i}\n{seq}\n+\n{'I' * len(seq)}\n")
+    return fq_dir
+
+
+def _cr_motifs(reads, name="s1.fastq", region_len=20):
+    """Both motifs present on every read, at the fixed flank offsets."""
+    n = len(reads)
+    m5 = pd.DataFrame({"fastq_file": [name] * n, "end_i": [len(CR_F5)] * n})
+    m3 = pd.DataFrame({"fastq_file": [name] * n, "start_i": [len(CR_F5) + region_len] * n})
+    return m5, m3
+
+
+def _cr_region(tmp_path, reads, df_motif5=None, df_motif3=None, **kw):
+    fq_dir = _cr_write(tmp_path / "fq", reads, flanked=True)
+    m5, m3 = _cr_motifs(reads)
+    out_dir = tmp_path / "out"
+    fastq.count_region(df_ref=_cr_library(), align_col="Align", id_col="ID", fastq_dir=str(fq_dir),
+                       df_motif5=df_motif5 if df_motif5 is not None else m5,
+                       df_motif3=df_motif3 if df_motif3 is not None else m3,
+                       out_dir=str(out_dir), **kw)
+    return io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True), out_dir
+
+
+def _cr_alignments(tmp_path, reads, **kw):
+    fq_dir = _cr_write(tmp_path / "fq", reads)
+    out_dir = tmp_path / "out"
+    fastq.count_alignments(df_ref=_cr_library(), align_col="Align", id_col="ID",
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), **kw)
+    return io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True), out_dir
+
+
+def _cr_stats(out_dir, folder):
+    pts = [fn for fn in os.listdir(os.path.join(str(out_dir), folder)) if fn.endswith('_stats.csv')]
+    assert len(pts) == 1, f"expected 1 stats file, found {pts}"
+    return io.get(pt=os.path.join(str(out_dir), folder, pts[0]))
+
+
+def test_count_region_counts_an_alignment_for_every_read_with_a_region(tmp_path):
+    df, out_dir = _cr_region(tmp_path, [CR_R1, CR_R2, CR_R1, CR_R1])
+    assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 3, CR_R2: 1}
+    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [0, 2, 3], CR_R2: [1]}
+    assert list(df['reads_total']) == [4, 4]
+    assert list(df['reads_processed']) == [4, 4]
+    assert list(df['align_dims']) == [(0, 4), (0, 4)]
+    assert list(df['alignments_fraction']) == [0.75, 0.25]
+    assert list(df['alignments_percent']) == [75.0, 25.0]
+
+
+def test_count_region_does_not_align_a_read_whose_motifs_are_missing(tmp_path):
+    reads = [CR_R1, CR_R2, CR_R1]
+    m5, m3 = _cr_motifs(reads)
+    m5.loc[1, 'end_i'] = -1                       # read 1 loses its 5' motif
+    m3.loc[1, 'start_i'] = -1
+    df, out_dir = _cr_region(tmp_path, reads, df_motif5=m5, df_motif3=m3)
+    assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 2, CR_R2: 0}
+    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [0, 2], CR_R2: []}
+    stats = _cr_stats(out_dir, '.count_region')
+    assert list(stats['reads_w_region']) == [2]
+    assert list(stats['reads_wo_motif5']) == [1]
+    assert list(stats['reads_wo_motif3']) == [1]
+    assert list(stats['reads_w_motif_overlap']) == [0]
+
+
+def test_count_region_records_a_motif_overlap_rather_than_a_region(tmp_path):
+    reads = [CR_R1, CR_R2]
+    m5, m3 = _cr_motifs(reads)
+    m5.loc[0, 'end_i'] = len(CR_F5) + 20          # 5' motif ends after the 3' motif starts
+    df, out_dir = _cr_region(tmp_path, reads, df_motif5=m5, df_motif3=m3)
+    stats = _cr_stats(out_dir, '.count_region')
+    assert list(stats['reads_w_motif_overlap']) == [1]
+    assert list(stats['reads_w_region']) == [1]
+    assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 0, CR_R2: 1}
+
+
+def test_count_region_align_dims_only_aligns_the_window(tmp_path):
+    df, out_dir = _cr_region(tmp_path, [CR_R1, CR_R2, CR_R1, CR_R2], align_dims=(1, 3))
+    assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 1, CR_R2: 1}
+    assert list(df['reads_total']) == [4, 4]
+    assert list(df['reads_processed']) == [2, 2]
+    assert list(df['align_dims']) == [(1, 3), (1, 3)]
+    # the read index is the position in the window, not in the fastq file
+    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [1], CR_R2: [0]}
+
+
+def test_count_alignments_aligns_the_whole_read(tmp_path):
+    df, out_dir = _cr_alignments(tmp_path, [CR_R1, CR_R2, CR_R1])
+    assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 2, CR_R2: 1}
+    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [0, 2], CR_R2: [1]}
+
+
+def test_count_alignments_skips_an_empty_read_but_still_counts_it(tmp_path):
+    df, out_dir = _cr_alignments(tmp_path, [CR_R1, "", CR_R2])
+    assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 1, CR_R2: 1}
+    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [0], CR_R2: [2]}
+    stats = _cr_stats(out_dir, '.count_alignments')
+    assert list(stats['reads_total']) == [3]
+    assert list(stats['reads_processed']) == [3]
+    assert list(stats['reads_empty']) == [1]
+    assert list(stats['reads_nonempty']) == [2]
+    assert list(stats['reads_aligned']) == [2]
+
+
+def test_a_read_the_alignment_could_not_cover_records_those_positions(tmp_path):
+    """A 4 bp deletion leaves reference positions the alignment did not reach; those are what
+    mismatch_pos & mismatch_num hold, & what the per-alignment profile is worked out from."""
+    deletion = CR_R1[:8] + CR_R1[12:]
+    df, out_dir = _cr_alignments(tmp_path, [CR_R1, CR_R2, deletion, CR_R1])
+    by_align = {a: (n, pos, per) for a, n, pos, per in
+                zip(df['Align'], df['mismatch_num'], df['mismatch_pos'], df['mismatch_num_per_alignment'])}
+    num_a, pos_a, per_a = by_align[CR_R1]
+    assert pos_a == [1, 2, 3], f"the uncovered positions changed: {pos_a}"
+    assert num_a == 3
+    assert per_a == 1.0                            # 3 positions over 3 alignments
+    assert by_align[CR_R2] == (0, [], 0.0)
+    profile = df.set_index('Align').loc[CR_R1, 'mismatch_pos_per_alignment']
+    assert set(profile) == set(range(1, len(CR_R1) + 1)), "the profile should span the reference"
+    assert profile[1] == profile[2] == profile[3] == 1 / 3
+    assert profile[4] == 0.0
+
+
+def test_exact_only_skips_a_read_that_does_not_match_a_reference(tmp_path):
+    off = "GGGGGGGGGGGGGGGGGGGG"
+    df_exact, _ = _cr_alignments(tmp_path / "exact", [CR_R1, off, CR_R2], exact=True)
+    df_any, _ = _cr_alignments(tmp_path / "any", [CR_R1, off, CR_R2])
+    assert dict(zip(df_exact['Align'], df_exact['alignments'])) == {CR_R1: 1, CR_R2: 1}
+    # without exact, the unmatched read is still given to its best-scoring reference
+    assert sum(df_any['alignments']) == 3
+    assert 'mismatch_num_per_alignment' not in df_exact.columns, "exact runs skip the mismatch profile"
+
+
+def test_a_checkpoint_is_written_before_the_run_is_over(tmp_path):
+    """align_ckpt saves the table every so many reads, so a killed run leaves something behind."""
+    seen = []
+    real = fastq.mismatch_alignments
+
+    def watched(*a, **k):
+        seen.append(k.get('fastq_name'))
+        return real(*a, **k)
+    fastq.mismatch_alignments = watched
+    try:
+        df, out_dir = _cr_alignments(tmp_path, [CR_R1] * 9, align_ckpt=3)
+    finally:
+        fastq.mismatch_alignments = real
+    assert len(seen) >= 3, f"expected checkpoints at 3 & 6 plus the final write, got {len(seen)}"
+    assert os.path.exists(os.path.join(str(out_dir), "s1.csv"))
+    assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 9, CR_R2: 0}
+
+
+def test_every_fastq_in_the_directory_gets_its_own_table(tmp_path):
+    fq_dir = _cr_write(tmp_path / "fq", [CR_R1, CR_R1], name="s1.fastq")
+    _cr_write(fq_dir, [CR_R2], name="s2.fastq")
+    out_dir = tmp_path / "out"
+    fastq.count_alignments(df_ref=_cr_library(), align_col="Align", id_col="ID",
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir))
+    s1 = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    s2 = io.get(pt=os.path.join(str(out_dir), "s2.csv"), literal_eval=True)
+    assert dict(zip(s1['Align'], s1['alignments'])) == {CR_R1: 2, CR_R2: 0}
+    assert dict(zip(s2['Align'], s2['alignments'])) == {CR_R1: 0, CR_R2: 1}
+    stats = _cr_stats(out_dir, '.count_alignments')
+    assert sorted(stats['file']) == ['s1', 's2']
+
+
+def test_a_gzipped_fastq_gives_the_same_table_as_a_plain_one(tmp_path):
+    reads = [CR_R1, CR_R2, CR_R1]
+    plain, _ = _cr_alignments(tmp_path / "plain", reads)
+    fq_dir = tmp_path / "gz" / "fq"
+    _cr_write(fq_dir, reads, name="s1.fastq")
+    with open(fq_dir / "s1.fastq", "rb") as src, gzip.open(fq_dir / "s1.fastq.gz", "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    os.remove(fq_dir / "s1.fastq")
+    out_dir = tmp_path / "gz" / "out"
+    fastq.count_alignments(df_ref=_cr_library(), align_col="Align", id_col="ID",
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir))
+    gz = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    assert gz.equals(plain)
