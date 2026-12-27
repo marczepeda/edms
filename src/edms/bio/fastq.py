@@ -123,7 +123,6 @@ import math
 import subprocess
 import itertools
 import shutil
-import ast
 from pathlib import Path
 
 from ..bio.signature import SNV, Indel, Signature, parse_signature_literal, signature_from_alignment, expand_signature_units, is_reference_match_with_n_extra_nt_or_less, cut_site_indexes
@@ -2183,9 +2182,29 @@ def _signature_part_dir(out_dir: str) -> str:
     os.makedirs(pt, exist_ok=True)
     return pt
 
-def signature_part(out_dir: str, fastq_name: str) -> str:
+PART_RE = re.compile(r'^(?P<name>.+)\.(?P<chunk>\d{6})(?P<suf>' +
+                     '|'.join(re.escape(suf) for suf in SIGNATURE_SUFS) + r')$')
+
+def _signature_part_pt(out_dir: str, fastq_name: str, chunk_i: int, signature_suf: str) -> str:
     """
-    signature_part(): the checkpoint file of a fastq file that was left part-aligned, if there is one
+    _signature_part_pt(): the path a block of aligned reads is written to
+
+    Parameters:
+    out_dir (str): count_signatures() output directory
+    fastq_name (str): fastq name (no suffix)
+    chunk_i (int): which block, counting from 0
+    signature_suf (str): format to write
+    """
+    return os.path.join(_signature_part_dir(out_dir), f'{fastq_name}.{chunk_i:06d}{signature_suf}')
+
+def signature_parts(out_dir: str, fastq_name: str) -> list:
+    """
+    signature_parts(): the blocks of a fastq file that are already aligned, in read order
+
+    A run writes 1 of these per block of reads & joins them into the finished Signature file at the
+    end, so what is here is exactly what a killed run got through. Only an unbroken run of blocks
+    from 0 is returned: a gap would mean reads missing from the middle of the file, & counting the
+    blocks is how the next run works out which read to start on.
 
     Parameters:
     out_dir (str): count_signatures() output directory
@@ -2193,12 +2212,20 @@ def signature_part(out_dir: str, fastq_name: str) -> str:
     """
     dir = os.path.join(out_dir,'Signature',SIGNATURE_PART_DIR)
     if not os.path.isdir(dir):
-        return None
-    pts = [os.path.join(dir,f'{fastq_name}{suf}') for suf in SIGNATURE_SUFS
-           if os.path.exists(os.path.join(dir,f'{fastq_name}{suf}'))]
-    if len(pts)==0:
-        return None
-    return sorted(pts, key=os.path.getmtime, reverse=True)[0] # newest wins, as in signature_files()
+        return []
+    by_chunk = {}
+    for fn in os.listdir(dir):
+        m = PART_RE.match(fn)
+        if m is not None and m.group('name')==fastq_name:
+            by_chunk[int(m.group('chunk'))] = os.path.join(dir,fn)
+    parts = []
+    for chunk_i in range(len(by_chunk)):
+        if chunk_i not in by_chunk: # a gap: the blocks after it are not this file's first reads
+            print(f'Warning: {fastq_name} block {chunk_i} is missing from {dir}; '
+                  f'{len(by_chunk)-len(parts)} later block(s) cannot be used & are left where they are.')
+            break
+        parts.append(by_chunk[chunk_i])
+    return parts
 
 def signature_done(out_dir: str, fastq_name: str) -> str:
     """
@@ -2229,8 +2256,152 @@ def signature_part_clear(out_dir: str, fastq_name: str):
     if not os.path.isdir(dir):
         return
     for fn in os.listdir(dir):
-        if any(fn==f'{fastq_name}{suf}' or fn==f'{fastq_name}.writing{suf}' for suf in SIGNATURE_SUFS):
+        m = PART_RE.match(fn)
+        if (m is not None and m.group('name')==fastq_name) or \
+           any(fn==f'{fastq_name}{suf}' or fn==f'{fastq_name}.writing{suf}' for suf in SIGNATURE_SUFS):
             os.remove(os.path.join(dir,fn))
+
+def _iter_fastq_regions(fastq_dir: str, fastq_file: str, tally: dict, align_dims: tuple=(0,0),
+                        fastq_motif5: pd.DataFrame=None, fastq_motif3: pd.DataFrame=None):
+    """
+    _iter_fastq_regions(): yield (region sequence, region qualities) for each read in the alignment range
+
+    count_signatures() used to read a whole fastq file into 2 lists before aligning anything, which
+    put every read of the file in memory at once -- ~1.9 KB a read for a 200 bp region, the quality
+    list being almost all of it. Yielding a read at a time lets the caller align & write in blocks,
+    so what it holds is a function of the block size & not of how deeply the sample was sequenced.
+
+    A read with no region yields (None, None): it still takes a row in the per-read table & still
+    counts towards the reads processed, so it cannot simply be dropped here.
+
+    'tally' is updated in place, because the counts belong to the whole pass & not to any 1 read:
+    'reads' counts every read in the file, in the alignment range or not, & 'processed' counts the
+    reads yielded. The rest are the reasons a read had no region.
+
+    Parameters:
+    fastq_dir (str): directory holding the fastq file
+    fastq_file (str): fastq file name ('.fastq' or '.fastq.gz')
+    tally (dict): counters updated in place: reads, processed, regions, missing5, missing3, overlap53
+    align_dims (tuple, optional): (start_i, end_i) reads to yield (Default: (0,0) => all of them)
+    fastq_motif5 (dataframe, optional): this fastq file's 5' motif rows, indexed as the file is read
+    fastq_motif3 (dataframe, optional): this fastq file's 3' motif rows, indexed as the file is read
+    """
+    pt = os.path.join(fastq_dir,fastq_file)
+    handle = gzip.open(pt, "rt") if fastq_file.endswith(".gz") else open(pt, "r")
+    try:
+        for i,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads & isolate region between motifs
+
+            # Get # of reads in fastq file; skip reads that are not in the alignment range
+            tally['reads'] = i+1
+            if (align_dims[0]!=0)&(align_dims[0]>i):
+                continue
+            elif (align_dims[1]!=0)&(align_dims[1]<=i):
+                continue
+
+            tally['processed'] += 1
+
+            # Extract regions (between motifs) from reads
+            if fastq_motif5 is None and fastq_motif3 is None: # No motifs provided
+                # Use entire read as region
+                tally['regions'] += 1
+                yield str(record.seq), record.letter_annotations["phred_quality"]
+
+            elif fastq_motif5 is not None and fastq_motif3 is None: # df_motif5 is provided
+                start_i = fastq_motif5.iloc[i]["end_i"] # Obtain motif5 boundary that define region
+
+                if start_i!=-1: # motif5 is present
+                    tally['regions'] += 1
+                    yield str(record.seq[start_i:]), record.letter_annotations["phred_quality"][start_i:]
+
+                else: # 5' motif is missing
+                    tally['missing5'] += 1
+                    yield None, None
+
+            elif fastq_motif5 is None and fastq_motif3 is not None: # df_motif3 is provided
+                end_i = fastq_motif3.iloc[i]["start_i"] # Obtain motif3 boundary that define region
+
+                if end_i!=-1: # motif3 is present
+                    tally['regions'] += 1
+                    yield str(record.seq[:end_i]), record.letter_annotations["phred_quality"][:end_i]
+
+                else: # 3' motif is missing
+                    tally['missing3'] += 1
+                    yield None, None
+
+            else: # Both motifs are provided
+                # Obtain motif boundaries that define region
+                start_i = fastq_motif5.iloc[i]["end_i"]
+                end_i = fastq_motif3.iloc[i]["start_i"]
+
+                if (start_i!=-1) & (end_i!=-1): # Both motifs are present
+                    if start_i<end_i: # Motifs do not overlap
+                        tally['regions'] += 1
+                        yield str(record.seq[start_i:end_i]), record.letter_annotations["phred_quality"][start_i:end_i]
+
+                    else: # Motifs overlap
+                        tally['overlap53'] += 1
+                        yield None, None
+
+                elif (start_i==-1) & (end_i==-1): # Both motifs are missing
+                    tally['missing5'] += 1
+                    tally['missing3'] += 1
+                    yield None, None
+
+                elif start_i==-1: # 5' motif is missing
+                    tally['missing5'] += 1
+                    yield None, None
+
+                else: # 3' motif is missing
+                    tally['missing3'] += 1
+                    yield None, None
+    finally:
+        handle.close()
+
+def _join_signature_parts(out_dir: str, fastq_name: str) -> pd.DataFrame:
+    """
+    _join_signature_parts(): the whole per-read table of a fastq file, from the blocks on disk
+
+    Each block was written as it was aligned, so this is where the one file everything downstream
+    reads gets put back together: in read order, & read with literal_eval so the per-event Phred
+    columns come back as the lists they were written from.
+
+    Parameters:
+    out_dir (str): count_signatures() output directory
+    fastq_name (str): fastq name (no suffix)
+    """
+    parts = signature_parts(out_dir=out_dir, fastq_name=fastq_name)
+    if len(parts)==0:
+        return pd.DataFrame()
+    frames = [io.get(pt=pt, literal_eval=True) for pt in parts]
+    return pd.concat(frames, ignore_index=True) if len(frames)>1 else frames[0]
+
+def _position_profile_from(df_fastq: pd.DataFrame, ref_seq: str, upto: int, align_dims: tuple,
+                           position_reads: int, position_hits) -> tuple:
+    """
+    _position_profile_from(): add the per-position difference rate of reads this run did not align
+
+    The profile is counted as each read is aligned, so a resumed run is missing the reads an earlier
+    one did. Their Signatures are in the blocks that were read back, written as text, so they are
+    parsed & counted here instead.
+
+    Parameters:
+    df_fastq (dataframe): the whole per-read table
+    ref_seq (str): reference sequence
+    upto (int): how many reads at the start of the table this run did not align
+    align_dims (tuple): (start_i, end_i) the run is aligning
+    position_reads (int): reads counted so far
+    position_hits: per-position counts so far
+    """
+    for signature in df_fastq['Signature'].head(upto):
+        if signature is None or (not isinstance(signature,(str,Signature)) and pd.isna(signature)):
+            continue
+        if isinstance(signature,str):
+            signature = parse_signature_literal(signature)
+        position_reads += 1
+        for snv in signature.snvs:
+            if 0 <= snv.pos < len(position_hits):
+                position_hits[snv.pos] += 1
+    return position_reads, position_hits
 
 def _signature_stats_reads(out_dir: str, fastq_name: str) -> tuple:
     """
@@ -2265,75 +2436,6 @@ def _signature_stats_reads(out_dir: str, fastq_name: str) -> tuple:
     print(f"Warning: did not find read totals for {fastq_name} in {dir}; its 'reads_total' & "
           f"'reads_processed' are empty. Its counts, fractions & percents are unaffected.")
     return None, None
-
-def _restore_signature_lists(df_part: pd.DataFrame, align_dims: tuple, id_col: str, edit_col: str,
-                             extra_phred: list, save_alignments: bool, alignment_ls: list,
-                             signature_ls: list, snv_quals_ls: list, indel_quals_ls: list,
-                             id_ls: list, edit_ls: list, exact_ls: list,
-                             read_phred_ls: tuple, signature_phred_ls: tuple,
-                             extra_id_ls: dict, extra_edit_ls: dict, extra_exact_ls: dict):
-    """
-    _restore_signature_lists(): refill count_signatures()'s per-read lists from a checkpoint, in place
-
-    Everything a read contributes to the finished file & to the counts is in the checkpoint, so the
-    reads it holds never have to be aligned again. The Signature column was written as text, so it
-    is parsed back into Signature objects; the per-event Phred columns were written as lists & come
-    back from io.get(literal_eval=True) as lists.
-
-    An Alignment column cannot be parsed back into an alignment object. It is only ever written out
-    as text anyway, so the text is carried through & the finished file reads the same as an
-    uninterrupted run's.
-
-    Parameters:
-    df_part (dataframe): the checkpoint, read with literal_eval=True
-    align_dims (tuple): (start_i, end_i) the run is aligning
-    """
-    expected = np.arange(align_dims[0], align_dims[0]+len(df_part))
-    if not np.array_equal(np.asarray(df_part['Read_i']), expected):
-        raise ValueError(f"Checkpoint Read_i is not {align_dims[0]}..{align_dims[0]+len(df_part)-1}; "
-                         f"it was written for a different align_dims & cannot be resumed from.")
-
-    if save_alignments==True:
-        alignment_ls.extend(df_part['Alignment'].tolist())
-    signature_ls.extend([None if signature is None or (isinstance(signature,float) and pd.isna(signature))
-                         else parse_signature_literal(signature) for signature in df_part['Signature']])
-    snv_quals_ls.extend(_restore_quals(df_part['Signature_SNV_Phred']))
-    indel_quals_ls.extend(_restore_quals(df_part['Signature_Indel_Phred']))
-    id_ls.extend(_restore_values(df_part[id_col]))
-    edit_ls.extend(_restore_values(df_part[edit_col]))
-    exact_ls.extend(_restore_values(df_part['Exact_match']))
-
-    for ls,col in zip(read_phred_ls, ['Read_Phred_min','Read_Phred_median','Read_Phred_mean','Read_Phred_max']):
-        ls.extend(_restore_values(df_part[col]))
-    for ls,col in zip(signature_phred_ls, ['Signature_Phred_min','Signature_Phred_median',
-                                           'Signature_Phred_mean','Signature_Phred_max']):
-        ls.extend(_restore_values(df_part[col]))
-
-    for q in extra_phred:
-        extra_id_ls[q].extend(_restore_values(df_part[f'{id_col}_Q{q}']))
-        extra_edit_ls[q].extend(_restore_values(df_part[f'{edit_col}_Q{q}']))
-        extra_exact_ls[q].extend(_restore_values(df_part[f'Exact_match_Q{q}']))
-
-def _restore_values(series: pd.Series) -> list:
-    """Column values as they were appended: a read with no region appended None, & every writer
-    puts that back as NaN or an empty cell."""
-    return [None if value is None or (not isinstance(value,(list,tuple)) and pd.isna(value)) else value
-            for value in series]
-
-def _restore_quals(series: pd.Series) -> list:
-    """The per-event Phred columns: a list per read, [] for a WT read & None for one with no region."""
-    out = []
-    for value in series:
-        if isinstance(value,(list,tuple)):
-            out.append(list(value))
-        elif value is None or (not isinstance(value,str) and pd.isna(value)):
-            out.append(None)
-        elif isinstance(value,str): # a csv round trip that literal_eval did not parse
-            value = value.strip()
-            out.append([] if value in ('','[]') else list(ast.literal_eval(value)))
-        else:
-            out.append(value)
-    return out
 
 def signature_convert(pt: str, signature_suf: str='.csv', out_dir: str=None, replace: bool=False,
                       show: bool=True) -> str:
@@ -2425,7 +2527,7 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                     spacer_col: str='Spacer_sequence', ngRNA_spacer_col: str=None, cut_window: int=0, match_score: float = 2, mismatch_score: float = -1, open_gap_score: float = -10, extend_gap_score: float = -0.1, 
                     align_dims: tuple=(0,0), align_ckpt: int=10000, save_alignments: bool=False, return_df: bool=False, 
                     min_phred: tuple | list | int = (0, 10, 15, 20, 25, 30), position_profile: bool=True,
-                    signature_suf: str='.parquet', resume: bool=True, fastq_suf: str='.fastq.gz',
+                    signature_suf: str='.parquet', resume: bool=True, fastq_suf: str='.fastq.gz', chunk: int=None,
                     literal_eval: bool=True, plot_suf: str=None, show: bool=False, sh: bool=False, **plot_kwargs) -> pd.DataFrame:
     ''' 
     count_signatures(): generate signatures from fastq read region alignments to WT sequence; count signatures, plot and return fastq signatures dataframe
@@ -2515,6 +2617,16 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     extend_gap_score (float, optional): extend gap score for pairwise alignment (Default: -0.1)
     align_dims (tuple, optional): (start_i, end_i) alignments per fastq file to save compute (Default: None)
     align_ckpt (int, optional): save checkpoints for alignments (Default: 10000)
+    chunk (int, optional): reads to hold in memory at a time (Default: None => align_ckpt)
+
+    Note: the fastq file is read, aligned & written a block of 'chunk' reads at a time, so the reads
+          this holds are a function of the block size & not of how deeply the sample was sequenced.
+          It used to read the whole file into 2 lists before aligning anything -- ~1.9 KB a read for
+          a 200 bp region, the quality list being almost all of it, so ~1.8 GB of a 1M read fastq
+          before a single alignment & before any of the per-read output. Each block goes to
+          '{out_dir}/Signature/.part/{fastq_name}.{block}{signature_suf}' & they are joined into the
+          1 per-read file at the end, which also means the blocks already there say how far a killed
+          run got.
     save_alignments (bool, optional): save alignments (Default: False, save memory)
     return_df (bool, optional): return dataframe (Default: False)
     literal_eval (bool, optional): convert string representations (Default: True)
@@ -2613,6 +2725,12 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
     # Check if align_ckpt is a positive integer
     if not isinstance(align_ckpt, int) or align_ckpt <= 0:
         raise ValueError(f"align_ckpt={align_ckpt} needs to be a positive integer")
+
+    # Check if chunk is a positive integer; align_ckpt is the block boundary unless told otherwise
+    if chunk is None:
+        chunk = align_ckpt
+    if not isinstance(chunk, int) or chunk <= 0:
+        raise ValueError(f"chunk={chunk} needs to be a positive integer")
     
     # Memory & stats reporting
     memories = []
@@ -2670,13 +2788,8 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
 
     for fastq_file, recount_pt in work: # Iterate through fastq files & the Signature files of earlier runs
         
-        regions = 0 # Keep track of # of reads with(out) regions
-        missing5 = 0
-        missing3 = 0
-        overlap53 = 0
-        reads = 0
-        seqs = [] # Store region sequences from reads with motifs
-        quals = [] # Store region qualities from reads with motifs
+        # Counted by _iter_fastq_regions() as it reads, because nothing holds the whole file now
+        tally = {'reads': 0, 'processed': 0, 'regions': 0, 'missing5': 0, 'missing3': 0, 'overlap53': 0}
         
         if fastq_file.endswith(".fastq.gz"): # Compressed fastq
             fastq_name = fastq_file[:-len(".fastq.gz")] # Get fastq name
@@ -2701,184 +2814,21 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
         if recount_pt is not None: # Aligned by an earlier run; counted here without aligning again
             print(f"Counting {fastq_file} from {os.path.basename(recount_pt)} (aligned by an earlier run)...")
             reads, reads_processed = _signature_stats_reads(out_dir=out_dir, fastq_name=fastq_name)
+            regions_iter = iter(()) # nothing to align: its per-read table is already written
         
-        elif fastq_file.endswith(".fastq.gz"): # Compressed fastq
+        else: # The fastq file itself, read a region at a time rather than all at once
             print(f"Processing {fastq_file}...") # Get reads
-            with gzip.open(os.path.join(fastq_dir,fastq_file), "rt") as handle:
-                for i,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads & isolate region between motifs
-                    
-                    # Get # of reads in fastq file; skip reads that are not in the alignment range
-                    reads = i+1
-                    if (align_dims[0]!=0)&(align_dims[0]>i):
-                        continue
-                    elif (align_dims[1]!=0)&(align_dims[1]<=i):
-                        continue
-                    
-                    # Extract regions (between motifs) from reads
-                    if df_motif5 is None and df_motif3 is None: # No motifs provided
-                        # Use entire read as region
-                        regions += 1
-                        seqs.append(str(record.seq))
-                        quals.append(record.letter_annotations["phred_quality"])
-
-                    elif df_motif5 is not None and df_motif3 is None: # df_motif5 is provided
-                        start_i = fastq_motif5.iloc[i]["end_i"] # Obtain motif5 boundary that define region
-
-                        if start_i!=-1: # motif5 is present
-                            regions += 1
-                            seqs.append(str(record.seq[start_i:])) 
-                            quals.append(record.letter_annotations["phred_quality"][start_i:])
-
-                        else: # 5' motif is missing
-                            missing5 += 1 
-                            seqs.append(None)
-                            quals.append(None)
-
-                    elif df_motif5 is None and df_motif3 is not None: # df_motif3 is provided
-                        end_i = fastq_motif3.iloc[i]["start_i"] # Obtain motif3 boundary that define region
-
-                        if end_i!=-1: # motif3 is present
-                            regions += 1
-                            seqs.append(str(record.seq[:end_i])) 
-                            quals.append(record.letter_annotations["phred_quality"][:end_i])
-
-                        else: # 3' motif is missing
-                            missing3 += 1 
-                            seqs.append(None)
-                            quals.append(None)
-
-                    else: # Both motifs are provided
-                        # Obtain motif boundaries that define region
-                        start_i = fastq_motif5.iloc[i]["end_i"]
-                        end_i = fastq_motif3.iloc[i]["start_i"]
-
-                        if (start_i!=-1) & (end_i!=-1): # Both motifs are present
-                            if start_i<end_i: # Motifs do not overlap
-                                regions += 1
-                                seqs.append(str(record.seq[start_i:end_i]))
-                                quals.append(record.letter_annotations["phred_quality"][start_i:end_i])
-
-                            else: # Motifs overlap
-                                overlap53 += 1
-                                seqs.append(None)
-                                quals.append(None)
-
-                        elif (start_i==-1) & (end_i==-1): # Both motifs are missing
-                            missing5 += 1
-                            missing3 += 1
-                            seqs.append(None)
-                            quals.append(None)
-
-                        elif start_i==-1: # 5' motif is missing
-                            missing5 += 1 
-                            seqs.append(None)
-                            quals.append(None)
-
-                        else: # 3' motif is missing
-                            missing3 += 1 
-                            seqs.append(None)
-                            quals.append(None)
-
-                    # Processing status
-                    if len(seqs)%align_ckpt==0: 
-                        print(f"Processed {len(seqs)} reads")
-        
-        else: # Uncompressed fastq
-            print(f"Processing {fastq_file}...") # Get reads
-            with open(os.path.join(fastq_dir,fastq_file), "r") as handle:    
-                for i,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads & isolate region between motifs
-                    
-                    # Get # of reads in fastq file; skip reads that are not in the alignment range
-                    reads = i+1
-                    if (align_dims[0]!=0)&(align_dims[0]>i):
-                        continue
-                    elif (align_dims[1]!=0)&(align_dims[1]<=i):
-                        continue
-                    
-                    # Extract regions (between motifs) from reads
-                    if df_motif5 is None and df_motif3 is None: # No motifs provided
-                        # Use entire read as region
-                        regions += 1
-                        seqs.append(str(record.seq))
-                        quals.append(record.letter_annotations["phred_quality"])
-
-                    elif df_motif5 is not None and df_motif3 is None: # df_motif5 is provided
-                        start_i = fastq_motif5.iloc[i]["end_i"] # Obtain motif5 boundary that define region
-
-                        if start_i!=-1: # motif5 is present
-                            regions += 1
-                            seqs.append(str(record.seq[start_i:])) 
-                            quals.append(record.letter_annotations["phred_quality"][start_i:])
-                            
-                        else: # 5' motif is missing
-                            missing5 += 1 
-                            seqs.append(None)
-                            quals.append(None)
-
-                    elif df_motif5 is None and df_motif3 is not None: # df_motif3 is provided
-                        end_i = fastq_motif3.iloc[i]["start_i"] # Obtain motif3 boundary that define region
-
-                        if end_i!=-1: # motif3 is present
-                            regions += 1
-                            seqs.append(str(record.seq[:end_i])) 
-                            quals.append(record.letter_annotations["phred_quality"][:end_i])
-                            
-                        else: # 3' motif is missing
-                            missing3 += 1 
-                            seqs.append(None)
-                            quals.append(None)
-
-                    else: # Both motifs are provided
-                        # Obtain motif boundaries that define region
-                        start_i = fastq_motif5.iloc[i]["end_i"]
-                        end_i = fastq_motif3.iloc[i]["start_i"]
-
-                        if (start_i!=-1) & (end_i!=-1): # Both motifs are present
-                            if start_i<end_i: # Motifs do not overlap
-                                regions += 1
-                                seqs.append(str(record.seq[start_i:end_i]))
-                                quals.append(record.letter_annotations["phred_quality"][start_i:end_i])
-
-                            else: # Motifs overlap
-                                overlap53 += 1
-                                seqs.append(None)
-                                quals.append(None)
-
-                        elif (start_i==-1) & (end_i==-1): # Both motifs are missing
-                            missing5 += 1
-                            missing3 += 1
-                            seqs.append(None)
-                            quals.append(None)
-
-                        elif start_i==-1: # 5' motif is missing
-                            missing5 += 1 
-                            seqs.append(None)
-                            quals.append(None)
-
-                        else: # 3' motif is missing
-                            missing3 += 1 
-                            seqs.append(None)
-                            quals.append(None)
-
-                    # Processing status
-                    if len(seqs)%align_ckpt==0: 
-                        print(f"Processed {len(seqs)} reads")
-        
-        # Update memories & stats: # of reads with(out) the region
-        if recount_pt is None:
-            reads_processed = len(seqs)
-            print(f'{fastq_name}:\t{reads_processed} reads\t=>\t{regions} reads;\t{missing5} missing motif5;\t{missing3} missing motif3;\t{overlap53} motif overlaps')
-            stats.append((fastq_name,reads,reads_processed,regions,missing5,missing3,overlap53))
-            memories.append(memory_timer(task=f"{fastq_file} (region)"))
-        
-        # Append # of reads & alignment range to fastq_df_ref
+            regions_iter = _iter_fastq_regions(
+                fastq_dir=fastq_dir, fastq_file=fastq_file, tally=tally, align_dims=align_dims,
+                fastq_motif5=fastq_motif5 if df_motif5 is not None else None,
+                fastq_motif3=fastq_motif3 if df_motif3 is not None else None)
+        # Append # of reads & alignment range to fastq_df_ref. The reads are counted as they are
+        # read now, so the totals are only known once the pass is over; the columns are put here,
+        # in the order they have always been in, & filled in below once they are known.
         previous_cols = list(fastq_df_ref.columns) # remove previous columns when duplicating metadata for WT & Not WT
-        fastq_df_ref['reads_total']= [reads]*len(fastq_df_ref)
-        fastq_df_ref['reads_processed']= [reads_processed]*len(fastq_df_ref)
-        if align_dims==(0,0): 
-            fastq_df_ref['align_dims']= [(0,reads)]*len(fastq_df_ref)
-        else:
-            fastq_df_ref['align_dims']= [(align_dims[0],align_dims[1])] * len(fastq_df_ref)
+        fastq_df_ref['reads_total']= [None]*len(fastq_df_ref)
+        fastq_df_ref['reads_processed']= [None]*len(fastq_df_ref)
+        fastq_df_ref['align_dims']= [None]*len(fastq_df_ref)
 
         # Append metadata...
         fastq_df_ref['fastq_file'] = [fastq_file]*len(fastq_df_ref)
@@ -2971,11 +2921,14 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
         signature_phred_mean_ls = []
         signature_phred_max_ls = []
 
-        def _df_fastq() -> pd.DataFrame:
-            """The per-read table as it stands. 1 builder, so a checkpoint & a finished file never
-            differ in their columns -- a checkpoint that left out the per-event Phred & the per
-            threshold outcomes could not be resumed from without losing them for those reads."""
-            cols = {'Read_i': np.arange(align_dims[0], align_dims[0]+len(signature_ls))}
+        def _df_fastq(base: int=0) -> pd.DataFrame:
+            """The block of reads in the lists. 1 builder, so a part file & a finished file never
+            differ in their columns -- a part that left out the per-event Phred & the per threshold
+            outcomes could not be joined on without losing them for those reads.
+
+            'base' is the Read_i of the 1st read in the block, so each block carries where it sits
+            in the fastq file rather than counting from 0."""
+            cols = {'Read_i': np.arange(base, base+len(signature_ls))}
             if save_alignments==True:
                 cols['Alignment'] = alignment_ls
             cols.update({'Signature': signature_ls,
@@ -3003,60 +2956,67 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                 df[f'Exact_match_Q{q}'] = extra_exact_ls[q]
             return df
 
-        # Resume: the checkpoint an earlier run left for this fastq file, if it left one. Its reads
-        # are read back into the lists above so the finished file & the counts are whole, & the
-        # alignment loop picks up at the read after the last one it holds.
+        def _clear_signature_lists():
+            """Let go of the block just written. position_hits & position_reads are NOT cleared:
+            they are the whole fastq file's profile, & they are 1 array & 1 int however many reads
+            go through."""
+            if save_alignments==True:
+                del alignment_ls[:]
+            for ls in (signature_ls, snv_quals_ls, indel_quals_ls, id_ls, edit_ls, exact_ls,
+                       read_phred_min_ls, read_phred_median_ls, read_phred_mean_ls, read_phred_max_ls,
+                       signature_phred_min_ls, signature_phred_median_ls, signature_phred_mean_ls,
+                       signature_phred_max_ls):
+                del ls[:]
+            for q in extra_phred:
+                del extra_id_ls[q][:]
+                del extra_edit_ls[q][:]
+                del extra_exact_ls[q][:]
+
+        # Resume: each block of reads was written to its own part file as it was aligned, so the
+        # blocks already on disk say how far the killed run got. They stay there & are joined on
+        # at the end, which is why nothing has to be read back into the lists above.
         start_s = 0
-        part_pt = signature_part(out_dir=out_dir, fastq_name=fastq_name) if (resume and recount_pt is None) else None
-        if part_pt is not None:
-            df_part = io.get(pt=part_pt, literal_eval=True)
-            missing = [col for col in _df_fastq().columns if col not in df_part.columns]
-            if len(missing)>0: # a checkpoint from before the schema was completed, or a different min_phred
-                print(f"Warning: {fastq_name} was not resumed from {os.path.basename(part_pt)}; it is missing "
-                      f"{', '.join(missing)}. Aligning {fastq_name} from the start.")
+        parts = signature_parts(out_dir=out_dir, fastq_name=fastq_name) if (resume and recount_pt is None) else []
+        if len(parts)>0: # a block written by an older edms, or under a different min_phred, is no use
+            missing = [col for col in _df_fastq().columns if col not in io.get(pt=parts[0]).columns]
+            if len(missing)>0:
+                print(f"Warning: {fastq_name} was not resumed from its {len(parts)} block(s); they are "
+                      f"missing {', '.join(missing)}, which would be empty for their reads. "
+                      f"Aligning {fastq_name} from the start.")
                 signature_part_clear(out_dir=out_dir, fastq_name=fastq_name)
-            else:
-                start_s = len(df_part)
-                _restore_signature_lists(df_part=df_part, align_dims=align_dims, id_col=id_col, edit_col=edit_col,
-                                         extra_phred=extra_phred, save_alignments=save_alignments,
-                                         alignment_ls=alignment_ls if save_alignments==True else None,
-                                         signature_ls=signature_ls, snv_quals_ls=snv_quals_ls,
-                                         indel_quals_ls=indel_quals_ls, id_ls=id_ls, edit_ls=edit_ls,
-                                         exact_ls=exact_ls,
-                                         read_phred_ls=(read_phred_min_ls, read_phred_median_ls,
-                                                        read_phred_mean_ls, read_phred_max_ls),
-                                         signature_phred_ls=(signature_phred_min_ls, signature_phred_median_ls,
-                                                             signature_phred_mean_ls, signature_phred_max_ls),
-                                         extra_id_ls=extra_id_ls, extra_edit_ls=extra_edit_ls,
-                                         extra_exact_ls=extra_exact_ls)
-                # The per-position profile is not in the checkpoint; it is counted back off the
-                # Signatures just restored, which is where it came from in the first place.
-                for signature in signature_ls:
-                    if signature is None:
-                        continue
-                    position_reads += 1
-                    for snv in signature.snvs:
-                        if 0 <= snv.pos < len(position_hits):
-                            position_hits[snv.pos] += 1
-                print(f'Resuming {fastq_name} at read {start_s+align_dims[0]} '
-                      f'({start_s} already aligned, from {os.path.basename(part_pt)})')
+                parts = []
+        if len(parts)>0:
+            start_s = len(parts)*chunk
+            print(f'Resuming {fastq_name} at read {start_s+align_dims[0]} '
+                  f'({len(parts)} block(s) of {chunk} already aligned)')
+        chunk_i = len(parts)
 
-        for s, (read_seq, read_quals) in enumerate(zip(seqs,quals)): # Iterate though sequences
+        def _flush():
+            """Write the block in the lists to its own part file & let go of it. What this run
+            holds is then a function of 'chunk' & not of how deeply the sample was sequenced."""
+            nonlocal chunk_i
+            io.save(obj=_signature_text(_df_fastq(base=align_dims[0]+chunk_i*chunk)),
+                    file=_signature_part_pt(out_dir=out_dir, fastq_name=fastq_name,
+                                            chunk_i=chunk_i, signature_suf=signature_suf))
+            chunk_i += 1
+            _clear_signature_lists()
 
-            # Reads this fastq file was already aligned for in an earlier run; their results were
-            # read back above, so aligning them again would only cost the time this is here to save.
+        for s, (read_seq, read_quals) in enumerate(regions_iter): # Iterate through regions as they are read
+
+            # Reads an earlier run already aligned; its part files are joined on at the end, so
+            # aligning them again would only cost the time this is here to save. The fastq file
+            # still has to be read through to reach the rest: it cannot be seeked into.
             if s < start_s:
                 continue
 
             # Alignment Status
             if s==start_s: # Initial
-                print(f'{s+1} out of {len(seqs)}')
+                print(f'{s+1} reads in')
 
-            elif s%align_ckpt==0: # Save checkpoint
-                print(f'{s+1} out of {len(seqs)}')
-                io.save(obj=_signature_text(_df_fastq()),
-                        file=os.path.join(_signature_part_dir(out_dir), f'{fastq_name}{signature_suf}'))
-                memories.append(memory_timer(task=f"{fastq_name} (alignment/signature {s+1} out of {len(seqs)})"))
+            elif len(signature_ls)>=chunk: # A full block: write it out & carry on with an empty one
+                print(f'{s+1} reads in')
+                _flush()
+                memories.append(memory_timer(task=f"{fastq_name} (alignment/signature {s+1} reads in)"))
 
             # Alignment -> Signature -> Genotype ID
             if read_seq is None or len(read_seq) == 0: # Missing region
@@ -3167,10 +3127,29 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
                 extra_edit_ls[q].append(edit_q)
                 extra_exact_ls[q].append(exact_q)
 
+        # The reads are through, so the totals are known & the last part block can go out
+        if recount_pt is None:
+            if len(signature_ls)>0:
+                _flush()
+            reads_processed = tally['processed']
+            print(f"{fastq_name}:\t{reads_processed} reads\t=>\t{tally['regions']} reads;\t"
+                  f"{tally['missing5']} missing motif5;\t{tally['missing3']} missing motif3;\t"
+                  f"{tally['overlap53']} motif overlaps")
+            stats.append((fastq_name,tally['reads'],reads_processed,tally['regions'],
+                          tally['missing5'],tally['missing3'],tally['overlap53']))
+            memories.append(memory_timer(task=f"{fastq_file} (region)"))
+
         # Create and save fastq_file dataframe w or w/o aligntments
         if recount_pt is None:
-            df_fastq = _df_fastq()
+            # Join the blocks into the 1 per-read file everything downstream already reads
+            df_fastq = _join_signature_parts(out_dir=out_dir, fastq_name=fastq_name)
             _save_signature(obj=df_fastq, out_dir=out_dir, fastq_name=fastq_name, signature_suf=signature_suf)
+            # The reads this run did not align are in the blocks it read back, so their Signatures
+            # never passed through the loop that counts the per-position profile.
+            if position_profile and start_s>0:
+                position_reads, position_hits = _position_profile_from(
+                    df_fastq=df_fastq, ref_seq=ref_seq, upto=start_s, align_dims=align_dims,
+                    position_reads=position_reads, position_hits=position_hits)
         else: # Already written by the run that aligned it; counted here, not written again
             df_fastq = io.get(pt=recount_pt, literal_eval=True)
         memories.append(memory_timer(task=f"{fastq_name} (alignment/signature)"))
@@ -3187,6 +3166,15 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
         # Add cut site outcome rows ('{edit} (ngRNA) indels' & '{edit} (ngRNA) non-indels')
         if len(cut_site_outcomes)>0:
             fastq_df_ref = pd.concat([fastq_df_ref, cut_site_df], ignore_index=True)
+
+        # Now the pass is over, the read totals are known
+        reads = tally['reads'] if recount_pt is None else reads
+        fastq_df_ref['reads_total'] = [reads]*len(fastq_df_ref)
+        fastq_df_ref['reads_processed'] = [reads_processed]*len(fastq_df_ref)
+        if align_dims==(0,0):
+            fastq_df_ref['align_dims'] = [(0,reads)]*len(fastq_df_ref)
+        else:
+            fastq_df_ref['align_dims'] = [(align_dims[0],align_dims[1])]*len(fastq_df_ref)
 
         # Remove None
         df_fastq.dropna(subset=[signature_col], inplace=True, ignore_index=True)
