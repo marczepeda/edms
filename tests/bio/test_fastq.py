@@ -53,6 +53,7 @@ from Bio.SeqRecord import SeqRecord
 
 from edms.bio import fastq
 from edms.gen import io
+from edms.gen import tidy as t
 from edms.bio.signature import signature_from_alignment
 
 
@@ -2946,3 +2947,26 @@ def test_plot_paired_counts_what_it_plots(tmp_path):
     assert int(dist["count"].sum()) == 4, "only the reads that aligned on both sides"
     # a read that is not desired & not a chimera is pooled, not named
     assert set(dist["ID"]) == {"a", "chimera", "not chimera"}, sorted(set(dist["ID"]))
+
+
+def test_meta_and_region_files_are_paired_in_the_same_order(tmp_path, monkeypatch):
+    """alignment_files() sorts naturally; plain sorted() does not. With names like
+    MUZ228_201 & MUZ228_1201 the 2 orders disagree, so each meta file would be paired with
+    another sample's region tables."""
+    names = ["MUZ228_201_S1_L001_R", "MUZ228_1201_S55_L001_R"]
+    assert sorted(names) != sorted(names, key=t.natural_key), "these names must sort 2 ways"
+    meta_dir, r1_out, r2_out = _pr_build(tmp_path, [CR_R1, CR_R2], [CR_R1, CR_R2])
+    # rename the single built sample into the 2 names above, in both regions & the meta dir
+    for d in (meta_dir, r1_out, r2_out):
+        src = [f for f in Path(d).iterdir()
+               if any(f.name.endswith(suf) for suf in fastq.ALIGN_SUFS)][0]
+        suf = next(suf for suf in fastq.ALIGN_SUFS if src.name.endswith(suf))
+        for name in names:
+            shutil.copy(src, Path(d) / f"{name}{suf}")
+        src.unlink()
+    monkeypatch.setattr(fastq, "plot_paired", lambda *a, **k: None)
+    fastq.paired_regions(meta_dir=str(meta_dir), region1_dir=str(r1_out), region2_dir=str(r2_out),
+                         out_dir=str(tmp_path / "paired"), plot_suf=None, show=False,
+                         paired_suf=".csv")
+    made = sorted(f.stem for f in (tmp_path / "paired").glob("*.csv"))
+    assert made == sorted(names), made
