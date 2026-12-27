@@ -1364,8 +1364,9 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     if not isinstance(align_ckpt, int) or align_ckpt <= 0:
         raise ValueError(f"align_ckpt={align_ckpt} needs to be a positive integer")
     
-    # Memory & stats reporting. A resumed run never sees the samples it skipped, so their rows
-    # come back from the part directory rather than from this pass.
+    # Memory & stats reporting. Each sample writes its stats row to the part directory as it
+    # finishes & the stats file is written from there, so a run that skipped samples an earlier
+    # one did still reports every sample.
     memories = []
     _align_start(out_dir=out_dir, resume=resume)
 
@@ -1486,8 +1487,9 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
             raise Exception(f'Missing fastq column: {fastq_col}')
     df_ref[align_col] = df_ref[align_col].str.upper() 
     
-    # Memory & stats reporting. A resumed run never sees the samples it skipped, so their rows
-    # come back from the part directory rather than from this pass.
+    # Memory & stats reporting. Each sample writes its stats row to the part directory as it
+    # finishes & the stats file is written from there, so a run that skipped samples an earlier
+    # one did still reports every sample.
     memories = []
     _align_start(out_dir=out_dir, resume=resume)
 
