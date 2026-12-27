@@ -2234,10 +2234,12 @@ def test_a_read_the_alignment_could_not_cover_records_those_positions(tmp_path):
     by_align = {a: (n, pos, per) for a, n, pos, per in
                 zip(df['Align'], df['mismatch_num'], df['mismatch_pos'], df['mismatch_num_per_alignment'])}
     num_a, pos_a, per_a = by_align[CR_R1]
-    assert pos_a == [1, 2, 3], f"the uncovered positions changed: {pos_a}"
-    assert num_a == 3
+    # a count per position, not 1 entry per read that missed it: the same histogram, bounded by
+    # the length of the reference rather than by how many reads went through
+    assert pos_a == {1: 1, 2: 1, 3: 1}, f"the uncovered positions changed: {pos_a}"
+    assert num_a == 3                              # the total is still a total
     assert per_a == 1.0                            # 3 positions over 3 alignments
-    assert by_align[CR_R2] == (0, [], 0.0)
+    assert by_align[CR_R2] == (0, {}, 0.0)
     profile = df.set_index('Align').loc[CR_R1, 'mismatch_pos_per_alignment']
     assert set(profile) == set(range(1, len(CR_R1) + 1)), "the profile should span the reference"
     assert profile[1] == profile[2] == profile[3] == 1 / 3
@@ -2301,15 +2303,74 @@ def test_a_gzipped_fastq_gives_the_same_table_as_a_plain_one(tmp_path):
     assert gz.equals(plain)
 
 
-def test_a_read_missing_only_its_5_motif_is_counted_against_motif3(tmp_path):
-    """BUG, pinned as it stands: the branch that should catch a missing 5' motif tests start_i==0
-    rather than start_i==-1, so by the time 1 motif is missing & the other is not, a missing 5'
-    motif always falls through to the 3' count."""
+def test_a_read_missing_only_its_5_motif_is_counted_against_motif5(tmp_path):
+    """The branch that catches a missing 5' motif used to test start_i==0 where every other branch
+    tests -1, so once exactly 1 motif was missing a missing 5' motif fell through to the 3' count.
+    Reading through the shared iterator, which tests -1, counts it where it belongs."""
     reads = [CR_R1, CR_R2, CR_R1]
     m5, m3 = _cr_motifs(reads)
     m5.loc[1, 'end_i'] = -1                       # read 1 loses its 5' motif, & only that
     df, out_dir = _cr_region(tmp_path, reads, df_motif5=m5, df_motif3=m3)
     stats = _cr_stats(out_dir, '.count_region')
     assert list(stats['reads_w_region']) == [2]
-    assert list(stats['reads_wo_motif5']) == [0], "pinning the miscount, not endorsing it"
-    assert list(stats['reads_wo_motif3']) == [1]
+    assert list(stats['reads_wo_motif5']) == [1]
+    assert list(stats['reads_wo_motif3']) == [0]
+
+
+def test_the_reads_are_aligned_as_they_are_parsed(tmp_path):
+    """The file used to be parsed into a list in full before the 1st alignment ran. If parsing &
+    aligning interleave, what is held is a read rather than a sample."""
+    events = []
+    real_parse = fastq.SeqIO.parse
+
+    def watched_parse(handle, fmt):
+        for record in real_parse(handle, fmt):
+            events.append('parse')
+            yield record
+    real_align = fastq.PairwiseAligner.align
+
+    def watched_align(self, *a, **k):
+        events.append('align')
+        return real_align(self, *a, **k)
+    fastq.SeqIO.parse = watched_parse
+    fastq.PairwiseAligner.align = watched_align
+    try:
+        _cr_alignments(tmp_path, [CR_R1] * 6)
+    finally:
+        fastq.SeqIO.parse = real_parse
+        fastq.PairwiseAligner.align = real_align
+    assert 'align' in events, "nothing was aligned"
+    first_align = events.index('align')
+    assert events[:first_align].count('parse') == 1, (
+        f"the file was parsed {events[:first_align].count('parse')} reads deep before the 1st "
+        f"alignment, so it is still being read into memory first")
+    assert events.count('parse') == 6
+
+
+def test_the_uncovered_position_record_does_not_grow_with_reads(tmp_path):
+    """Every read with the same deletion misses the same reference positions. Held as a count per
+    position, that record is the size of the reference whatever the depth."""
+    deletion = CR_R1[:8] + CR_R1[12:]
+    few, _ = _cr_alignments(tmp_path / "few", [deletion] * 4)
+    many, _ = _cr_alignments(tmp_path / "many", [deletion] * 40)
+    pos_few = few.set_index('Align').loc[CR_R1, 'mismatch_pos']
+    pos_many = many.set_index('Align').loc[CR_R1, 'mismatch_pos']
+    assert set(pos_few) == set(pos_many), "the positions themselves should not depend on depth"
+    assert len(pos_many) <= len(CR_R1), "the record outgrew the reference"
+    assert sum(pos_many.values()) == 10 * sum(pos_few.values()), "the counts should scale with depth"
+    # and the profile, which is what the counts are actually read from, is unchanged by depth
+    assert (few.set_index('Align').loc[CR_R1, 'mismatch_pos_per_alignment']
+            == many.set_index('Align').loc[CR_R1, 'mismatch_pos_per_alignment'])
+
+
+def test_a_fastq_with_no_motif_rows_still_streams(tmp_path):
+    """count_alignments has no motifs at all, so it reads whole reads through the same iterator."""
+    tally = fastq._read_tally()
+    fq_dir = _cr_write(tmp_path / "fq", [CR_R1, "", CR_R2])
+    got = list(fastq._iter_fastq_regions(fastq_dir=str(fq_dir), fastq_file="s1.fastq",
+                                         tally=tally, empty_as_missing=True))
+    assert [seq for seq, _ in got] == [CR_R1, None, CR_R2]
+    assert tally['reads'] == 3
+    assert tally['processed'] == 3
+    assert tally['empty'] == 1
+    assert tally['regions'] == 2

@@ -884,7 +884,8 @@ def mismatch_alignments(align_col: str, out_dir: str, fastq_name: str,
     fastq_df_ref (dataframe): annotated reference library dataframe
     dc_alignments (dict): dictionary of alignments
     dc_aligned_reads (dict): dictionary of aligned reads
-    dc_alignments_mismatch_pos (dict): dictionary of mismatch positions
+    dc_alignments_mismatch_pos (dict): dictionary of Counters, 1 per reference, of how many times
+                                       each reference position went uncovered
     dc_alignments_mismatch_num (dict): dictionary of mismatch numbers
     return_df (bool, optional): return dataframe (Default: False)
     exact (bool): perform exact matching only
@@ -896,7 +897,8 @@ def mismatch_alignments(align_col: str, out_dir: str, fastq_name: str,
     df_alignments = pd.DataFrame(dc_alignments.items(),columns=[align_col,'alignments'])
     df_aligned_reads = pd.DataFrame(dc_aligned_reads.items(),columns=[align_col,'reads_aligned'])
     df_alignments_mismatch_num = pd.DataFrame(dc_alignments_mismatch_num.items(),columns=[align_col,'mismatch_num'])
-    df_alignments_mismatch_pos = pd.DataFrame(dc_alignments_mismatch_pos.items(),columns=[align_col,'mismatch_pos']) 
+    df_alignments_mismatch_pos = pd.DataFrame([(ref,dict(counts)) for ref,counts in dc_alignments_mismatch_pos.items()],
+                                              columns=[align_col,'mismatch_pos'])
     df_fastq = pd.merge(left=fastq_df_ref,right=df_alignments,on=align_col)
     df_fastq['alignments_fraction'] = [alignments/reads_processed for (alignments,reads_processed) in t.zip_cols(df=df_fastq,cols=['alignments','reads_processed'])]
     df_fastq['alignments_percent'] = [frac*100 for frac in df_fastq['alignments_fraction']]
@@ -915,7 +917,7 @@ def mismatch_alignments(align_col: str, out_dir: str, fastq_name: str,
                 mismatch_pos_per_alignment_ls.append({pos:0 for pos in range(1,len(ref)+1)})
             else:
                 mismatch_num_per_alignment_ls.append(mismatch_num/alignments)
-                mismatch_pos_per_alignment_ls.append({pos:mismatch_pos.count(pos)/alignments for pos in range(1,len(ref)+1)})
+                mismatch_pos_per_alignment_ls.append({pos:mismatch_pos.get(pos,0)/alignments for pos in range(1,len(ref)+1)})
         df_fastq['mismatch_num_per_alignment'] = mismatch_num_per_alignment_ls
         df_fastq['mismatch_pos_per_alignment'] = mismatch_pos_per_alignment_ls
     
@@ -925,7 +927,8 @@ def mismatch_alignments(align_col: str, out_dir: str, fastq_name: str,
     if return_df: return df_fastq
 
 def perform_alignments(align_col: str, out_dir: str, fastq_name: str, fastq_df_ref: pd.DataFrame,
-                       aligner: PairwiseAligner, seqs: list, memories: list, align_ckpt: int, exact: bool) -> pd.DataFrame:
+                       aligner: PairwiseAligner, seqs, memories: list, align_ckpt: int, exact: bool,
+                       tally: dict=None, align_dims: tuple=(0,0)) -> pd.DataFrame:
     '''
     perform_alignments(): perform alignments on fastq reads using PairwiseAligner and compute mismatches using mismatch_alignments()
 
@@ -935,10 +938,15 @@ def perform_alignments(align_col: str, out_dir: str, fastq_name: str, fastq_df_r
     fastq_name (str): name of fastq file
     fastq_df_ref (dataframe): annotated reference library dataframe
     aligner (PairwiseAligner): pairwise aligner object
-    seqs (list): list of sequences to align
+    seqs (iterable): sequences to align, 1 at a time; a generator is the point, since a list of
+                     them is the whole fastq file in memory
     memories (list): list of memory timers
     align_ckpt (int): alignment checkpoint interval
     exact (bool): perform exact matching only
+    tally (dict, optional): counters the sequence stream updates as it is read; given one, the read
+                            totals are written onto the table here, once they are known (Default:
+                            None => the caller has already written them)
+    align_dims (tuple, optional): (start_i, end_i) the run is aligning (Default: (0,0) => all)
     
     Dependencies: Bio.SeqIO, gzip, os, pandas, Bio.Seq.Seq, Bio.PairwiseAligner, count_region(), count_alignments(), perform_alignments(), io, tidy
     '''
@@ -946,17 +954,24 @@ def perform_alignments(align_col: str, out_dir: str, fastq_name: str, fastq_df_r
     dc_alignments = {ref:0 for ref in fastq_df_ref[align_col]}
     dc_aligned_reads = {ref:[] for ref in fastq_df_ref[align_col]}
     dc_alignments_mismatch_num = {ref:0 for ref in fastq_df_ref[align_col]}
-    dc_alignments_mismatch_pos = {ref:[] for ref in fastq_df_ref[align_col]}
-    
+    # A count per reference position rather than every position of every read: the list this used
+    # to be was the only thing here that grew without bound, since a read the alignment could not
+    # cover adds 1 entry per position it missed & nothing ever takes them out again. Its only use
+    # was as a histogram over the reference, which is what it now holds.
+    dc_alignments_mismatch_pos = {ref:Counter() for ref in fastq_df_ref[align_col]}
+
+    # The file is no longer read before this loop, so how many reads there are is not known yet.
     for s,seq in enumerate(seqs): # Iterate though sequences
         if s==0: # Initial alignment status
-            print(f'{s+1} out of {len(seqs)}') 
+            print(f'{s+1} reads in')
         elif s%align_ckpt==0: # Alignment status; save checkpoint
-            print(f'{s+1} out of {len(seqs)}')
+            print(f'{s+1} reads in')
+            if tally is not None: # the counts as they stand, so the checkpoint is self-consistent
+                _attach_read_totals(fastq_df_ref=fastq_df_ref, tally=tally, align_dims=align_dims)
             mismatch_alignments(align_col=align_col, out_dir=out_dir, fastq_name=fastq_name, fastq_df_ref=fastq_df_ref,
                                 dc_alignments=dc_alignments, dc_aligned_reads=dc_aligned_reads,
                                 dc_alignments_mismatch_pos=dc_alignments_mismatch_pos, dc_alignments_mismatch_num=dc_alignments_mismatch_num, exact=exact)
-            memories.append(memory_timer(task=f"{fastq_name} (align {s+1} out of {len(seqs)})"))
+            memories.append(memory_timer(task=f"{fastq_name} (align {s+1} reads in)"))
 
         if seq is None: # Missing region or empty read
             continue
@@ -1009,7 +1024,11 @@ def perform_alignments(align_col: str, out_dir: str, fastq_name: str, fastq_df_r
                 if (j==len(aligned_i)-2)&(b2!=len(ref_i)-1): mismatch_pos.extend([k+1 for k in range(b2+1,len(ref_i))])
                 mismatch_pos.extend([k+1 for k in range(b1+1,a2-1)])
         dc_alignments_mismatch_num[ref_i] = dc_alignments_mismatch_num[ref_i] + len(mismatch_pos)
-        dc_alignments_mismatch_pos[ref_i] = dc_alignments_mismatch_pos[ref_i] + mismatch_pos
+        dc_alignments_mismatch_pos[ref_i].update(mismatch_pos)
+
+    # The pass is over, so the read totals are final
+    if tally is not None:
+        _attach_read_totals(fastq_df_ref=fastq_df_ref, tally=tally, align_dims=align_dims)
 
     # Perform mismatch alignments and return fastq dataframe
     return mismatch_alignments(align_col=align_col, out_dir=out_dir, fastq_name=fastq_name, fastq_df_ref=fastq_df_ref,
@@ -1165,119 +1184,40 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     for fastq_file in os.listdir(fastq_dir): # Iterate through fastq files
         
         print(f"Processing {fastq_file}...") # Get reads
-        regions = 0 # Keep track of # of reads with(out) regions
-        missing5 = 0
-        missing3 = 0
-        overlap53 = 0
-        seqs = [] # Store region sequences from reads with motifs
         if fastq_file.endswith(".fastq.gz"): # Compressed fastq
             fastq_name = fastq_file[:-len(".fastq.gz")] # Get fastq name
-            fastq_motif5 = df_motif5[df_motif5['fastq_file']==fastq_file].reset_index(drop=True) # Isolate fastq motif5 info
-            fastq_motif3 = df_motif3[df_motif3['fastq_file']==fastq_file].reset_index(drop=True) # Isolate fastq motif3 info
-            if fastq_col is not None: fastq_df_ref = df_ref[df_ref[fastq_col]==fastq_file].reset_index(drop=True) # Isolate fastq reference library info (if needed)
-            else: fastq_df_ref = df_ref.copy()
-            with gzip.open(os.path.join(fastq_dir,fastq_file), "rt") as handle:
-                for i,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads & isolate region between motifs
-                    
-                    # Get # of reads in fastq file; skip reads that are not in the alignment range
-                    reads = i+1
-                    if (align_dims[0]!=0)&(align_dims[0]>i):
-                        continue
-                    elif (align_dims[1]!=0)&(align_dims[1]<=i):
-                        continue
-
-                    # Obtain motif boundaries that define region
-                    start_i = fastq_motif5.iloc[i]["end_i"]
-                    end_i = fastq_motif3.iloc[i]["start_i"] 
-                    if (start_i!=-1) & (end_i!=-1): # Both motifs are present
-                        if start_i<end_i: # Motifs do not overlap
-                            regions += 1
-                            seqs.append(record.seq[start_i:end_i])
-                        else: # Motifs overlap
-                            overlap53 += 1
-                            seqs.append(None)
-                    elif (start_i==-1) & (end_i==-1): # Both motifs are missing
-                        missing5 += 1
-                        missing3 += 1
-                        seqs.append(None)
-                    elif start_i==0: # 5' motif is missing
-                        missing5 += 1 
-                        seqs.append(None)
-                    else: # 3' motif is missing
-                        missing3 += 1 
-                        seqs.append(None)
-
-                    # Processing status
-                    if len(seqs)%align_ckpt==0: 
-                        print(f"Processed {len(seqs)} reads")
-        
         elif fastq_file.endswith(".fastq"): # Uncompressed fastq
             fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
-            fastq_motif5 = df_motif5[df_motif5['fastq_file']==fastq_file].reset_index(drop=True) # Isolate fastq motif5 info
-            fastq_motif3 = df_motif3[df_motif3['fastq_file']==fastq_file].reset_index(drop=True) # Isolate fastq motif3 info
-            if fastq_col is not None: fastq_df_ref = df_ref[df_ref[fastq_col]==fastq_file].reset_index(drop=True) # Isolate fastq reference library info (if needed)
-            else: fastq_df_ref = df_ref.copy()
-            with open(os.path.join(fastq_dir,fastq_file), "r") as handle:    
-                for i,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads & isolate region between motifs
-                    
-                    # Get # of reads in fastq file; skip reads that are not in the alignment range
-                    reads = i+1
-                    if (align_dims[0]!=0)&(align_dims[0]>i):
-                        continue
-                    elif (align_dims[1]!=0)&(align_dims[1]<=i):
-                        continue
-
-                    # Obtain motif boundaries that define region
-                    start_i = fastq_motif5.iloc[i]["end_i"]
-                    end_i = fastq_motif3.iloc[i]["start_i"] 
-                    if (start_i!=-1) & (end_i!=-1): # Both motifs are present
-                        if start_i<end_i: # Motifs do not overlap
-                            regions += 1
-                            seqs.append(record.seq[start_i:end_i]) 
-                        else: # Motifs overlap
-                            overlap53 += 1
-                            seqs.append(None)
-                    elif (start_i==-1) & (end_i==-1): # Both motifs are missing
-                        missing5 += 1
-                        missing3 += 1
-                        seqs.append(None)
-                    elif start_i==0: # 5' motif is missing
-                        missing5 += 1 
-                        seqs.append(None)
-                    else: # 3' motif is missing
-                        missing3 += 1 
-                        seqs.append(None)
-
-                    # Processing status
-                    if len(seqs)%align_ckpt==0: 
-                        print(f"Processed {len(seqs)} reads")
-        
         else: # Not a fastq file
             print("Not a fastq file")
             continue
-        
-        # Update memories & stats: # of reads with(out) the region
-        processed_reads = len(seqs)
-        print(f'{fastq_name}:\t{len(seqs)} reads\t=>\t{regions} reads;\t{missing5} missing motif5;\t{missing3} missing motif3;\t{overlap53} motif overlaps')
-        stats.append((fastq_name, reads, processed_reads,
-                    regions, missing5, missing3, overlap53,
-                    processed_reads/reads, regions/processed_reads,
-                    processed_reads/reads*100, regions/processed_reads*100))
-        memories.append(memory_timer(task=f"{fastq_file} (region)"))
+        fastq_motif5 = df_motif5[df_motif5['fastq_file']==fastq_file].reset_index(drop=True) # Isolate fastq motif5 info
+        fastq_motif3 = df_motif3[df_motif3['fastq_file']==fastq_file].reset_index(drop=True) # Isolate fastq motif3 info
+        if fastq_col is not None: fastq_df_ref = df_ref[df_ref[fastq_col]==fastq_file].reset_index(drop=True) # Isolate fastq reference library info (if needed)
+        else: fastq_df_ref = df_ref.copy()
 
-        # Append # of reads & alignment range to fastq_df_ref
-        fastq_df_ref['reads_total']= [reads]*len(fastq_df_ref)
-        fastq_df_ref['reads_processed']= [processed_reads]*len(fastq_df_ref)
-        if align_dims==(0,0): 
-            fastq_df_ref['align_dims']= [(0,reads)]*len(fastq_df_ref)
-        else:
-            fastq_df_ref['align_dims']= [(align_dims[0],align_dims[1])] * len(fastq_df_ref)
+        # Read & align a region at a time, rather than every region of the file before the 1st
+        # alignment: what is held is now a read, not a sample.
+        tally = _read_tally()
+        seqs = (region for region,_ in # the quality scores are count_signatures' business, not ours
+                _iter_fastq_regions(fastq_dir=fastq_dir, fastq_file=fastq_file, tally=tally, align_dims=align_dims,
+                                    fastq_motif5=fastq_motif5, fastq_motif3=fastq_motif3))
 
         # Perform alignments, compute mismatches, & append to fastq dataframe to dictionary
         df_fastq = perform_alignments(align_col=align_col, out_dir=out_dir, fastq_name=fastq_name, fastq_df_ref=fastq_df_ref,
-                                      aligner=aligner, seqs=seqs, memories=memories, align_ckpt=align_ckpt, exact=exact)
+                                      aligner=aligner, seqs=seqs, memories=memories, align_ckpt=align_ckpt, exact=exact,
+                                      tally=tally, align_dims=align_dims)
         if return_dc: fastqs[fastq_name]=df_fastq
-        memories.append(memory_timer(task=f"{fastq_name} (aligned)"))
+
+        # Now the pass is over, the read counts are known
+        reads = tally['reads']
+        processed_reads = tally['processed']
+        print(f'{fastq_name}:\t{processed_reads} reads\t=>\t{tally["regions"]} reads;\t{tally["missing5"]} missing motif5;\t{tally["missing3"]} missing motif3;\t{tally["overlap53"]} motif overlaps')
+        stats.append((fastq_name, reads, processed_reads,
+                    tally['regions'], tally['missing5'], tally['missing3'], tally['overlap53'],
+                    processed_reads/reads, tally['regions']/processed_reads,
+                    processed_reads/reads*100, tally['regions']/processed_reads*100))
+        memories.append(memory_timer(task=f"{fastq_name} (region/aligned)"))
 
         # Plot mismatch position per alignment
         if plot_suf is not None: 
@@ -1360,87 +1300,40 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     for fastq_file in os.listdir(fastq_dir): # Iterate through fastq files
         
         print(f"Processing {fastq_file}...") # Get reads
-        seqs = [] # Store alignment sequences
-        empty_reads = 0 # Keep track of # of empty reads
         if fastq_file.endswith(".fastq.gz"): # Compressed fastq
             fastq_name = fastq_file[:-len(".fastq.gz")] # Get fastq name
-            if fastq_col is not None: fastq_df_ref = df_ref[df_ref[fastq_col]==fastq_file].reset_index(drop=True) # Isolate fastq reference library info (if needed)
-            else: fastq_df_ref = df_ref.copy()
-            with gzip.open(os.path.join(fastq_dir,fastq_file), "rt") as handle:
-                for i,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads
-                    
-                    # Get # of reads in fastq file; skip reads that are not in the alignment range
-                    reads = i + 1
-                    if (align_dims[0]!=0)&(align_dims[0]>i):
-                        continue
-                    elif (align_dims[1]!=0)&(align_dims[1]<=i):
-                        continue
-                    
-                    # Append sequence
-                    if record.seq == "":
-                        seqs.append(None)
-                        empty_reads += 1
-                    else:
-                        seqs.append(record.seq)
-
-                    # Processing status
-                    if len(seqs)%align_ckpt==0: 
-                        print(f"Processed {len(seqs)} reads")
-                
         elif fastq_file.endswith(".fastq"): # Uncompressed fastq
             fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
-            if fastq_col is not None: fastq_df_ref = df_ref[df_ref[fastq_col]==fastq_file].reset_index(drop=True) # Isolate fastq reference library info (if needed)
-            else: fastq_df_ref = df_ref.copy()
-            with open(os.path.join(fastq_dir,fastq_file), "r") as handle:
-                for i,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads
-                    
-                    # Get # of reads in fastq file; skip reads that are not in the alignment range
-                    reads = i + 1
-                    if (align_dims[0]!=0)&(align_dims[0]>i):
-                        continue
-                    elif (align_dims[1]!=0)&(align_dims[1]<=i):
-                        continue
-                    
-                    # Append sequence
-                    if record.seq == "":
-                        seqs.append(None)
-                        empty_reads += 1
-                    else:
-                        seqs.append(record.seq)
-
-                    # Processing status
-                    if len(seqs)%align_ckpt==0: 
-                        print(f"Processed {len(seqs)} reads")
-        
         else: # Not a fastq file
             print("Not a fastq file")
             continue
-        
-        # Update memories & print reads stats
-        processed_reads = len(seqs)
-        nonempty_reads = processed_reads - empty_reads
-        print(f'{fastq_name}:\t{reads} reads;\t {processed_reads} processed reads;\t {nonempty_reads} nonempty reads;\t{empty_reads} empty reads')
-        memories.append(memory_timer(task=f"{fastq_file} (reads)"))
-        
-        # Append # of reads & alignment range to fastq_df_ref
-        fastq_df_ref['reads_total']= [reads]*len(fastq_df_ref)
-        fastq_df_ref['reads_processed']= [processed_reads]*len(fastq_df_ref)
-        if align_dims==(0,0): 
-            fastq_df_ref['align_dims']= [(0,reads)]*len(fastq_df_ref)
-        else:
-            fastq_df_ref['align_dims']= [(align_dims[0],align_dims[1])] * len(fastq_df_ref)
+        if fastq_col is not None: fastq_df_ref = df_ref[df_ref[fastq_col]==fastq_file].reset_index(drop=True) # Isolate fastq reference library info (if needed)
+        else: fastq_df_ref = df_ref.copy()
+
+        # Read & align a read at a time. No motifs here, so the region is the whole read -- which
+        # is why holding the file was worse here than in count_region().
+        tally = _read_tally()
+        seqs = (region for region,_ in # the quality scores are count_signatures' business, not ours
+                _iter_fastq_regions(fastq_dir=fastq_dir, fastq_file=fastq_file, tally=tally,
+                                    align_dims=align_dims, empty_as_missing=True))
 
         # Perform alignments, compute mismatches, & append to fastq dataframe to dictionary
         df_fastq = perform_alignments(align_col=align_col, out_dir=out_dir, fastq_name=fastq_name, fastq_df_ref=fastq_df_ref,
-                                      aligner=aligner, seqs=seqs, memories=memories, align_ckpt=align_ckpt, exact=exact)
+                                      aligner=aligner, seqs=seqs, memories=memories, align_ckpt=align_ckpt, exact=exact,
+                                      tally=tally, align_dims=align_dims)
         if return_dc: fastqs[fastq_name]=df_fastq
-        memories.append(memory_timer(task=f"{fastq_name} (aligned)"))
 
-        # Update memories & stats file with # of reads
+        # Now the pass is over, the read counts are known
+        reads = tally['reads']
+        processed_reads = tally['processed']
+        empty_reads = tally['empty']
+        nonempty_reads = processed_reads - empty_reads
         aligned_reads = df_fastq['alignments'].sum()
+        print(f'{fastq_name}:\t{reads} reads;\t {processed_reads} processed reads;\t {nonempty_reads} nonempty reads;\t{empty_reads} empty reads')
         print(f'{fastq_name}:\t{reads} reads;\t {processed_reads} processed reads;\t {aligned_reads} aligned reads')
-        stats.append((fastq_name, reads, 
-                    processed_reads, empty_reads, nonempty_reads, aligned_reads, 
+        memories.append(memory_timer(task=f"{fastq_name} (reads/aligned)"))
+        stats.append((fastq_name, reads,
+                    processed_reads, empty_reads, nonempty_reads, aligned_reads,
                     processed_reads/reads, empty_reads/processed_reads, nonempty_reads/processed_reads, aligned_reads/processed_reads,
                     processed_reads/reads*100, empty_reads/processed_reads*100, nonempty_reads/processed_reads*100, aligned_reads/processed_reads*100))
 
@@ -2261,8 +2154,40 @@ def signature_part_clear(out_dir: str, fastq_name: str):
            any(fn==f'{fastq_name}{suf}' or fn==f'{fastq_name}.writing{suf}' for suf in SIGNATURE_SUFS):
             os.remove(os.path.join(dir,fn))
 
+def _read_tally() -> dict:
+    """
+    _read_tally(): the counters _iter_fastq_regions() keeps for a pass over 1 fastq file
+
+    They belong to the pass & not to any 1 read, which is why the iterator updates them in place
+    rather than yielding them: a caller that streams the file cannot count the reads itself until
+    the stream is spent, & by then it has let them go.
+    """
+    return {'reads':0, 'processed':0, 'regions':0, 'missing5':0, 'missing3':0, 'overlap53':0, 'empty':0}
+
+def _attach_read_totals(fastq_df_ref: pd.DataFrame, tally: dict, align_dims: tuple):
+    """
+    _attach_read_totals(): write how many reads the pass saw onto every row of the table
+
+    The reads are counted as they stream past, so these are only final once the pass is over. A
+    checkpoint written part way through carries the counts as they stood, which is what makes its
+    fractions a picture of the run so far rather than of the file.
+
+    Parameters:
+    fastq_df_ref (dataframe): reference library table for this fastq file, changed in place
+    tally (dict): counters from _read_tally()
+    align_dims (tuple): (start_i, end_i) the run is aligning
+    """
+    reads = tally['reads']
+    fastq_df_ref['reads_total'] = [reads]*len(fastq_df_ref)
+    fastq_df_ref['reads_processed'] = [tally['processed']]*len(fastq_df_ref)
+    if align_dims==(0,0):
+        fastq_df_ref['align_dims'] = [(0,reads)]*len(fastq_df_ref)
+    else:
+        fastq_df_ref['align_dims'] = [(align_dims[0],align_dims[1])]*len(fastq_df_ref)
+
 def _iter_fastq_regions(fastq_dir: str, fastq_file: str, tally: dict, align_dims: tuple=(0,0),
-                        fastq_motif5: pd.DataFrame=None, fastq_motif3: pd.DataFrame=None):
+                        fastq_motif5: pd.DataFrame=None, fastq_motif3: pd.DataFrame=None,
+                        empty_as_missing: bool=False):
     """
     _iter_fastq_regions(): yield (region sequence, region qualities) for each read in the alignment range
 
@@ -2285,6 +2210,9 @@ def _iter_fastq_regions(fastq_dir: str, fastq_file: str, tally: dict, align_dims
     align_dims (tuple, optional): (start_i, end_i) reads to yield (Default: (0,0) => all of them)
     fastq_motif5 (dataframe, optional): this fastq file's 5' motif rows, indexed as the file is read
     fastq_motif3 (dataframe, optional): this fastq file's 3' motif rows, indexed as the file is read
+    empty_as_missing (bool, optional): with no motifs, an empty read yields (None, None) & counts
+                                       towards tally['empty'] rather than being a region of no
+                                       length (Default: False)
     """
     pt = os.path.join(fastq_dir,fastq_file)
     handle = gzip.open(pt, "rt") if fastq_file.endswith(".gz") else open(pt, "r")
@@ -2303,8 +2231,13 @@ def _iter_fastq_regions(fastq_dir: str, fastq_file: str, tally: dict, align_dims
             # Extract regions (between motifs) from reads
             if fastq_motif5 is None and fastq_motif3 is None: # No motifs provided
                 # Use entire read as region
-                tally['regions'] += 1
-                yield str(record.seq), record.letter_annotations["phred_quality"]
+                region = str(record.seq)
+                if empty_as_missing and region=="": # A read with no sequence to align
+                    tally['empty'] += 1
+                    yield None, None
+                else:
+                    tally['regions'] += 1
+                    yield region, record.letter_annotations["phred_quality"]
 
             elif fastq_motif5 is not None and fastq_motif3 is None: # df_motif5 is provided
                 start_i = fastq_motif5.iloc[i]["end_i"] # Obtain motif5 boundary that define region
