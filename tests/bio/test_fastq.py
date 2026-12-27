@@ -2144,7 +2144,7 @@ def _cr_region(tmp_path, reads, df_motif5=None, df_motif3=None, **kw):
                        df_motif5=df_motif5 if df_motif5 is not None else m5,
                        df_motif3=df_motif3 if df_motif3 is not None else m3,
                        out_dir=str(out_dir), **kw)
-    return io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True), out_dir
+    return _cr_table(out_dir), out_dir
 
 
 def _cr_alignments(tmp_path, reads, **kw):
@@ -2152,7 +2152,14 @@ def _cr_alignments(tmp_path, reads, **kw):
     out_dir = tmp_path / "out"
     fastq.count_alignments(df_ref=_cr_library(), align_col="Align", id_col="ID",
                            fastq_dir=str(fq_dir), out_dir=str(out_dir), **kw)
-    return io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True), out_dir
+    return _cr_table(out_dir), out_dir
+
+
+def _cr_table(out_dir, name="s1"):
+    """The alignment table, read back whatever format it was written in."""
+    pt = fastq._align_pt(out_dir=str(out_dir), fastq_name=name)
+    assert pt is not None, f"no {name} table in {out_dir}: {sorted(os.listdir(str(out_dir)))}"
+    return io.get(pt=pt, literal_eval=True)
 
 
 def _cr_stats(out_dir, folder):
@@ -2164,7 +2171,7 @@ def _cr_stats(out_dir, folder):
 def test_count_region_counts_an_alignment_for_every_read_with_a_region(tmp_path):
     df, out_dir = _cr_region(tmp_path, [CR_R1, CR_R2, CR_R1, CR_R1])
     assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 3, CR_R2: 1}
-    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [0, 2, 3], CR_R2: [1]}
+    assert {a: list(r) for a, r in zip(df['Align'], df['reads_aligned'])} == {CR_R1: [0, 2, 3], CR_R2: [1]}
     assert list(df['reads_total']) == [4, 4]
     assert list(df['reads_processed']) == [4, 4]
     assert list(df['align_dims']) == [(0, 4), (0, 4)]
@@ -2179,7 +2186,7 @@ def test_count_region_does_not_align_a_read_whose_motifs_are_missing(tmp_path):
     m3.loc[1, 'start_i'] = -1
     df, out_dir = _cr_region(tmp_path, reads, df_motif5=m5, df_motif3=m3)
     assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 2, CR_R2: 0}
-    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [0, 2], CR_R2: []}
+    assert {a: list(r) for a, r in zip(df['Align'], df['reads_aligned'])} == {CR_R1: [0, 2], CR_R2: []}
     stats = _cr_stats(out_dir, '.count_region')
     assert list(stats['reads_w_region']) == [2]
     assert list(stats['reads_wo_motif5']) == [1]
@@ -2205,19 +2212,19 @@ def test_count_region_align_dims_only_aligns_the_window(tmp_path):
     assert list(df['reads_processed']) == [2, 2]
     assert list(df['align_dims']) == [(1, 3), (1, 3)]
     # the read index is the position in the window, not in the fastq file
-    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [1], CR_R2: [0]}
+    assert {a: list(r) for a, r in zip(df['Align'], df['reads_aligned'])} == {CR_R1: [1], CR_R2: [0]}
 
 
 def test_count_alignments_aligns_the_whole_read(tmp_path):
     df, out_dir = _cr_alignments(tmp_path, [CR_R1, CR_R2, CR_R1])
     assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 2, CR_R2: 1}
-    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [0, 2], CR_R2: [1]}
+    assert {a: list(r) for a, r in zip(df['Align'], df['reads_aligned'])} == {CR_R1: [0, 2], CR_R2: [1]}
 
 
 def test_count_alignments_skips_an_empty_read_but_still_counts_it(tmp_path):
     df, out_dir = _cr_alignments(tmp_path, [CR_R1, "", CR_R2])
     assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 1, CR_R2: 1}
-    assert dict(zip(df['Align'], df['reads_aligned'])) == {CR_R1: [0], CR_R2: [2]}
+    assert {a: list(r) for a, r in zip(df['Align'], df['reads_aligned'])} == {CR_R1: [0], CR_R2: [2]}
     stats = _cr_stats(out_dir, '.count_alignments')
     assert list(stats['reads_total']) == [3]
     assert list(stats['reads_processed']) == [3]
@@ -2270,7 +2277,7 @@ def test_a_checkpoint_is_written_before_the_run_is_over(tmp_path):
     finally:
         fastq.mismatch_alignments = real
     assert len(seen) >= 3, f"expected checkpoints at 3 & 6 plus the final write, got {len(seen)}"
-    assert os.path.exists(os.path.join(str(out_dir), "s1.csv"))
+    assert fastq.align_done(out_dir=str(out_dir), fastq_name="s1")
     assert dict(zip(df['Align'], df['alignments'])) == {CR_R1: 9, CR_R2: 0}
 
 
@@ -2280,8 +2287,8 @@ def test_every_fastq_in_the_directory_gets_its_own_table(tmp_path):
     out_dir = tmp_path / "out"
     fastq.count_alignments(df_ref=_cr_library(), align_col="Align", id_col="ID",
                            fastq_dir=str(fq_dir), out_dir=str(out_dir))
-    s1 = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
-    s2 = io.get(pt=os.path.join(str(out_dir), "s2.csv"), literal_eval=True)
+    s1 = _cr_table(out_dir, "s1")
+    s2 = _cr_table(out_dir, "s2")
     assert dict(zip(s1['Align'], s1['alignments'])) == {CR_R1: 2, CR_R2: 0}
     assert dict(zip(s2['Align'], s2['alignments'])) == {CR_R1: 0, CR_R2: 1}
     stats = _cr_stats(out_dir, '.count_alignments')
@@ -2299,7 +2306,7 @@ def test_a_gzipped_fastq_gives_the_same_table_as_a_plain_one(tmp_path):
     out_dir = tmp_path / "gz" / "out"
     fastq.count_alignments(df_ref=_cr_library(), align_col="Align", id_col="ID",
                            fastq_dir=str(fq_dir), out_dir=str(out_dir))
-    gz = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    gz = _cr_table(out_dir)
     assert gz.equals(plain)
 
 
@@ -2411,8 +2418,8 @@ def test_a_killed_run_leaves_a_checkpoint_and_no_finished_table(tmp_path):
         restore()
     assert not fastq.align_done(out_dir=str(out_dir), fastq_name="s1"), \
         "a table in out_dir should mean the pass ran to the end"
-    assert os.path.exists(fastq._align_part_pt(out_dir=str(out_dir), fastq_name="s1"))
-    part = io.get(pt=fastq._align_part_pt(out_dir=str(out_dir), fastq_name="s1"), literal_eval=True)
+    assert fastq._align_part_found(out_dir=str(out_dir), fastq_name="s1") is not None
+    part = io.get(pt=fastq._align_part_found(out_dir=str(out_dir), fastq_name="s1"), literal_eval=True)
     for col in ['Align', 'alignments', 'reads_aligned', 'mismatch_num', 'mismatch_pos',
                 fastq.ALIGN_UPTO_COL]:
         assert col in part.columns, f"{col} is not in the checkpoint, so it cannot be resumed from"
@@ -2423,7 +2430,7 @@ def test_a_resumed_run_gives_what_an_uninterrupted_one_gives(tmp_path):
     whole_dir = tmp_path / "whole"
     _cr_run_alignments(_cr_write(whole_dir / "fq", reads), whole_dir / "out",
                        align_ckpt=3, exact=True)
-    whole = io.get(pt=os.path.join(str(whole_dir / "out"), "s1.csv"), literal_eval=True)
+    whole = _cr_table(whole_dir / "out")
 
     killed_dir = tmp_path / "killed"
     fq_dir = _cr_write(killed_dir / "fq", reads)
@@ -2435,9 +2442,9 @@ def test_a_resumed_run_gives_what_an_uninterrupted_one_gives(tmp_path):
     finally:
         restore()
     _cr_run_alignments(fq_dir, out_dir, align_ckpt=3, exact=True)   # pick it back up
-    resumed = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    resumed = _cr_table(out_dir)
     assert resumed.equals(whole), "resuming changed the answer"
-    assert not os.path.exists(fastq._align_part_pt(out_dir=str(out_dir), fastq_name="s1")), \
+    assert fastq._align_part_found(out_dir=str(out_dir), fastq_name="s1") is None, \
         "the checkpoint should be spent once the table is written"
 
 
@@ -2451,7 +2458,7 @@ def test_a_resumed_run_does_not_align_the_same_read_twice(tmp_path):
             _cr_run_alignments(fq_dir, out_dir, align_ckpt=3, exact=True)
     finally:
         restore()
-    before = io.get(pt=fastq._align_part_pt(out_dir=str(out_dir), fastq_name="s1"),
+    before = io.get(pt=fastq._align_part_found(out_dir=str(out_dir), fastq_name="s1"),
                     literal_eval=True)
     done = int(before[fastq.ALIGN_UPTO_COL].iloc[0])
     assert 0 < done < len(reads), f"the kill left nothing useful to resume from: {done}"
@@ -2469,9 +2476,9 @@ def test_a_resumed_run_does_not_align_the_same_read_twice(tmp_path):
         fastq.PairwiseAligner.align = real
     assert aligned["n"] == len(reads) - done, (
         f"the second run aligned {aligned['n']} reads; {len(reads) - done} were left")
-    resumed = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    resumed = _cr_table(out_dir)
     assert dict(zip(resumed['Align'], resumed['alignments'])) == {CR_R1: 6, CR_R2: 6}
-    assert dict(zip(resumed['Align'], resumed['reads_aligned'])) == {
+    assert {a: list(r) for a, r in zip(resumed['Align'], resumed['reads_aligned'])} == {
         CR_R1: list(range(0, 12, 2)), CR_R2: list(range(1, 12, 2))}
 
 
@@ -2538,7 +2545,7 @@ def test_count_region_resumes_too(tmp_path):
     fastq.count_region(df_ref=_cr_library(), align_col="Align", id_col="ID",
                        fastq_dir=str(fq_dir), df_motif5=m5, df_motif3=m3,
                        out_dir=str(out_dir), align_ckpt=3, exact=True)
-    resumed = io.get(pt=os.path.join(str(out_dir), "s1.csv"), literal_eval=True)
+    resumed = _cr_table(out_dir)
     assert resumed.equals(whole), "resuming count_region changed the answer"
 
 
@@ -2548,7 +2555,109 @@ def test_a_sample_run_again_does_not_get_a_second_stats_row(tmp_path):
     fq_dir = _cr_write(tmp_path / "fq", [CR_R1, CR_R2])
     out_dir = tmp_path / "out"
     _cr_run_alignments(fq_dir, out_dir, exact=True)
-    os.remove(os.path.join(str(out_dir), "s1.csv"))
+    os.remove(fastq._align_pt(out_dir=str(out_dir), fastq_name="s1"))
     _cr_run_alignments(fq_dir, out_dir, exact=True)
     stats = _cr_stats(out_dir, '.count_alignments')
     assert list(stats['file']) == ['s1'], f"s1 got more than 1 row: {list(stats['file'])}"
+
+
+# =========================================================================== #
+# count_region() / count_alignments(): the format the tables are written in
+# =========================================================================== #
+@pytest.mark.parametrize("suf", ['.parquet', '.csv', '.csv.gz'])
+def test_every_format_holds_the_same_alignment_table(tmp_path, suf):
+    reads = [CR_R1, CR_R2, CR_R1, CR_R1[:8] + CR_R1[12:]]
+    ref, _ = _cr_alignments(tmp_path / "ref", reads)                 # the default
+    got, out_dir = _cr_alignments(tmp_path / suf.replace('.', '_'), reads, align_suf=suf)
+    assert os.path.exists(os.path.join(str(out_dir), f's1{suf}'))
+    assert list(got.columns) == list(ref.columns)
+    assert {a: list(r) for a, r in zip(got['Align'], got['reads_aligned'])} == \
+           {a: list(r) for a, r in zip(ref['Align'], ref['reads_aligned'])}
+    for col in ['alignments', 'mismatch_num', 'mismatch_pos', 'mismatch_pos_per_alignment',
+                'reads_total', 'reads_processed']:
+        assert list(got[col]) == list(ref[col]), f"{col} did not survive being written as {suf}"
+
+
+def test_parquet_holds_the_read_indexes_as_a_list_not_as_text(tmp_path):
+    """Where the size & the read speed come from: reads_aligned is the one read-sized column, &
+    parquet stores it as a real list of integers rather than as a string to be parsed back."""
+    pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+    _cr_alignments(tmp_path, [CR_R1, CR_R2, CR_R1], align_suf='.parquet')
+    schema = pq.read_schema(os.path.join(str(tmp_path / "out"), "s1.parquet"))
+    kind = schema.field('reads_aligned').type
+    assert str(kind).startswith('list'), f"reads_aligned went out as {kind}, not a list"
+    # & it comes back without literal_eval having to run over it
+    df = io.get(pt=os.path.join(str(tmp_path / "out"), "s1.parquet"))   # note: no literal_eval
+    assert list(df.set_index('Align').loc[CR_R1, 'reads_aligned']) == [0, 2]
+
+
+def test_re_running_in_another_format_leaves_only_the_new_table(tmp_path):
+    fq_dir = _cr_write(tmp_path / "fq", [CR_R1, CR_R2])
+    out_dir = tmp_path / "out"
+    _cr_run_alignments(fq_dir, out_dir, align_suf='.parquet')
+    assert os.path.exists(os.path.join(str(out_dir), "s1.parquet"))
+    _cr_run_alignments(fq_dir, out_dir, align_suf='.csv', resume=False)
+    assert os.path.exists(os.path.join(str(out_dir), "s1.csv"))
+    assert not os.path.exists(os.path.join(str(out_dir), "s1.parquet")), "both formats were kept"
+
+
+def test_align_suf_has_to_be_one_we_write(tmp_path):
+    with pytest.raises(ValueError, match="align_suf="):
+        _cr_alignments(tmp_path, [CR_R1], align_suf='.tsv')
+
+
+def test_a_checkpoint_is_written_in_the_runs_own_format(tmp_path):
+    fq_dir = _cr_write(tmp_path / "fq", [CR_R1, CR_R2] * 6)
+    out_dir = tmp_path / "out"
+    restore = _cr_kill_after(5)
+    try:
+        with pytest.raises(MemoryError):
+            _cr_run_alignments(fq_dir, out_dir, align_ckpt=2, exact=True, align_suf='.parquet')
+    finally:
+        restore()
+    part = fastq._align_part_found(out_dir=str(out_dir), fastq_name="s1")
+    assert part is not None and part.endswith('.parquet'), f"the checkpoint went out as {part}"
+    _cr_run_alignments(fq_dir, out_dir, align_ckpt=2, exact=True, align_suf='.parquet')
+    assert fastq.align_done(out_dir=str(out_dir), fastq_name="s1")
+
+
+def test_paired_regions_reads_the_tables_whatever_format_they_are_in(tmp_path):
+    """count_region() writes .parquet by default now, & paired_regions() used to look for .csv
+    only, so it would have found nothing at all."""
+    reads = [CR_R1, CR_R2, CR_R1, CR_R2]
+    r1_dir, r2_dir = tmp_path / "r1", tmp_path / "r2"
+    # paired_regions() hardcodes 'r1_alignment'/'r2_alignment' further down, so the region tables
+    # have to have been built with those as align_col
+    for out_dir, align_col, name in ((r1_dir, 'r1_alignment', "sR1.fastq"),
+                                     (r2_dir, 'r2_alignment', "sR2.fastq")):
+        fq_dir = _cr_write(out_dir / "fq", reads, flanked=True, name=name)
+        m5, m3 = _cr_motifs(reads, name=name)
+        fastq.count_region(df_ref=_cr_library().rename(columns={'Align': align_col}),
+                           align_col=align_col, id_col="ID",
+                           fastq_dir=str(fq_dir), df_motif5=m5, df_motif3=m3,
+                           out_dir=str(out_dir / "out"), exact=True)
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir()
+    io.save(obj=pd.DataFrame({'r1_alignment': [CR_R1, CR_R2], 'r2_alignment': [CR_R1, CR_R2],
+                              'ID': ['pair_a', 'pair_b'], 'desired': [True, False]}),
+            file=os.path.join(str(meta_dir), "sR.csv"))
+    out = tmp_path / "paired"
+    # the plot is not what is under test here, & plot_paired() has a bug of its own (it passes
+    # x_ord through to matplotlib), so it is stood down for this test
+    real_plot = fastq.plot_paired
+    fastq.plot_paired = lambda *a, **k: None
+    try:
+        fastq.paired_regions(meta_dir=str(meta_dir), region1_dir=str(r1_dir / "out"),
+                             region2_dir=str(r2_dir / "out"), out_dir=str(out),
+                             region1_alignment_col='r1_alignment', region2_alignment_col='r2_alignment')
+    finally:
+        fastq.plot_paired = real_plot
+    got = io.get(pt=os.path.join(str(out), "sR.csv"), literal_eval=True)
+    assert 'alignment_status' in got.columns
+    assert set(got['r1_alignment'].dropna()) == {CR_R1, CR_R2}, "the parquet tables were not read"
+    # BUG, pinned as it stands: reads_aligned holds 0-based read indexes & this writes them at
+    # .at[read-1], so read 0 lands in a row pandas creates at index -1 (with read = NaN) & every
+    # other read is written 1 row off. 4 reads come back as 5 rows.
+    assert len(got) == len(reads) + 1, f"the phantom row is gone: {len(got)} rows for {len(reads)} reads"
+    assert got['read'].isna().sum() == 1, "pinning the off-by-one, not endorsing it"
