@@ -1733,12 +1733,12 @@ def test_a_checkpoint_holds_every_column_the_finished_file_does(tmp_path):
     restore = _cs_kill_after(6)
     try:
         with pytest.raises(MemoryError):
-            _cs_run(tmp_path, lib, _cs_resume_reads(), sequence=CS_REGION, align_ckpt=4, min_phred=(0, 20))
+            _cs_run(tmp_path, lib, _cs_resume_reads(), sequence=CS_REGION, chunk=4, min_phred=(0, 20))
     finally:
         restore()
-    part = fastq.signature_part(out_dir=str(tmp_path / "out"), fastq_name="s1")
-    assert part is not None, "a killed run left no checkpoint"
-    df_part = io.get(pt=part)
+    parts = fastq.signature_parts(out_dir=str(tmp_path / "out"), fastq_name="s1")
+    assert len(parts) > 0, "a killed run left no block"
+    df_part = io.get(pt=parts[0])
     for col in ['Read_i', 'Signature', 'ID', 'Edit', 'Exact_match',
                 'Signature_SNV_Phred', 'Signature_Indel_Phred', 'ID_Q20', 'Edit_Q20', 'Exact_match_Q20']:
         assert col in df_part.columns, f"{col} is not in the checkpoint, so it cannot be resumed from"
@@ -1749,7 +1749,7 @@ def test_a_checkpoint_is_not_counted_as_a_finished_file(tmp_path):
     restore = _cs_kill_after(6)
     try:
         with pytest.raises(MemoryError):
-            _cs_run(tmp_path, lib, _cs_resume_reads(), sequence=CS_REGION, align_ckpt=4)
+            _cs_run(tmp_path, lib, _cs_resume_reads(), sequence=CS_REGION, chunk=4)
     finally:
         restore()
     # The part directory sits inside Signature/, where a reader must not mistake it for a sample
@@ -1759,7 +1759,7 @@ def test_a_checkpoint_is_not_counted_as_a_finished_file(tmp_path):
 
 def test_a_resumed_run_matches_an_uninterrupted_one(tmp_path):
     reads = _cs_resume_reads()
-    kw = dict(sequence=CS_REGION, align_ckpt=4, min_phred=(0, 20), fastq_suf='.fastq')
+    kw = dict(sequence=CS_REGION, chunk=4, min_phred=(0, 20), fastq_suf='.fastq')
 
     whole = _cs_run(tmp_path / "whole", _cs_library(), reads, **kw)
 
@@ -1769,7 +1769,7 @@ def test_a_resumed_run_matches_an_uninterrupted_one(tmp_path):
             _cs_run(tmp_path / "killed", _cs_library(), reads, **kw)
     finally:
         restore()
-    assert fastq.signature_part(out_dir=str(tmp_path / "killed" / "out"), fastq_name="s1") is not None
+    assert fastq.signature_parts(out_dir=str(tmp_path / "killed" / "out"), fastq_name="s1") != []
 
     # the resubmit: the fastq file is still in fastq_dir, so count_signatures() is called again as it was
     fq_dir = tmp_path / "killed" / "fq"
@@ -1787,7 +1787,7 @@ def test_a_resumed_run_matches_an_uninterrupted_one(tmp_path):
 def test_a_resumed_run_counts_the_samples_it_did_not_align(tmp_path):
     """The killed run finished s1 & moved it to processed/, so the resubmit never sees that fastq
     file. Its reads still have to reach the counts."""
-    kw = dict(sequence=CS_REGION, align_ckpt=4, min_phred=(0, 20), fastq_suf='.fastq')
+    kw = dict(sequence=CS_REGION, chunk=4, min_phred=(0, 20), fastq_suf='.fastq')
     fq_dir = tmp_path / "fq"
     fq_dir.mkdir(parents=True)
     _cs_write_fastq(fq_dir / "s1.fastq", _cs_resume_reads(5, 4, 3))
@@ -1819,7 +1819,7 @@ def test_a_resumed_run_counts_the_samples_it_did_not_align(tmp_path):
 
 def test_resume_false_aligns_the_whole_fastq_again(tmp_path):
     reads = _cs_resume_reads()
-    kw = dict(sequence=CS_REGION, align_ckpt=4, fastq_suf='.fastq')
+    kw = dict(sequence=CS_REGION, chunk=4, fastq_suf='.fastq')
     restore = _cs_kill_after(9)
     try:
         with pytest.raises(MemoryError):
@@ -1827,7 +1827,7 @@ def test_resume_false_aligns_the_whole_fastq_again(tmp_path):
     finally:
         restore()
     out_dir = tmp_path / "out"
-    assert fastq.signature_part(out_dir=str(out_dir), fastq_name="s1") is not None
+    assert fastq.signature_parts(out_dir=str(out_dir), fastq_name="s1") != []
 
     calls = {"n": 0}
     real = fastq.signature_from_alignment
@@ -1845,28 +1845,30 @@ def test_resume_false_aligns_the_whole_fastq_again(tmp_path):
     assert calls["n"] == len(reads), "resume=False should align every read again"
 
 
-def test_a_checkpoint_from_an_older_schema_is_not_resumed_from(tmp_path, capsys):
-    """A checkpoint written before the per-threshold columns were in it cannot be resumed from
-    without losing them for those reads, so the fastq file is aligned from the start instead."""
+def test_a_block_whose_columns_do_not_match_is_not_joined_on(tmp_path):
+    """A block written before the per-threshold columns were in it cannot be joined onto the rest
+    without leaving those columns empty for its reads, so the fastq file is aligned from the start."""
     reads = _cs_resume_reads()
-    kw = dict(sequence=CS_REGION, align_ckpt=4, min_phred=(0, 20), fastq_suf='.fastq')
+    kw = dict(sequence=CS_REGION, chunk=4, min_phred=(0, 20), fastq_suf='.fastq')
     restore = _cs_kill_after(9)
     try:
         with pytest.raises(MemoryError):
             _cs_run(tmp_path, _cs_library(), reads, **kw)
     finally:
         restore()
-    part = fastq.signature_part(out_dir=str(tmp_path / "out"), fastq_name="s1")
-    df_part = io.get(pt=part)
-    io.save(obj=df_part.drop(columns=['ID_Q20', 'Edit_Q20', 'Exact_match_Q20']), file=part)
+    parts = fastq.signature_parts(out_dir=str(tmp_path / "out"), fastq_name="s1")
+    assert len(parts) == 2
+    df_part = io.get(pt=parts[0])
+    io.save(obj=df_part.drop(columns=['ID_Q20', 'Edit_Q20', 'Exact_match_Q20']), file=parts[0])
 
-    capsys.readouterr()
     fastq.count_signatures(df_ref=_cs_library(), signature_col='Signature', id_col='ID', edit_col='Edit',
                            fastq_dir=str(tmp_path / "fq"), out_dir=str(tmp_path / "out"),
                            out_file='c.csv', **kw)
-    out = capsys.readouterr().out
-    assert "was not resumed" in out and "Aligning s1 from the start" in out
-    assert len(_cs_signature(tmp_path / "out")) == len(reads)
+    done = _cs_signature(tmp_path / "out")
+    assert len(done) == len(reads)
+    for col in ['ID_Q20', 'Edit_Q20', 'Exact_match_Q20']:
+        assert col in done.columns and done[col].notna().all(), \
+            f"{col} is empty for the reads of the block that was dropped"
 
 
 def test_a_finished_signature_file_is_never_half_written(tmp_path):
@@ -1887,3 +1889,111 @@ def test_a_finished_signature_file_is_never_half_written(tmp_path):
         os.replace = real_replace
     assert seen['src_in_part'], "the finished file was not built in the part directory"
     assert seen['dst_existed_before'] is False
+
+
+# =========================================================================== #
+# count_signatures(): read, align & write a block of reads at a time
+# =========================================================================== #
+def _cs_chunk_reads(n=23):
+    """A spread of outcomes, in a count that is not a round number."""
+    reads = {}
+    for i in range(n):
+        if i % 5 == 0:
+            reads[f"r{i}"] = CS_EDITED
+        elif i % 7 == 0:
+            reads[f"r{i}"] = CS_INS
+        else:
+            reads[f"r{i}"] = CS_REGION
+    return reads
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 5, 7, 23, 24, 100])
+def test_any_block_size_gives_the_same_answer(tmp_path, chunk):
+    """The block size is a memory knob & nothing else: it must not reach the result, including
+    where it does not divide the number of reads evenly."""
+    reads = _cs_chunk_reads()
+    kw = dict(sequence=CS_REGION, min_phred=(0, 20), fastq_suf='.fastq')
+
+    whole = _cs_run(tmp_path / "whole", _cs_library(), reads, chunk=10_000, **kw)
+    blocks = _cs_run(tmp_path / f"c{chunk}", _cs_library(), reads, chunk=chunk, **kw)
+
+    assert list(blocks.columns) == list(whole.columns)
+    assert blocks.equals(whole), f"chunk={chunk} changed the per-read table"
+    for fn, df in _cs_outputs(tmp_path / "whole" / "out").items():
+        assert df.equals(_cs_outputs(tmp_path / f"c{chunk}" / "out")[fn]), f"chunk={chunk} changed {fn}"
+
+
+def test_the_blocks_are_cleared_once_they_are_joined(tmp_path):
+    _cs_run(tmp_path, _cs_library(), _cs_chunk_reads(), sequence=CS_REGION, chunk=5)
+    assert fastq.signature_parts(out_dir=str(tmp_path / "out"), fastq_name="s1") == []
+    assert _cs_sig_names(tmp_path / "out" / "Signature") == ["s1.parquet"]
+
+
+def test_a_kill_leaves_one_block_per_finished_chunk(tmp_path):
+    restore = _cs_kill_after(11)                      # 2 whole blocks of 5, then dies in the 3rd
+    try:
+        with pytest.raises(MemoryError):
+            _cs_run(tmp_path, _cs_library(), _cs_chunk_reads(), sequence=CS_REGION, chunk=5)
+    finally:
+        restore()
+    parts = fastq.signature_parts(out_dir=str(tmp_path / "out"), fastq_name="s1")
+    assert len(parts) == 2, "a block should be on disk for each chunk that finished"
+    assert [os.path.basename(pt) for pt in parts] == ["s1.000000.parquet", "s1.000001.parquet"]
+    assert sum(len(io.get(pt=pt)) for pt in parts) == 10
+    # the reads of the block that did not finish are not in any of them, so none is counted twice
+    assert io.get(pt=parts[0])['Read_i'].tolist() == [0, 1, 2, 3, 4]
+    assert io.get(pt=parts[1])['Read_i'].tolist() == [5, 6, 7, 8, 9]
+
+
+def test_a_resume_picks_up_at_the_next_block(tmp_path):
+    reads = _cs_chunk_reads()
+    kw = dict(sequence=CS_REGION, chunk=5, min_phred=(0, 20), fastq_suf='.fastq')
+    whole = _cs_run(tmp_path / "whole", _cs_library(), reads, **kw)
+
+    restore = _cs_kill_after(11)
+    try:
+        with pytest.raises(MemoryError):
+            _cs_run(tmp_path / "killed", _cs_library(), reads, **kw)
+    finally:
+        restore()
+
+    calls = {"n": 0}
+    real = fastq.signature_from_alignment
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+    fastq.signature_from_alignment = counted
+    try:
+        fastq.count_signatures(df_ref=_cs_library(), signature_col='Signature', id_col='ID',
+                               edit_col='Edit', fastq_dir=str(tmp_path / "killed" / "fq"),
+                               out_dir=str(tmp_path / "killed" / "out"), out_file='c.csv', **kw)
+    finally:
+        fastq.signature_from_alignment = real
+
+    assert calls["n"] == len(reads) - 10, "the 2 finished blocks should not have been aligned again"
+    resumed = _cs_signature(tmp_path / "killed" / "out")
+    assert resumed.equals(whole), "resuming at a block boundary changed the per-read table"
+    for fn, df in _cs_outputs(tmp_path / "whole" / "out").items():
+        assert df.equals(_cs_outputs(tmp_path / "killed" / "out")[fn]), f"{fn} differs after a resume"
+
+
+def test_a_block_with_a_gap_before_it_is_not_used(tmp_path):
+    """Blocks say which reads are already done by their number, so a missing one means the blocks
+    after it are not the start of the file & cannot be counted towards the resume point."""
+    restore = _cs_kill_after(16)                      # 3 whole blocks of 5
+    try:
+        with pytest.raises(MemoryError):
+            _cs_run(tmp_path, _cs_library(), _cs_chunk_reads(), sequence=CS_REGION, chunk=5)
+    finally:
+        restore()
+    parts = fastq.signature_parts(out_dir=str(tmp_path / "out"), fastq_name="s1")
+    assert len(parts) == 3
+    os.remove(parts[1])                               # lose the middle block
+    kept = fastq.signature_parts(out_dir=str(tmp_path / "out"), fastq_name="s1")
+    assert len(kept) == 1, "only the unbroken run of blocks from 0 may be used"
+
+
+def test_chunk_has_to_be_a_positive_integer(tmp_path):
+    with pytest.raises(ValueError, match="chunk="):
+        _cs_run(tmp_path, _cs_library(), {"wt": CS_REGION}, sequence=CS_REGION, chunk=0)
