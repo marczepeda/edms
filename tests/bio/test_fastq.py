@@ -1997,3 +1997,100 @@ def test_a_block_with_a_gap_before_it_is_not_used(tmp_path):
 def test_chunk_has_to_be_a_positive_integer(tmp_path):
     with pytest.raises(ValueError, match="chunk="):
         _cs_run(tmp_path, _cs_library(), {"wt": CS_REGION}, sequence=CS_REGION, chunk=0)
+
+
+# =========================================================================== #
+# count_signatures(): write the finished Signature file straight from the blocks
+# =========================================================================== #
+def test_the_finished_file_is_written_without_holding_the_table(tmp_path):
+    """The blocks are read, written & let go of one at a time, so no step holds the whole table."""
+    sizes = []
+    real = fastq._read_signature_columns
+
+    import pyarrow.parquet as pq
+    real_write = pq.ParquetWriter.write_table
+
+    def watched(self, table, *a, **k):
+        sizes.append(table.num_rows)
+        return real_write(self, table, *a, **k)
+    pq.ParquetWriter.write_table = watched
+    try:
+        _cs_run(tmp_path, _cs_library(), _cs_chunk_reads(23), sequence=CS_REGION, chunk=5)
+    finally:
+        pq.ParquetWriter.write_table = real_write
+    # every write is a block: the blocks going out (5,5,5,5,3), then the same again as they are
+    # streamed into the finished file. What matters is that no single write carried the lot.
+    assert max(sizes) <= 5, f"the whole table went out in one write: {sizes}"
+    assert sizes[-5:] == [5, 5, 5, 5, 3], f"the finished file should be written a block at a time, got {sizes}"
+    assert sum(sizes[-5:]) == 23
+
+
+def test_a_streamed_file_reads_back_the_same_whatever_the_block_size(tmp_path):
+    reads = _cs_chunk_reads(23)
+    kw = dict(sequence=CS_REGION, min_phred=(0, 20), fastq_suf='.fastq')
+    whole = _cs_run(tmp_path / "whole", _cs_library(), reads, chunk=10_000, **kw)
+    blocks = _cs_run(tmp_path / "blocks", _cs_library(), reads, chunk=3, **kw)
+    assert list(blocks.columns) == list(whole.columns)
+    assert blocks.dtypes.astype(str).to_dict() == whole.dtypes.astype(str).to_dict()
+    assert blocks.equals(whole)
+
+
+@pytest.mark.parametrize("suf", ['.parquet', '.csv', '.csv.gz'])
+def test_every_format_is_streamed_from_its_blocks(tmp_path, suf):
+    reads = _cs_chunk_reads(23)
+    kw = dict(sequence=CS_REGION, min_phred=(0, 20), fastq_suf='.fastq')
+    whole = _cs_run(tmp_path / "whole", _cs_library(), reads, chunk=10_000, signature_suf=suf, **kw)
+    blocks = _cs_run(tmp_path / "blocks", _cs_library(), reads, chunk=4, signature_suf=suf, **kw)
+    assert len(blocks) == len(reads)
+    assert list(blocks.columns) == list(whole.columns)
+    assert blocks.equals(whole), f"{suf} did not survive being streamed from blocks"
+    for fn, df in _cs_outputs(tmp_path / "whole" / "out").items():
+        assert df.equals(_cs_outputs(tmp_path / "blocks" / "out")[fn]), f"{suf} changed {fn}"
+
+
+def test_blocks_whose_schemas_differ_are_still_joined(tmp_path):
+    """Blocks are written on their own, so their types can differ honestly: a block of reads that
+    all had a region has an int64 Phred column where one holding a read without a region has a
+    double, and a block whose column is entirely empty is typed 'null'."""
+    pytest.importorskip("pyarrow")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # 5' motif present for the first 4 reads only, so the later block has no region at all
+    reads = {f"r{i}": CS_FLANK5 + CS_REGION for i in range(8)}
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir(parents=True)
+    _cs_write_fastq(fq_dir / "s1.fastq", reads)
+    df_motif5 = pd.DataFrame({"fastq_file": ["s1.fastq"] * 8,
+                              "end_i": [len(CS_FLANK5)] * 4 + [-1] * 4})
+    out_dir = tmp_path / "out"
+    fastq.count_signatures(df_ref=_cs_library(), signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv',
+                           sequence=CS_REGION, df_motif5=df_motif5, chunk=4, fastq_suf='.fastq')
+    done = _cs_signature(out_dir)
+    assert len(done) == 8
+    assert done['Signature'].head(4).notna().all()
+    assert done['Signature'].tail(4).isna().all(), "the reads with no region should still have rows"
+
+
+def test_counting_reads_only_the_columns_it_uses(tmp_path):
+    """The per-event Phred lists & the alignments are the most expensive columns to hold & the
+    counts never touch them, so they are not read back."""
+    seen = {}
+    real = io.read_parquet
+
+    def watched(pt, columns=None, **kwargs):
+        if 'Signature' in (columns or []):
+            seen['columns'] = columns
+        return real(pt, columns=columns, **kwargs)
+    io.read_parquet = watched
+    try:
+        _cs_run(tmp_path, _cs_library(), _cs_chunk_reads(10), sequence=CS_REGION,
+                chunk=5, min_phred=(0, 20))
+    finally:
+        io.read_parquet = real
+    assert 'columns' in seen, "the counts were not read with a column subset"
+    for col in ['Signature_SNV_Phred', 'Signature_Indel_Phred', 'Edit_Q20', 'Exact_match_Q20', 'Read_i']:
+        assert col not in seen['columns'], f"{col} is not needed for the counts but was read"
+    for col in ['Signature', 'ID', 'ID_Q20', 'Read_Phred_min', 'Signature_Phred_max']:
+        assert col in seen['columns'], f"{col} is needed for the counts but was not read"
