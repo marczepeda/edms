@@ -39,6 +39,7 @@ Covers:
 import builtins
 import gzip
 import os
+import time
 from pathlib import Path
 import warnings
 
@@ -977,6 +978,68 @@ def test_count_signatures_dir_reads_a_directory_holding_both_formats(tmp_path):
                                out_dir=str(recounted), out_file='c.csv', fastq_suf='.fastq')
     out = pd.read_csv(recounted / "c.csv")
     assert set(out["fastq_file"]) == {"s1.fastq", "s2.fastq"}    # neither file was dropped
+
+
+def test_re_running_in_the_other_format_leaves_only_the_new_one(tmp_path):
+    """The run that writes last owns the file; a stale sibling would be counted as a 2nd sample."""
+    lib = _cs_library()
+    reads = {"wt": CS_REGION, "edit": CS_REGION[:22] + "C" + CS_REGION[23:]}
+    _cs_run(tmp_path, lib, reads, sequence=CS_REGION)                       # .parquet
+    assert [os.path.basename(pt) for pt in fastq.signature_files(_cs_sig_dir(tmp_path))] == ["s1.parquet"]
+
+    _cs_run(tmp_path, lib, reads, sequence=CS_REGION, signature_suf='.csv')  # same out_dir, -hr
+    assert sorted(os.listdir(_cs_sig_dir(tmp_path))) == ["s1.csv"]           # not both
+
+
+def test_a_re_run_counts_the_sample_once(tmp_path):
+    """The bug this guards: two formats of one name made count_signatures_dir() double it."""
+    lib = _cs_library()
+    reads = {"wt": CS_REGION, "edit": CS_REGION[:22] + "C" + CS_REGION[23:]}
+    _cs_run(tmp_path, lib, reads, sequence=CS_REGION)
+    _cs_run(tmp_path, lib, reads, sequence=CS_REGION, signature_suf='.csv')
+
+    out = tmp_path / "recounted"
+    fastq.count_signatures_dir(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                               signature_dir=_cs_sig_dir(tmp_path), out_dir=str(out),
+                               out_file='c.csv', fastq_suf='.fastq')
+    counted = pd.read_csv(out / "c.csv")
+    assert counted["count"].sum() == len(reads)                              # 2 reads, not 4
+    assert len(counted[counted["ID"] == "WT"]) == 1                          # 1 row per outcome
+
+
+def test_signature_files_keeps_the_newest_when_a_directory_holds_both(tmp_path, capsys):
+    """Directories written before the fix, and signature_convert(replace=False), still have both."""
+    lib = _cs_library()
+    _cs_run(tmp_path, lib, {"wt": CS_REGION}, sequence=CS_REGION)
+    sig_dir = _cs_sig_dir(tmp_path)
+    parquet = fastq.signature_files(sig_dir)[0]
+    time.sleep(0.01)
+    csv = fastq.signature_convert(pt=parquet, signature_suf='.csv', show=False)  # keeps both
+    assert sorted(os.listdir(sig_dir)) == ["s1.csv", "s1.parquet"]
+
+    got = fastq.signature_files(sig_dir)
+    assert got == [csv]                                                      # the newer one
+    warning = capsys.readouterr().out
+    assert "s1 is in 2 formats" in warning and "s1.parquet" in warning
+
+
+def test_mixed_formats_across_different_samples_are_all_read(tmp_path):
+    """One format per name is the rule; the directory as a whole may still be mixed."""
+    lib = _cs_library()
+    fq_dir = tmp_path / "fq"
+    fq_dir.mkdir()
+    for name in ("s1.fastq", "s2.fastq"):
+        _cs_write_fastq(fq_dir / name, {"wt": CS_REGION})
+    out_dir = tmp_path / "out"
+    fastq.count_signatures(df_ref=lib, signature_col='Signature', id_col='ID', edit_col='Edit',
+                           fastq_dir=str(fq_dir), out_dir=str(out_dir), out_file='c.csv',
+                           sequence=CS_REGION)
+    one = [pt for pt in fastq.signature_files(str(out_dir / "Signature"))
+           if fastq.signature_name(pt) == "s1"][0]
+    fastq.signature_convert(pt=one, signature_suf='.csv', replace=True, show=False)
+
+    got = sorted(os.path.basename(pt) for pt in fastq.signature_files(str(out_dir / "Signature")))
+    assert got == ["s1.csv", "s2.parquet"]                                   # both kept
 
 
 def test_aggregate_and_per_edit_outputs_stay_csv(tmp_path):
