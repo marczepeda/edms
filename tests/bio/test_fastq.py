@@ -2653,11 +2653,109 @@ def test_paired_regions_reads_the_tables_whatever_format_they_are_in(tmp_path):
                              region1_alignment_col='r1_alignment', region2_alignment_col='r2_alignment')
     finally:
         fastq.plot_paired = real_plot
-    got = io.get(pt=os.path.join(str(out), "sR.csv"), literal_eval=True)
+    got = io.get(pt=fastq._align_pt(out_dir=str(out), fastq_name="sR"), literal_eval=True)
     assert 'alignment_status' in got.columns
     assert set(got['r1_alignment'].dropna()) == {CR_R1, CR_R2}, "the parquet tables were not read"
-    # BUG, pinned as it stands: reads_aligned holds 0-based read indexes & this writes them at
-    # .at[read-1], so read 0 lands in a row pandas creates at index -1 (with read = NaN) & every
-    # other read is written 1 row off. 4 reads come back as 5 rows.
-    assert len(got) == len(reads) + 1, f"the phantom row is gone: {len(got)} rows for {len(reads)} reads"
-    assert got['read'].isna().sum() == 1, "pinning the off-by-one, not endorsing it"
+    assert len(got) == len(reads), f"{len(got)} rows for {len(reads)} reads"
+    assert got['read'].notna().all(), "a read index landed outside the table"
+    # each read's own alignment, on its own row
+    assert list(got['r1_alignment']) == reads
+    assert list(got['r2_alignment']) == reads
+    assert list(got['alignment_status']) == ['region 1 & 2'] * len(reads)
+
+
+# =========================================================================== #
+# paired_regions()
+# =========================================================================== #
+def _pr_build(tmp_path, r1_reads, r2_reads, meta=None):
+    """Run count_region() over each side, then hand the two output directories to
+    paired_regions(). Returns (paired table, out_dir, meta_dir, r1_out, r2_out)."""
+    dirs = {}
+    for side, reads, align_col, name in (('r1', r1_reads, 'r1_alignment', 'sR1.fastq'),
+                                         ('r2', r2_reads, 'r2_alignment', 'sR2.fastq')):
+        side_dir = tmp_path / side
+        fq_dir = _cr_write(side_dir / "fq", reads, flanked=True, name=name)
+        m5, m3 = _cr_motifs(reads, name=name)
+        fastq.count_region(df_ref=_cr_library().rename(columns={'Align': align_col}),
+                           align_col=align_col, id_col="ID", fastq_dir=str(fq_dir),
+                           df_motif5=m5, df_motif3=m3, out_dir=str(side_dir / "out"), exact=True)
+        dirs[side] = side_dir / "out"
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir(exist_ok=True)
+    if meta is None:
+        meta = pd.DataFrame({'r1_alignment': [CR_R1, CR_R2], 'r2_alignment': [CR_R1, CR_R2],
+                             'ID': ['pair_a', 'pair_b'], 'desired': [True, False]})
+    io.save(obj=meta, file=os.path.join(str(meta_dir), "sR.csv"))
+    return meta_dir, dirs['r1'], dirs['r2']
+
+
+def _pr_run(tmp_path, meta_dir, r1_out, r2_out, **kw):
+    out = tmp_path / "paired"
+    fastq.paired_regions(meta_dir=str(meta_dir), region1_dir=str(r1_out), region2_dir=str(r2_out),
+                         out_dir=str(out), region1_alignment_col='r1_alignment',
+                         region2_alignment_col='r2_alignment', plot_suf=None, **kw)
+    return io.get(pt=fastq._align_pt(out_dir=str(out), fastq_name="sR"), literal_eval=True), out
+
+
+def test_a_read_that_aligned_on_one_side_only_is_marked_as_such(tmp_path):
+    off = "GGGGGGGGGGGGGGGGGGGG"                       # matches no reference, so it does not align
+    meta_dir, r1_out, r2_out = _pr_build(tmp_path, [CR_R1, CR_R2, off, off],
+                                                   [CR_R1, off, CR_R2, off])
+    got, _ = _pr_run(tmp_path, meta_dir, r1_out, r2_out)
+    assert list(got['alignment_status']) == ['region 1 & 2', 'region 1', 'region 2', 'neither']
+    assert list(got['read']) == [1, 2, 3, 4]
+
+
+def test_paired_regions_skips_a_sample_it_already_wrote(tmp_path):
+    meta_dir, r1_out, r2_out = _pr_build(tmp_path, [CR_R1, CR_R2], [CR_R1, CR_R2])
+    first, out = _pr_run(tmp_path, meta_dir, r1_out, r2_out)
+    marker = os.path.getmtime(fastq._align_pt(out_dir=str(out), fastq_name="sR"))
+    time.sleep(0.01)
+    again, _ = _pr_run(tmp_path, meta_dir, r1_out, r2_out)
+    assert os.path.getmtime(fastq._align_pt(out_dir=str(out), fastq_name="sR")) == marker, \
+        "the sample was paired again"
+    assert again.equals(first)
+
+
+def test_resume_off_pairs_the_sample_again(tmp_path):
+    meta_dir, r1_out, r2_out = _pr_build(tmp_path, [CR_R1, CR_R2], [CR_R1, CR_R2])
+    first, out = _pr_run(tmp_path, meta_dir, r1_out, r2_out)
+    marker = os.path.getmtime(fastq._align_pt(out_dir=str(out), fastq_name="sR"))
+    time.sleep(0.01)
+    again, _ = _pr_run(tmp_path, meta_dir, r1_out, r2_out, resume=False)
+    assert os.path.getmtime(fastq._align_pt(out_dir=str(out), fastq_name="sR")) > marker
+    assert again.equals(first)
+
+
+@pytest.mark.parametrize("suf", ['.parquet', '.csv', '.csv.gz'])
+def test_every_format_holds_the_same_paired_table(tmp_path, suf):
+    meta_dir, r1_out, r2_out = _pr_build(tmp_path, [CR_R1, CR_R2], [CR_R1, CR_R2])
+    got, out = _pr_run(tmp_path, meta_dir, r1_out, r2_out, paired_suf=suf)
+    assert os.path.exists(os.path.join(str(out), f'sR{suf}'))
+    assert list(got['alignment_status']) == ['region 1 & 2', 'region 1 & 2']
+    assert list(got['read']) == [1, 2]
+
+
+def test_plot_suf_none_writes_no_plots(tmp_path):
+    meta_dir, r1_out, r2_out = _pr_build(tmp_path, [CR_R1], [CR_R1])
+    called = []
+    real = fastq.plot_paired
+    fastq.plot_paired = lambda *a, **k: called.append(1)
+    try:
+        _pr_run(tmp_path, meta_dir, r1_out, r2_out)
+    finally:
+        fastq.plot_paired = real
+    assert called == [], "plot_suf=None still plotted"
+
+
+def test_a_read_index_past_the_read_count_is_reported_not_written(tmp_path, capsys):
+    """A region table and the read count it carries have to belong together; if they do not, the
+    stray index used to land wherever pandas put it."""
+    meta_dir, r1_out, r2_out = _pr_build(tmp_path, [CR_R1, CR_R2], [CR_R1, CR_R2])
+    pt = fastq._align_pt(out_dir=str(r1_out), fastq_name="sR1")
+    df = io.get(pt=pt, literal_eval=True)
+    df['reads_aligned'] = [list(r) + [99] for r in df['reads_aligned']]   # indexes that cannot fit
+    io.save(obj=fastq._alignment_text(df), file=pt)
+    got, _ = _pr_run(tmp_path, meta_dir, r1_out, r2_out)
+    assert len(got) == 2, "the stray index made a row"
+    assert "outside its 2 processed reads" in capsys.readouterr().out

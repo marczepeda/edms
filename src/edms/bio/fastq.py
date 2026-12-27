@@ -1686,6 +1686,44 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     if sh == True: io.combine(in_dir=os.path.join(out_dir,'.count_alignments'), out_dir='./count_alignments', out_file=f'{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}.log', suffixes=['.csv'])
     if return_dc: return fastqs
 
+def _fill_paired_alignments(paired_regions_file_df: pd.DataFrame, region_file_df: pd.DataFrame,
+                            alignment_col: str, reads_aligned_col: str, reads_processed: int,
+                            region_name: str, file_name: str) -> pd.DataFrame:
+    """
+    _fill_paired_alignments(): write each read's alignment onto that read's row
+
+    reads_aligned holds the read's own index, counted from 0 as count_region() counted it, & row 0
+    of the paired table is that read. This used to be a Python loop writing at .at[read-1], which
+    was wrong by 1 row & slow: a sample of 2M reads meant 2M .at calls. The indexes go in in one
+    go per reference instead.
+
+    A read index at or past reads_processed cannot be placed & is reported rather than silently
+    dropped: it means the region table & the read count it carries do not belong together.
+
+    Parameters:
+    paired_regions_file_df (dataframe): the paired table, 1 row per read, changed in place
+    region_file_df (dataframe): this region's table, 1 row per reference
+    alignment_col (str): this region's alignment column
+    reads_aligned_col (str): reads_aligned column name
+    reads_processed (int): reads in the paired table
+    region_name (str): 'region 1' or 'region 2', for the warning
+    file_name (str): sample name, for the warning
+    """
+    values = np.array(paired_regions_file_df[alignment_col], dtype=object)
+    out_of_range = 0
+    for alignment, reads_aligned in t.zip_cols(df=region_file_df, cols=[alignment_col, reads_aligned_col]):
+        if reads_aligned is None or len(reads_aligned)==0:
+            continue
+        idx = np.asarray(reads_aligned, dtype=np.int64)
+        keep = (idx>=0) & (idx<reads_processed)
+        out_of_range += int((~keep).sum())
+        values[idx[keep]] = alignment
+    if out_of_range>0:
+        print(f'Warning: {file_name} {region_name} has {out_of_range} read indexes outside its '
+              f'{reads_processed} processed reads; they were left out')
+    paired_regions_file_df[alignment_col] = values
+    return paired_regions_file_df
+
 def plot_paired(df: pd.DataFrame | str, title: str, out_dir: str,  
                 id_col: str='ID', desired_col: str='desired', y: Literal['count','fraction']='count',
                 plot_suf: str='.all', show: bool=False, **plot_kwargs):
@@ -1748,7 +1786,8 @@ def paired_regions(meta_dir: str, region1_dir: str, region2_dir: str, out_dir: s
                    id_col: str='ID', desired_col: str='desired', 
                    region1_alignment_col: str='r1_alignment', region2_alignment_col: str='r2_alignment', 
                    reads_aligned_col: str='reads_aligned', reads_processed_col: str='reads_processed',
-                   y: Literal['count','fraction']='count', plot_suf: str='.all', show: bool=False, return_dc: bool=False, sh: bool=False,
+                   y: Literal['count','fraction']='count', plot_suf: str='.all', show: bool=False, return_dc: bool=False,
+                   resume: bool=True, paired_suf: str='.parquet', sh: bool=False,
                    **plot_kwargs) -> dict[pd.DataFrame]:
     '''
     paired_regions(): quantify, plot, & return (un)paired regions that aligned to the annotated library
@@ -1768,10 +1807,14 @@ def paired_regions(meta_dir: str, region1_dir: str, region2_dir: str, out_dir: s
     plot_suf (str, optional): plot type suffix with '.' (Default: '.all' => .png, .pdf, & .svg)
     show (bool, optional): show plots (Default: False)
     return_dc (bool, optional): return (un)paired regions dataframe (Default: False)
+    resume (bool, optional): skip a sample whose paired table is already written (Default: True)
+    paired_suf (str, optional): '.parquet' (Default), '.csv' or '.csv.gz' for the paired tables
     sh (bool, optional): combine output log files into a single file in working directory (Default: False)
     **plot_kwargs (optional): plot key word arguments
 
     Dependencies: os, pandas, io, plot, & plot_paired()
+
+    Note: plot_suf=None writes no plots.
     '''
     # Initialize timer; memory reporting
     memory_timer(reset=True)
@@ -1812,42 +1855,50 @@ def paired_regions(meta_dir: str, region1_dir: str, region2_dir: str, out_dir: s
             raise ValueError(f"Mispaired files in meta & region 2 directories:\nrmeta_dir: {meta_file_name}\nregion2_dir: {region2_file_name}\nFile names are different lengths")
     
     # Parse paired regions
+    paired_suf = align_suffix(paired_suf) # falls back to .csv.gz where pyarrow is not installed
     paired_regions_dc = dict()
     for i,(meta_file_name,region1_file_name,region2_file_name) in enumerate(zip(meta_file_names,region1_file_names,region2_file_names)):
         
+        # A sample an earlier run finished is not done again
+        paired_name = alignment_name(meta_file_name)
+        done_pt = _align_pt(out_dir=out_dir, fastq_name=paired_name) if os.path.isdir(out_dir) else None
+        if resume and done_pt is not None:
+            print(f'{paired_name} was already paired; skipping it')
+            if return_dc: paired_regions_dc[meta_file_name] = io.get(pt=done_pt, literal_eval=True)
+            continue
+
         # Get regions dataframe
         region1_file_df = io.get(_align_pt(out_dir=region1_dir, fastq_name=region1_file_name),literal_eval=True)[[region1_alignment_col,reads_processed_col,reads_aligned_col]]
         region2_file_df = io.get(_align_pt(out_dir=region2_dir, fastq_name=region2_file_name),literal_eval=True)[[region2_alignment_col,reads_processed_col,reads_aligned_col]]
         meta_file_df = io.get(os.path.join(meta_dir,meta_file_name),literal_eval=True)
 
         # Create empty paired regions dataframe
-        paired_regions_file_df = pd.DataFrame({'read': np.arange(1, region1_file_df.iloc[0][reads_processed_col] + 1),
-                                                region1_alignment_col: [np.nan] * region1_file_df.iloc[0][reads_processed_col],
-                                                region2_alignment_col: [np.nan] * region1_file_df.iloc[0][reads_processed_col]})
-        
-        # Fill in paired regions dataframe
-        for r1_alignment,reads_aligned in t.zip_cols(df=region1_file_df,cols=[region1_alignment_col,reads_aligned_col]):
-            for read in reads_aligned:
-                paired_regions_file_df.at[read-1,region1_alignment_col] = r1_alignment
+        reads_processed = int(region1_file_df.iloc[0][reads_processed_col])
+        paired_regions_file_df = pd.DataFrame({'read': np.arange(1, reads_processed + 1),
+                                                region1_alignment_col: [None] * reads_processed,
+                                                region2_alignment_col: [None] * reads_processed})
+
+        # Fill in paired regions dataframe. reads_aligned holds the read's own index, counted from
+        # 0, & row 0 of this table is that read -- it used to be written at .at[read-1], which put
+        # read 0 in a row pandas created at index -1 & wrote every other read 1 row early.
+        paired_regions_file_df = _fill_paired_alignments(
+            paired_regions_file_df=paired_regions_file_df, region_file_df=region1_file_df,
+            alignment_col=region1_alignment_col, reads_aligned_col=reads_aligned_col,
+            reads_processed=reads_processed, region_name='region 1', file_name=meta_file_name)
         del region1_file_df # Save memory
 
-        for r2_alignment,reads_aligned in t.zip_cols(df=region2_file_df,cols=[region2_alignment_col,reads_aligned_col]):
-            for read in reads_aligned:
-                paired_regions_file_df.at[read-1,region2_alignment_col] = r2_alignment
+        paired_regions_file_df = _fill_paired_alignments(
+            paired_regions_file_df=paired_regions_file_df, region_file_df=region2_file_df,
+            alignment_col=region2_alignment_col, reads_aligned_col=reads_aligned_col,
+            reads_processed=reads_processed, region_name='region 2', file_name=meta_file_name)
         del region2_file_df # Save memory
-        
-        # Check for paired regions
-        alignment_status = []
-        for r1_alignment,r2_alignment in t.zip_cols(df=paired_regions_file_df,cols=['r1_alignment','r2_alignment']):
-            if pd.isna(r1_alignment)==True and pd.isna(r2_alignment)==True:
-                alignment_status.append('neither')
-            elif pd.isna(r1_alignment)==True:
-                alignment_status.append('region 2')
-            elif pd.isna(r2_alignment)==True:
-                alignment_status.append('region 1')
-            else:
-                alignment_status.append('region 1 & 2')
-        paired_regions_file_df['alignment_status'] = alignment_status
+
+        # Check for paired regions, off the columns the caller named rather than 2 fixed names
+        r1_there = paired_regions_file_df[region1_alignment_col].notna().to_numpy()
+        r2_there = paired_regions_file_df[region2_alignment_col].notna().to_numpy()
+        paired_regions_file_df['alignment_status'] = np.select(
+            [r1_there & r2_there, r1_there, r2_there],
+            ['region 1 & 2', 'region 1', 'region 2'], default='neither')
         
         # Combine paired regions dataframe with meta dataframe
         paired_regions_file_df = pd.merge(left=meta_file_df,right=paired_regions_file_df,how='right',on=[region1_alignment_col,region2_alignment_col])
@@ -1859,9 +1910,11 @@ def paired_regions(meta_dir: str, region1_dir: str, region2_dir: str, out_dir: s
 
         # Memory reporting, save, & plot
         memories.append(memory_timer(task=meta_file_name[0:file_name_mismatch_ls[i]]))
-        io.save(obj=paired_regions_file_df, file=os.path.join(out_dir, meta_file_name))
-        plot_paired(df=paired_regions_file_df, title=meta_file_name[0:file_name_mismatch_ls[i]], out_dir=out_dir,
-                    id_col=id_col, desired_col=desired_col, y=y, plot_suf=plot_suf, show=show, **plot_kwargs)
+        io.save(obj=_alignment_text(paired_regions_file_df),
+                file=os.path.join(out_dir, f'{paired_name}{paired_suf}'))
+        if plot_suf is not None: # None means no plots, as it does everywhere else
+            plot_paired(df=paired_regions_file_df, title=meta_file_name[0:file_name_mismatch_ls[i]], out_dir=out_dir,
+                        id_col=id_col, desired_col=desired_col, y=y, plot_suf=plot_suf, show=show, **plot_kwargs)
         if return_dc: paired_regions_dc[meta_file_name] = paired_regions_file_df
     
     # Save & return
