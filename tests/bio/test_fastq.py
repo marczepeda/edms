@@ -1598,7 +1598,7 @@ def test_a_well_called_difference_survives_every_threshold(tmp_path):
                                    _q(len(CS_REGION)))}
     out, _ = _cs_run_q(tmp_path, _cs_library(), reads)
     assert out["ID"].tolist() == ["Not WT"]
-    for q in (10, 15, 20, 25, 30):
+    for q in (10, 20, 30):
         assert out[f"ID_Q{q}"].tolist() == ["Not WT"]  # Q40 base, so no threshold drops it
 
 
@@ -2896,3 +2896,16 @@ def test_the_outcome_files_are_written_next_to_the_run(tmp_path):
     assert _gt_counts(edits, "Edit") == {("s1", "WT"): 1, ("s1", "A2G"): 1}
     assert _gt_counts(cats, "Category") == {("s1", "WT"): 1, ("s1", "Substitution"): 1}
     assert float(edits["percent"].sum()) == pytest.approx(100.0)
+
+
+def test_the_default_thresholds_are_0_10_20_and_30(tmp_path):
+    """6 thresholds put 3 more columns each on every per-read row for little extra to read from.
+    The 4 that are kept are the ones the runs are actually scored on."""
+    import inspect
+    for fn in (fastq.count_signatures, fastq.count_signatures_dir):
+        assert inspect.signature(fn).parameters['min_phred'].default == (0, 10, 20, 30), \
+            f"{fn.__name__} does not default to (0, 10, 20, 30)"
+    out, _ = _cs_run_q(tmp_path, _cs_library(), {"wt": (CS_REGION, _q(len(CS_REGION)))})
+    assert [col for col in out.columns if col.startswith('ID_Q')] == ['ID_Q10', 'ID_Q20', 'ID_Q30']
+    for gone in ['ID_Q15', 'ID_Q25', 'Edit_Q15', 'Edit_Q25', 'Exact_match_Q15', 'Exact_match_Q25']:
+        assert gone not in out.columns, f"{gone} is still being written by default"
