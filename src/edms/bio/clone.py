@@ -1410,17 +1410,22 @@ def umi(length: int = 10, GC_fract: tuple = (0.4, 0.6), hamming: int = 4,
 
 
 # Master Mix
-def pcr_mm(primers: pd.Series, template_uL: int, template: str='1-2 ng/uL template',
+def pcr_mm(primers: pd.Series, *, template: str='1-2 ng/uL template', template_uL: int,
            Q5_mm_x_stock: int=5, dNTP_mM_stock: int=10, fwd_uM_stock: int=10, rev_uM_stock: int=10, Q5_U_uL_stock: int=2,
            Q5_mm_x_desired: int=1, dNTP_mM_desired: float=0.2,fwd_uM_desired: float=0.5, rev_uM_desired: float=0.5, Q5_U_uL_desired: float=0.02,
            total_uL: int=25, mm_x: float=1.1) -> dict[pd.DataFrame]:
     '''
     pcr_mm(): NEB Q5 PCR master mix calculations
     
+    Arguments after primers are keyword-only. clone, ngs & sanger each define their own
+    pcr_mm(), & template/template_uL sat in opposite orders between them, so a positional
+    call written against 1 module passed the template name as a volume in another & still
+    returned a table. There is no order left to get wrong.
+    
     Parameters:
     primers (Series): value_counts() for primers
-    template_uL (int): template uL per reaction
     template (str, optional): template name (Default: '1-2 ng/uL template')
+    template_uL (int): template uL per reaction
     Q5_mm_x_stock (int, optional): Q5 reaction master mix stock (Default: 5)
     dNTP_mM_stock (int, optional): [dNTP] stock in mM (Default: 10)
     fwd_uM_stock (int, optional): [FWD Primer] stock in mM (Default: 10)

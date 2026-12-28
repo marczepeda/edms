@@ -197,6 +197,17 @@ def test_pcr_mm_ultra_syber_adds_stain_from_water():
     assert table["uL"].iloc[:-1].sum() == pytest.approx(20.0)
 
 
+def test_pcr_mm_rejects_positional_arguments():
+    # This module, sanger.py & clone.py each carry a pcr_mm(), & clone.py's took
+    # template_uL before template. Nothing but the keyword kept a call to 1 from
+    # drifting onto another's arguments, so everything after primers is keyword-only.
+    primers = pd.Series([1], index=pd.MultiIndex.from_tuples([("F1", "R1")]))
+    with pytest.raises(TypeError, match="positional"):
+        ngs.pcr_mm(primers, "gDNA", 5)
+    with pytest.raises(TypeError, match="positional"):
+        ngs.pcr_mm_ultra(primers, "gDNA", 5)
+
+
 # --------------------------------------------------------------------------- #
 # pcrs()
 # --------------------------------------------------------------------------- #

@@ -621,6 +621,28 @@ class TestPcrMm:
         table = out[("P1", "P2")]
         assert table["uL"].iloc[-1] == pytest.approx(30.0)
 
+    def test_rejects_positional_arguments(self):
+        # clone, ngs & sanger each define a pcr_mm(), & template/template_uL used to sit
+        # in opposite orders between them. A call written against 1 module's order & aimed
+        # at another's died somewhere inside the arithmetic, on a message about dividing a
+        # str. Keyword-only moves the complaint to the call itself.
+        primers = pd.Series({("FwdA", "RevA"): 1})
+        with pytest.raises(TypeError, match="positional"):
+            clone.pcr_mm(primers, 1)
+        with pytest.raises(TypeError, match="positional"):
+            clone.pcr_mm(primers, "gDNA Extract", 1)
+
+    def test_order_of_the_2_template_arguments_no_longer_matters(self):
+        primers = pd.Series({("FwdA", "RevA"): 1})
+        a = clone.pcr_mm(primers=primers, template="gDNA Extract", template_uL=1)
+        b = clone.pcr_mm(primers=primers, template_uL=1, template="gDNA Extract")
+        assert a[("FwdA", "RevA")].equals(b[("FwdA", "RevA")])
+
+    def test_template_keeps_its_default_name(self):
+        primers = pd.Series({("FwdA", "RevA"): 1})
+        table = clone.pcr_mm(primers=primers, template_uL=1)[("FwdA", "RevA")]
+        assert "1-2 ng/uL template" in table["Component"].tolist()
+
 
 # ---------------------------------------------------------------------------
 # pcr_sim()

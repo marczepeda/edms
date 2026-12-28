@@ -117,12 +117,17 @@ def thermocycler(df: pd.DataFrame, n: Literal[1] = 1, cycles: int | str = None, 
     return dc
 
 # Sanger calculation
-def pcr_mm(primers: pd.Series,  template: str, template_uL: int,
+def pcr_mm(primers: pd.Series, *, template: str, template_uL: int,
            Q5_mm_x_stock: int=5, dNTP_mM_stock: int=10, fwd_uM_stock: int=10, rev_uM_stock: int=10, Q5_U_uL_stock: int=2,
            Q5_mm_x_desired: int=1, dNTP_mM_desired: float=0.2,fwd_uM_desired: float=0.5, rev_uM_desired: float=0.5, Q5_U_uL_desired: float=0.02,
            total_uL: int=25, mm_x: float=1.1) -> dict[pd.DataFrame]:
     '''
     pcr_mm(): NEB Q5 PCR master mix calculations
+    
+    Arguments after primers are keyword-only. clone, ngs & sanger each define their own
+    pcr_mm(), & template/template_uL sat in opposite orders between them, so a positional
+    call written against 1 module passed the template name as a volume in another & still
+    returned a table. There is no order left to get wrong.
     
     Parameters:
     primers (Series): (FWD primer, REV primer) pairs
@@ -167,12 +172,16 @@ def pcr_mm(primers: pd.Series,  template: str, template_uL: int,
                                                      },index=pd.Index(list(np.arange(1,9)), name=f"{pcr1_fwd}_{pcr1_rev}"))
     return pcr_mm_dc
 
-def pcr_mm_ultra(primers: pd.Series, template: str, template_uL: int,
+def pcr_mm_ultra(primers: pd.Series, *, template: str, template_uL: int,
                  Q5_mm_x_stock: int=2, fwd_uM_stock: int=10, rev_uM_stock: int=10,
                  Q5_mm_x_desired: int=1,fwd_uM_desired: float=0.5, rev_uM_desired: float=0.5,
                  total_uL: int=20, mm_x: float=1.1) -> dict[pd.DataFrame]:
     '''
     pcr_mm_ultra(): NEBNext Ultra II Q5 PCR master mix calculations
+    
+    Arguments after primers are keyword-only, as in pcr_mm(): the copies of this function
+    in ngs & sanger are positional twins of each other, & nothing but the keyword keeps a
+    call to 1 of them from drifting onto the other's arguments.
     
     Parameters:
     primers (Series): (FWD primer, REV primer) pairs
