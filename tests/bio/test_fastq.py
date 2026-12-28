@@ -120,6 +120,64 @@ def test_natural_sorted_paths_key_root_uses_relpath():
 
 
 # =========================================================================== #
+# fastq_open() / fastq_stem() / strip_fastq_suffix()
+# (the gzip-or-plain dispatch every reader & writer in this module now shares)
+# =========================================================================== #
+def test_fastq_open_reads_plain_and_gzipped_identically(tmp_path):
+    text = "@r1\nACGT\n+\nIIII\n"
+    plain = tmp_path / "x.fastq"
+    plain.write_text(text)
+    zipped = tmp_path / "x.fastq.gz"
+    with gzip.open(zipped, "wt") as fh:
+        fh.write(text)
+
+    with fastq.fastq_open(plain) as fh:
+        assert fh.read() == text
+    with fastq.fastq_open(zipped) as fh:
+        assert fh.read() == text
+
+
+def test_fastq_open_writes_gzip_only_for_a_gz_path(tmp_path):
+    """The path's suffix is what picks the format, which is what lets a caller name an output file
+    & get the format its name asks for without branching on it."""
+    plain = tmp_path / "out.fastq"
+    with fastq.fastq_open(plain, "wt") as fh:
+        fh.write("hello\n")
+    assert plain.read_bytes()[:2] != b"\x1f\x8b"  # not a gzip magic number
+
+    zipped = tmp_path / "out.fastq.gz"
+    with fastq.fastq_open(zipped, "wt") as fh:
+        fh.write("hello\n")
+    assert zipped.read_bytes()[:2] == b"\x1f\x8b"
+    with gzip.open(zipped, "rt") as fh:
+        assert fh.read() == "hello\n"
+
+
+def test_fastq_stem_strips_the_whole_suffix():
+    assert fastq.fastq_stem("s_S1_L001_R1_001.fastq.gz") == "s_S1_L001_R1_001"
+    assert fastq.fastq_stem("s_S1_L001_R1_001.fastq") == "s_S1_L001_R1_001"
+
+
+def test_fastq_stem_returns_none_for_a_non_fastq():
+    """How every caller tells a fastq file from the rest of the directory; the .gz arm used to be
+    checked 1st by hand in each of them, so .fastq.gz never came back as 's.fastq'."""
+    assert fastq.fastq_stem("notes.txt") is None
+    assert fastq.fastq_stem("s.fastq.bak") is None
+    assert fastq.fastq_stem("s.fq") is None  # .fq is not what the pipeline reads
+
+
+def test_fastq_stem_prefers_the_longer_suffix():
+    assert fastq.fastq_stem("a.b.fastq.gz") == "a.b"
+
+
+def test_strip_fastq_suffix_also_handles_fq_and_never_returns_none():
+    assert fastq.strip_fastq_suffix("/d/s.fq.gz") == "s"
+    assert fastq.strip_fastq_suffix("/d/s.fq") == "s"
+    assert fastq.strip_fastq_suffix("/d/s.fastq.gz") == "s"
+    assert fastq.strip_fastq_suffix("/d/notes.txt") == "notes"
+
+
+# =========================================================================== #
 # revcom_fastqs() / unzip_fastqs() / comb_fastqs()
 # (real Bio.SeqIO + gzip file I/O -- no external binaries)
 # =========================================================================== #
