@@ -186,3 +186,8 @@ cython_debug/
 # Apple Silicon (ARM64) specific files (may not be required but can be included)
 *.dSYM/
 *.plist
+
+# Written by setuptools_scm at build time (see [tool.setuptools_scm] in pyproject.toml).
+# Tracking it made every build dirty the tree, which is why every release on PyPI up to
+# 0.8.1 is a .post0 -- the file says so itself: "don't change, don't track in version control".
+src/edms/_version.py
