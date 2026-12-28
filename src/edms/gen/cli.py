@@ -1047,3 +1047,23 @@ Pipeline .csv column reference:[/red]
     parser_html.add_argument("-I", "--icon", type=str, help="Name of the SVG icon file (without .svg) to use as favicon", default="python")
     
     parser_html.set_defaults(func=ht.make_html_index)
+
+    '''
+    edms.gen.html:
+    - md_to_pdf(): Render markdown file(s) to PDF through a headless browser.
+        - Takes a single markdown file or a directory of them.
+        - Writes each PDF beside its source with the same stem.
+        - Uses Chrome/Chromium because pandoc, wkhtmltopdf and weasyprint are
+          usually absent on lab machines; set EDMS_CHROME to point at one.
+    '''
+    parser_md_pdf = subparsers.add_parser("md_pdf", help="Markdown to PDF", description="Markdown to PDF", formatter_class=formatter_class)
+
+    parser_md_pdf.add_argument("-p", "--pt", type=str, help="Markdown file, or a directory containing markdown files", required=True)
+    parser_md_pdf.add_argument("-f", "--file", type=str, help="Output PDF path; only valid when --pt is a single file", default="")
+    parser_md_pdf.add_argument("-r", "--recursive", action="store_true", help="Search subdirectories when --pt is a directory", default=False)
+    parser_md_pdf.add_argument("-m", "--match", type=str, help="Which files to pick up from a directory: an extension ('.md') matches by suffix, anything else is a filename glob ('README.md', '*_report.md')", default=".md")
+    parser_md_pdf.add_argument("-c", "--css", type=str, help="CSS to embed in place of the default print stylesheet", default="")
+    parser_md_pdf.add_argument("-C", "--chrome", type=str, help="Path to a Chrome/Chromium binary (else $EDMS_CHROME, then the usual locations, then PATH)", default="")
+    parser_md_pdf.add_argument("-q", "--quiet", dest="verbose", action="store_false", help="Don't print each file as it is written", default=True)
+
+    parser_md_pdf.set_defaults(func=ht.md_to_pdf)
