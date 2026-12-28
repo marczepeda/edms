@@ -306,6 +306,353 @@ def test_compare_default_column_prefix_works():
 
 
 # --------------------------------------------------------------------------- #
+# replicate_variance() / group_variance() / icc_oneway() / shrink_estimates()
+#
+# One fixture throughout, small enough to do by hand:
+#   A = [10, 12]  -> mean 11, variance 2
+#   B = [20, 24]  -> mean 22, variance 8
+#   C = [5]       -> singleton
+# Pooled within-entity variance = (1*2 + 1*8) / 2 = 5, so within SD = sqrt(5).
+# --------------------------------------------------------------------------- #
+
+def _rep_df():
+    return pd.DataFrame({"e": ["A", "A", "B", "B", "C"],
+                         "v": [10.0, 12.0, 20.0, 24.0, 5.0]})
+
+
+def test_replicate_variance_pools_by_degrees_of_freedom():
+    summary, _ = st.replicate_variance(_rep_df(), var_col="e", value_col="v")
+    row = summary.iloc[0]
+    assert row["entities_total"] == 3
+    assert row["entities_replicated"] == 2      # C is a singleton
+    assert row["dof"] == 2                      # (2-1) + (2-1), not the row count
+    assert row["pooled_variance"] == pytest.approx(5.0)
+    assert row["within_std_dev"] == pytest.approx(np.sqrt(5.0))
+    # 95% of replicate pairs differ by less than 2.77 * within SD
+    assert row["repeatability_coef"] == pytest.approx(2.77 * np.sqrt(5.0))
+
+
+def test_replicate_variance_ignores_singletons_when_pooling():
+    """A singleton carries 0 degrees of freedom, so it must not move the pooled value."""
+    with_c = st.replicate_variance(_rep_df(), var_col="e", value_col="v")[0]
+    without_c = st.replicate_variance(_rep_df().query("e != 'C'"),
+                                      var_col="e", value_col="v")[0]
+    assert with_c["pooled_variance"].iloc[0] == pytest.approx(
+        without_c["pooled_variance"].iloc[0])
+    assert with_c["entities_total"].iloc[0] == 3
+    assert without_c["entities_total"].iloc[0] == 2
+
+
+def test_replicate_variance_per_entity_table():
+    _, per = st.replicate_variance(_rep_df(), var_col="e", value_col="v")
+    per = per.set_index("e")
+    assert per.loc["A", "n"] == 2
+    assert per.loc["A", "mean"] == pytest.approx(11.0)
+    assert per.loc["A", "variance"] == pytest.approx(2.0)
+    assert per.loc["B", "range"] == pytest.approx(4.0)
+    # ddof=1 on a single observation is undefined, which is the honest answer
+    assert np.isnan(per.loc["C", "variance"])
+
+
+def test_replicate_variance_cv_is_nan_when_values_cross_zero():
+    """CV is a ratio-scale statistic; it means nothing once the values straddle 0."""
+    crosses = pd.DataFrame({"e": ["A", "A", "B", "B"], "v": [-4.0, -2.0, 2.0, 4.0]})
+    summary, _ = st.replicate_variance(crosses, var_col="e", value_col="v")
+    assert np.isnan(summary["cv"].iloc[0])
+    # ... but it is reported for strictly positive values
+    assert not np.isnan(
+        st.replicate_variance(_rep_df(), var_col="e", value_col="v")[0]["cv"].iloc[0])
+
+
+def test_replicate_variance_writes_the_per_entity_table(tmp_path):
+    pt = tmp_path / "per.csv"
+    st.replicate_variance(_rep_df(), var_col="e", value_col="v", file=str(pt))
+    written = pd.read_csv(pt)
+    assert len(written) == 3                     # 1 row per entity, not the summary
+    assert set(written.columns) >= {"e", "n", "mean", "variance"}
+
+
+def test_group_variance_moderates_toward_the_pooled_variance():
+    """variance_mod = ((n-1)*variance + d0*pooled) / ((n-1) + d0); pooled = 5, d0 = 2."""
+    per = st.group_variance(_rep_df(), var_col="e", value_col="v").set_index("e")
+    assert per.loc["A", "variance_mod"] == pytest.approx((1 * 2 + 2 * 5) / 3)   # 4.0
+    assert per.loc["B", "variance_mod"] == pytest.approx((1 * 8 + 2 * 5) / 3)   # 6.0
+    assert per.loc["A", "std_dev_mod"] == pytest.approx(np.sqrt(4.0))
+
+
+def test_group_variance_singleton_falls_back_to_the_pooled_variance():
+    """With 0 degrees of freedom of its own, a singleton's moderated variance IS the pooled one."""
+    per = st.group_variance(_rep_df(), var_col="e", value_col="v").set_index("e")
+    assert per.loc["C", "variance_mod"] == pytest.approx(5.0)
+    # its raw variance stays undefined, so the two cannot be confused
+    assert np.isnan(per.loc["C", "variance"])
+
+
+def test_group_variance_leaves_singletons_undefined_not_zero():
+    """A group measured once has unknown spread. Zero would rank it as the most precise."""
+    per = st.group_variance(_rep_df(), var_col="e", value_col="v").set_index("e")
+    for col in ("variance", "std_dev", "range"):
+        assert np.isnan(per.loc["C", col]), col
+
+
+def test_group_variance_ddof_zero_describes_observed_spread():
+    per1 = st.group_variance(_rep_df(), var_col="e", value_col="v", ddof=1).set_index("e")
+    per0 = st.group_variance(_rep_df(), var_col="e", value_col="v", ddof=0).set_index("e")
+    assert per1.loc["A", "variance"] == pytest.approx(2.0)   # ddof=1: /(n-1)
+    assert per0.loc["A", "variance"] == pytest.approx(1.0)   # ddof=0: /n
+
+
+def test_icc_oneway_hand_computed_on_an_unbalanced_design():
+    # N=5, k=3, grand mean 14.2
+    # SSB = 2(11-14.2)^2 + 2(22-14.2)^2 + 1(5-14.2)^2 = 226.8 -> MSB = 113.4
+    # SSW = 1+1+4+4 = 10                                       -> MSW = 10/2 = 5
+    # n0  = (5 - (4+4+1)/5) / 2 = 1.6
+    # var_between = (113.4 - 5) / 1.6 = 67.75
+    out = st.icc_oneway(_rep_df(), var_col="e", value_col="v").iloc[0]
+    assert out["observations"] == 5
+    assert out["entities"] == 3
+    assert out["n0"] == pytest.approx(1.6)
+    assert out["var_within"] == pytest.approx(5.0)
+    assert out["var_between"] == pytest.approx(67.75)
+    assert out["icc_1_1"] == pytest.approx(67.75 / (67.75 + 5.0))
+
+
+def test_icc_oneway_floors_negative_variance_components_at_zero():
+    """MSB < MSW gives a negative between-entity variance, which cannot be real."""
+    # Both entities have the same mean, so all the spread is within.
+    same = pd.DataFrame({"e": ["A", "A", "B", "B"], "v": [1.0, 3.0, 1.0, 3.0]})
+    out = st.icc_oneway(same, var_col="e", value_col="v").iloc[0]
+    assert out["var_between"] == 0.0
+    assert out["icc_1_1"] == pytest.approx(0.0)
+
+
+def test_icc_oneway_raises_when_nothing_is_replicated():
+    """Current behaviour, pinned deliberately: with N == k there are no within-entity
+    degrees of freedom and the MSW division is 0/0. It raises rather than returning NaN,
+    so a caller that feeds it an unreplicated table finds out loudly."""
+    singles = pd.DataFrame({"e": ["A", "B"], "v": [1.0, 2.0]})
+    with pytest.raises(ZeroDivisionError):
+        st.icc_oneway(singles, var_col="e", value_col="v")
+
+
+def test_shrink_estimates_hand_computed():
+    # var_between = 67.75, var_within = 5, grand mean 14.2 (see the ICC test)
+    out = st.shrink_estimates(_rep_df(), var_col="e", value_col="v").set_index("e")
+    grand = 14.2
+    k_a = 67.75 / (67.75 + 5.0 / 2)      # n = 2
+    k_c = 67.75 / (67.75 + 5.0 / 1)      # n = 1
+    assert out.loc["A", "shrink_factor"] == pytest.approx(k_a)
+    assert out.loc["A", "shrunk"] == pytest.approx(grand + k_a * (11.0 - grand))
+    assert out.loc["C", "shrink_factor"] == pytest.approx(k_c)
+    assert out.loc["C", "shrunk"] == pytest.approx(grand + k_c * (5.0 - grand))
+
+
+def test_shrink_estimates_never_moves_past_the_grand_mean():
+    """The whole point of shrinkage: the estimate lands between the group mean and the
+    grand mean, never beyond either."""
+    out = st.shrink_estimates(_rep_df(), var_col="e", value_col="v")
+    grand = _rep_df()["v"].mean()
+    for _, r in out.iterrows():
+        lo, hi = sorted((r["mean"], grand))
+        assert lo - 1e-9 <= r["shrunk"] <= hi + 1e-9
+        assert abs(r["shrunk"] - grand) <= abs(r["mean"] - grand) + 1e-9
+
+
+def test_shrink_estimates_shrinks_thin_groups_harder():
+    """A group measured once is pulled further toward the grand mean than one measured twice."""
+    out = st.shrink_estimates(_rep_df(), var_col="e", value_col="v").set_index("e")
+    assert out.loc["C", "shrink_factor"] < out.loc["A", "shrink_factor"]
+    assert out.loc["A", "n"] == 2 and out.loc["C", "n"] == 1
+
+
+def test_shrink_estimates_collapses_to_the_grand_mean_without_between_variance():
+    """If entities do not differ, every estimate is the grand mean and nothing is ranked."""
+    same = pd.DataFrame({"e": ["A", "A", "B", "B"], "v": [1.0, 3.0, 1.0, 3.0]})
+    out = st.shrink_estimates(same, var_col="e", value_col="v")
+    assert (out["shrink_factor"] == 0.0).all()
+    assert out["shrunk"].apply(lambda v: v == pytest.approx(2.0)).all()
+
+
+def test_shrink_estimates_gives_a_singleton_an_error_bar():
+    """`se` comes from the pooled within-entity noise, so a group with no replicates of
+    its own still gets one -- which its own 0 degrees of freedom could never supply."""
+    out = st.shrink_estimates(_rep_df(), var_col="e", value_col="v").set_index("e")
+    assert out.loc["C", "se"] == pytest.approx(np.sqrt(5.0 / 1))
+    assert out.loc["A", "se"] == pytest.approx(np.sqrt(5.0 / 2))
+    assert out.loc["C", "ci_upper"] > out.loc["C", "ci_lower"]
+
+
+# --------------------------------------------------------------------------- #
+# replication_bias()
+# --------------------------------------------------------------------------- #
+
+def test_replication_bias_separates_singletons_from_replicated():
+    summary, _ = st.replication_bias(_rep_df(), var_col="e", value_col="v")
+    row = summary.iloc[0]
+    assert row["n_singleton"] == 1          # C
+    assert row["n_replicated"] == 2         # A, B
+    assert row["mean_singleton"] == pytest.approx(5.0)
+    assert row["mean_replicated"] == pytest.approx((11.0 + 22.0) / 2)
+
+
+def test_replication_bias_f_test_only_with_two_replicate_strata():
+    """The F-test compares exactly 2 strata; with every group at n=2 there is only 1."""
+    one_stratum = pd.DataFrame({"e": ["A", "A", "B", "B"], "v": [10.0, 12.0, 20.0, 24.0]})
+    summary, by_n = st.replication_bias(one_stratum, var_col="e", value_col="v")
+    assert list(by_n["n"]) == [2]
+    assert np.isnan(summary["f_stat"].iloc[0])
+
+    two_strata = pd.DataFrame({"e": ["A", "A", "B", "B", "B"],
+                               "v": [10.0, 12.0, 20.0, 24.0, 22.0]})
+    summary2, by_n2 = st.replication_bias(two_strata, var_col="e", value_col="v")
+    assert sorted(by_n2["n"]) == [2, 3]
+    assert summary2["f_stat"].iloc[0] >= 1.0        # larger variance over smaller
+
+
+# --------------------------------------------------------------------------- #
+# compare_designs()
+#
+# E1 carries 2 designs, d1 deep and d2 shallow; E2 carries d3 alone. Counts are the
+# same in both samples of a condition, so the reads per design are exactly 2x each.
+# --------------------------------------------------------------------------- #
+
+def _designs_df():
+    counts = {("ctrl", "d1"): 90, ("ctrl", "d2"): 10, ("ctrl", "d3"): 40,
+              ("treat", "d1"): 180, ("treat", "d2"): 20, ("treat", "d3"): 40}
+    group = {"d1": "E1", "d2": "E1", "d3": "E2"}
+    rows = []
+    for cond, samples in [("ctrl", ["s1", "s2"]), ("treat", ["s3", "s4"])]:
+        for s in samples:
+            for d, g in group.items():
+                rows.append({"sample": s, "cond": cond, "design": d,
+                             "edit": g, "count": counts[(cond, d)]})
+    return pd.DataFrame(rows)
+
+
+def _designs_out(**kw):
+    return st.compare_designs(_designs_df(), sample="sample", cond="cond",
+                              cond_comp="ctrl", var="design", group="edit",
+                              count="count", **kw)
+
+
+def test_compare_designs_returns_the_three_levels_and_a_summary():
+    out = _designs_out()
+    assert set(out) == {"unit", "pooled", "mean", "summary"}
+    assert len(out["unit"]) == 3        # 1 row per design
+    assert len(out["pooled"]) == 2      # 1 row per entity
+    assert len(out["mean"]) == 2
+    assert list(out["summary"]["level"]) == ["unit", "pooled"]
+
+
+def test_compare_designs_counts_reads_at_both_levels():
+    out = _designs_out()
+    unit = out["unit"].set_index("design")
+    assert unit.loc["d1", "reads"] == 540       # (90 + 180) * 2 samples
+    assert unit.loc["d2", "reads"] == 60
+    pooled = out["pooled"].set_index("edit")
+    assert pooled.loc["E1", "reads"] == 600     # d1 + d2
+    assert pooled.loc["E2", "reads"] == 160
+
+
+def test_compare_designs_read_floor_flags_rather_than_drops():
+    """A shallow design stays in the table with enough_reads False, so nothing vanishes."""
+    out = _designs_out(min_count=100)
+    unit = out["unit"].set_index("design")
+    assert unit.loc["d2", "enough_reads"] == False      # 60 reads
+    assert unit.loc["d1", "enough_reads"] == True       # 540
+    assert len(out["unit"]) == 3                        # still all 3 designs
+    # pooling d2 in with d1 lifts E1 over the floor
+    assert out["pooled"].set_index("edit").loc["E1", "enough_reads"] == True
+    assert int(out["summary"].set_index("level").loc["unit", "n_below_min_count"]) == 1
+    assert int(out["summary"].set_index("level").loc["pooled", "n_below_min_count"]) == 0
+
+
+def test_compare_designs_top_design_share_exposes_a_lone_deep_design():
+    """E1 looks like 2 designs but d1 holds 540 of its 600 reads, so pooling bought little."""
+    pooled = _designs_out()["pooled"].set_index("edit")
+    assert pooled.loc["E1", "top_design_share"] == pytest.approx(540 / 600)
+    assert pooled.loc["E1", "n_design"] == 2
+    # a lone design trivially holds all of its entity's reads
+    assert pooled.loc["E2", "top_design_share"] == pytest.approx(1.0)
+    assert pooled.loc["E2", "n_design"] == 1
+
+
+def test_compare_designs_summary_share_excludes_single_design_entities():
+    """Including E2's trivial 1.0 would drag the median up and say nothing; the summary
+    reports 0.9 (E1 alone), not the median of 0.9 and 1.0."""
+    summary = _designs_out()["summary"]
+    assert summary["median_top_design_share"].iloc[0] == pytest.approx(0.9)
+
+
+def test_compare_designs_mean_level_has_no_sd_for_a_lone_design():
+    mean = _designs_out()["mean"].set_index("edit")
+    assert mean.loc["E1", "n_design"] == 2
+    assert not np.isnan(mean.loc["E1", "log2FC_sd"])
+    assert mean.loc["E2", "n_design"] == 1
+    assert np.isnan(mean.loc["E2", "log2FC_sd"])        # SD of 1 value is undefined
+
+
+def _lopsided_df():
+    """E1's 2 designs disagree and differ 250-fold in depth: d1 is deep and up, d2 is a
+    4-read design that is down. E2 is a flat single-design entity."""
+    counts = {("ctrl", "d1"): 1000, ("treat", "d1"): 2000,
+              ("ctrl", "d2"): 4,    ("treat", "d2"): 2,
+              ("ctrl", "d3"): 500,  ("treat", "d3"): 500}
+    group = {"d1": "E1", "d2": "E1", "d3": "E2"}
+    rows = []
+    for cond, samples in [("ctrl", ["s1", "s2"]), ("treat", ["s3", "s4"])]:
+        for s in samples:
+            for d, g in group.items():
+                rows.append({"sample": s, "cond": cond, "design": d,
+                             "edit": g, "count": counts[(cond, d)]})
+    return pd.DataFrame(rows)
+
+
+def test_compare_designs_pools_by_summing_counts():
+    """Pooling adds an entity's designs together. Averaging them instead would leave every
+    fold change untouched, so the counts themselves are what pins this down."""
+    out = st.compare_designs(_lopsided_df(), sample="sample", cond="cond", cond_comp="ctrl",
+                             var="design", group="edit", count="count")
+    e1 = out["pooled"].set_index("edit").loc["E1"]
+    assert list(e1["count_list"]) == [2002, 2002]           # 2000 + 2, per sample
+    assert list(e1["count_list_ctrl"]) == [1004, 1004]      # 1000 + 4
+
+
+def test_compare_designs_pooled_is_depth_weighted_but_mean_is_not():
+    """The reason 'pooled' is the recommended level and 'mean' is only a diagnostic: a
+    4-read design is enough to drag the simple mean across zero, while pooling lets the
+    1,000-read design carry the entity."""
+    out = st.compare_designs(_lopsided_df(), sample="sample", cond="cond", cond_comp="ctrl",
+                             var="design", group="edit", count="count")
+    unit = out["unit"].set_index("design")["log2(FC)"]
+    pooled = out["pooled"].set_index("edit").loc["E1", "log2(FC)"]
+    mean = out["mean"].set_index("edit").loc["E1", "log2FC_mean"]
+
+    assert unit["d1"] > 0 and unit["d2"] < 0            # the designs disagree
+    # pooled lands on the deep design, not between the two
+    assert pooled == pytest.approx(unit["d1"], abs=0.05)
+    # the simple mean ends up on the wrong side of zero
+    assert mean < 0 < pooled
+    # and the SD across designs is the flag that says so
+    assert out["mean"].set_index("edit").loc["E1", "log2FC_sd"] > 1.0
+
+
+def test_compare_designs_missing_column_raises():
+    df = _designs_df().drop(columns=["edit"])
+    with pytest.raises(ValueError):
+        st.compare_designs(df, sample="sample", cond="cond", cond_comp="ctrl",
+                           var="design", group="edit", count="count")
+
+
+def test_compare_designs_writes_all_four_tables(tmp_path):
+    _designs_out(dir=str(tmp_path), file_prefix="x_")
+    for name in ("unit", "pooled", "mean", "summary"):
+        pt = tmp_path / f"x_{name}.csv"
+        assert pt.exists(), name
+        assert len(pd.read_csv(pt)) > 0
+
+
+# --------------------------------------------------------------------------- #
 # odds_ratio()
 # --------------------------------------------------------------------------- #
 
