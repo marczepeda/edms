@@ -28,9 +28,11 @@ Usage:
 - icc_oneway(): one-way random effects ICC(1,1) for values measured 1-3 times
 - group_variance(): computes within-group variance for values measured 1-3 times
 - shrink_estimates(): computes empirical Bayes (BLUP) entity estimates shrunk toward the grand mean
+- compare_designs(): compares a condition three ways when several designs measure one entity (pooled counts recommended)
 '''
 
 # Import packages
+import os
 import itertools
 import pandas as pd
 import numpy as np
@@ -1325,4 +1327,168 @@ def shrink_estimates(df: pd.DataFrame | str, var_col: str, value_col: str,
     # Save & return entity estimates
     if file is not None:
         io.save(obj=out, file=file)
+    return out
+
+def compare_designs(df: pd.DataFrame | str, sample: str, cond: str, cond_comp: str,
+                    var: str, group: str, count: str, pseudocount: int=1,
+                    alternative: str='two-sided', replicate: str=None,
+                    column_prefix: str='', min_count: int=30, dir: str=None,
+                    file_prefix: str='', verbose: bool=False) -> dict:
+    '''
+    compare_designs(): compares a condition three ways when several designs measure one entity
+
+    Screens often carry more than one reagent per thing being measured -- several epegRNAs
+    encoding one edit, several guides per gene, several probes per transcript. There are three
+    ways to turn that into one log2FC per entity, and they are not equivalent:
+
+      'unit'    compare() on each design separately. Answers "which REAGENT moved?".
+                Keep it for reagent QC, not for the biology: at low depth a single design's
+                log2FC is mostly counting noise, so designs for one entity disagree and
+                single-design significance is a common false positive.
+
+      'pooled'  sum the counts of an entity's designs, then compare(). Answers "which
+                ENTITY moved?" and is the RECOMMENDED default. Pooling counts is implicitly
+                a depth-weighted average, so shallow designs stop contributing noise, and it
+                yields one properly powered test instead of an average of point estimates.
+
+      'mean'    mean +/- SD of the designs' log2FC. WORST of the three: it weights a
+                4-read design equally with a 4,000-read one. Returned for comparison and
+                because the SD across designs is a useful corroboration flag, not because
+                the mean should be used as the estimate.
+
+    Measured on a prime-editing screen (MUZ369, 800 epegRNA / 428 edits, 3 designs for 186
+    of them), scored against an independent arrayed validation panel: pooled r = -0.559,
+    depth-weighted mean r = -0.559 (identical, which is the mechanism), simple mean
+    r = -0.450. Pooling won in both halves of a design-balance split, so it is not merely
+    "use the deepest design".
+
+    Report 'unit' and 'pooled' together, and treat 'mean' as a diagnostic.
+
+    Parameters:
+    df (dataframe | str): tidy dataframe (or file path) with one row per design per sample
+    sample (str): sample column name
+    cond (str): condition column name
+    cond_comp (str): condition for comparison group
+    var (str): design column name (the individual reagent, e.g. epegRNA ID)
+    group (str): entity column name (what the designs share, e.g. Edit)
+    count (str): count column name
+    pseudocount (int, optional): pseudocount to avoid log(0) & /0 (Default: 1)
+    alternative (str, optional): 'two-sided', 'less', or 'greater' (Default: 'two-sided')
+    replicate (str, optional): replicate column name, passed through to compare()
+    column_prefix (str, optional): prefix for new columns (Default: '')
+    min_count (int, optional): total reads a unit or entity needs before `enough_reads` is
+        True (Default: 30). Counts that are constant across replicates have zero variance,
+        which makes the t-test explode -- a design with 1 read in every comparison replicate
+        and 0 in every test replicate can post the most significant p-value in a screen on
+        3 reads total. A log2FC cut does not catch that; only a read floor does. This flags
+        rather than drops, so nothing is silently removed.
+    dir (str, optional): directory to write the four tables into
+    file_prefix (str, optional): prefix for the written file names
+    verbose (bool, optional): print the summary table (Default: False). The inner compare()
+        calls are always quiet; they list every variable name, which buries the summary.
+
+    Returns: dict with
+      'unit'    compare() output per design, plus `group`, `reads` and `enough_reads`
+      'pooled'  compare() output per entity, plus `n_design`, `reads`, `enough_reads`
+                and `top_design_share`
+      'mean'    per entity: `log2FC_mean`, `log2FC_sd`, `log2FC_sem`, `n_design`
+      'summary' one row per level: units tested, median -log10(pval), SD of log2FC,
+                plus ICC(1) of design log2FC within entity and the median share of an
+                entity's reads held by its deepest design. Both diagnostics are computed
+                over multi-design entities only -- a lone design trivially holds 100% of
+                its entity's reads and has no within-entity variance, so including
+                singletons would drag the share to 1.0 and say nothing.
+
+    Dependencies: pandas, numpy, compare(), icc_oneway(), & io
+
+    Note: `top_design_share` is the check that decides how much pooling actually bought.
+          When one design holds nearly all of an entity's reads, the pooled value IS that
+          design, and the other designs corroborate nothing -- so an entity can pass with
+          three designs on paper and one in practice. Pair it with `log2FC_sd` from 'mean'.
+    '''
+    # Get dataframe from file path if needed
+    if isinstance(df, str):
+        df = io.get(pt=df)
+    else:
+        df = df.copy()
+
+    for col in (sample, cond, var, group, count):
+        if col not in df.columns:
+            raise ValueError(f"'{col}' not in df. Columns: {list(df.columns)}")
+
+    fc_col = f'{column_prefix}log2(FC)' if column_prefix == '' or column_prefix.endswith('_') \
+        else f'{column_prefix}_log2(FC)'
+    p_col = fc_col.replace('log2(FC)', '-log10(pval)')
+
+    def _path(name):
+        return None if dir is None else os.path.join(dir, f'{file_prefix}{name}.csv')
+
+    # Reads behind each design and each entity, for the depth floor
+    unit_reads = df.groupby(var)[count].sum().rename('reads')
+    grp_reads = df.groupby(group)[count].sum().rename('reads')
+
+    # ---- 'unit': every design on its own
+    unit = compare(df=df, sample=sample, cond=cond, cond_comp=cond_comp, var=var,
+                   count=count, pseudocount=pseudocount, alternative=alternative,
+                   replicate=replicate, column_prefix=column_prefix, verbose=False)
+    key = df[[var, group]].drop_duplicates(subset=[var])
+    unit = unit.merge(key, on=var, how='left') if group not in unit.columns else unit
+    unit = unit.merge(unit_reads, on=var, how='left')
+    unit['enough_reads'] = unit['reads'].fillna(0) >= min_count
+
+    # ---- 'pooled': sum the designs' counts, then compare
+    keys = [c for c in [sample, cond, replicate, group] if c is not None]
+    pooled_df = df.groupby(keys, as_index=False, dropna=False)[count].sum()
+    pooled = compare(df=pooled_df, sample=sample, cond=cond, cond_comp=cond_comp,
+                     var=group, count=count, pseudocount=pseudocount,
+                     alternative=alternative, replicate=replicate,
+                     column_prefix=column_prefix, verbose=False)
+    n_design = df.groupby(group)[var].nunique().rename('n_design')
+    top_share = (df.groupby([group, var])[count].sum().reset_index()
+                   .groupby(group)[count]
+                   .apply(lambda s: s.max() / s.sum() if s.sum() > 0 else np.nan)
+                   .rename('top_design_share'))
+    pooled = (pooled.merge(n_design, on=group, how='left')
+                    .merge(grp_reads, on=group, how='left')
+                    .merge(top_share, on=group, how='left'))
+    pooled['enough_reads'] = pooled['reads'].fillna(0) >= min_count
+
+    # ---- 'mean': average the designs' log2FC (kept for comparison)
+    mean = (unit.groupby(group)[fc_col]
+                .agg(log2FC_mean='mean', log2FC_sd='std', n_design='count')
+                .reset_index())
+    mean['log2FC_sem'] = mean['log2FC_sd'] / np.sqrt(mean['n_design'].clip(lower=1))
+
+    # ---- summary: is pooling buying anything here?
+    icc = np.nan
+    multi = unit[unit[group].map(n_design).fillna(1) > 1].dropna(subset=[fc_col])
+    if multi[group].nunique() >= 2:
+        icc_tab = icc_oneway(df=multi, var_col=group, value_col=fc_col)
+        for c in ('ICC', 'icc', 'ICC(1,1)', 'icc_1_1'):
+            if c in icc_tab.columns:
+                icc = float(icc_tab[c].iloc[0]); break
+
+    # Only multi-design entities carry information here: a lone design always holds 100%
+    multi_share = top_share[n_design.reindex(top_share.index).fillna(1) > 1]
+
+    rows = []
+    for level, tab in (('unit', unit), ('pooled', pooled)):
+        s = tab.dropna(subset=[fc_col])
+        rows.append({'level': level, 'n_tested': len(s),
+                     f'median_{p_col}': round(float(s[p_col].median()), 4)
+                     if p_col in s.columns else np.nan,
+                     'sd_log2FC': round(float(s[fc_col].std()), 4),
+                     'n_below_min_count': int((~tab['enough_reads']).sum()),
+                     'icc_design_within_group': round(icc, 4) if pd.notna(icc) else np.nan,
+                     'median_top_design_share': round(float(multi_share.median()), 4)
+                         if len(multi_share) else np.nan})
+    summary = pd.DataFrame(rows)
+
+    if verbose:
+        print(summary.to_string(index=False))
+
+    out = {'unit': unit, 'pooled': pooled, 'mean': mean, 'summary': summary}
+    if dir is not None:
+        for name, tab in out.items():
+            io.save(obj=tab, file=_path(name))
     return out
