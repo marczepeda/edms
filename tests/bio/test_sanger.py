@@ -123,6 +123,17 @@ def test_pcr_mm_ultra_default_uL_calculations():
     assert uL_for("Total") == pytest.approx(20.0)
 
 
+def test_pcr_mm_rejects_positional_arguments():
+    # This module & ngs.py carry copies of pcr_mm(), & clone.py's took template_uL
+    # before template. Nothing but the keyword kept a call to 1 from drifting onto
+    # another's arguments, so the arguments after primers are keyword-only now.
+    primers = pd.Series([1], index=pd.MultiIndex.from_tuples([("F1", "R1")]))
+    with pytest.raises(TypeError, match="positional"):
+        sanger.pcr_mm(primers, "gDNA", 5)
+    with pytest.raises(TypeError, match="positional"):
+        sanger.pcr_mm_ultra(primers, "gDNA", 5)
+
+
 # --------------------------------------------------------------------------- #
 # pcrs() -- light integration test of plate placement + master mixes + thermocycler
 # --------------------------------------------------------------------------- #
