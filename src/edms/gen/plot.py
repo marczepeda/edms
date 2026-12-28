@@ -454,6 +454,32 @@ document.addEventListener('DOMContentLoaded', function () {{
 
     return output_html
 
+def _tight_layout_with_suptitle(fig):
+    """
+    _tight_layout_with_suptitle(): tight_layout() that leaves room for fig.suptitle().
+
+    tight_layout() packs the axes (subplot titles included) to the top of the
+    figure and ignores the figure title, so a suptitle lands on top of the first
+    row's subplot titles. Lay the axes out first, measure where the figure title
+    actually sits, then lay them out again inside a rect that stops below it.
+
+    Parameters:
+    fig (matplotlib.figure.Figure): Figure to lay out.
+    """
+    fig.tight_layout()
+    sup = getattr(fig, '_suptitle', None)
+    if sup is None or not sup.get_text():
+        return
+    try:
+        fig.canvas.draw()
+        bb = sup.get_window_extent(renderer=fig.canvas.get_renderer())
+        height = float(fig.bbox.height)
+        top = (bb.y0 - 0.3 * bb.height) / height   # title's bottom, less a small gap
+        if 0.5 < top < 1.0:
+            fig.tight_layout(rect=(0, 0, 1, top))
+    except Exception:
+        pass
+
 def save_fig(file: str | None, fig=None, dpi: int = 0, transparent: bool = True, PDB_pt: str = None, icon: str = 'python') -> None:
     """
     save_fig(): save static image and optionally interactive HTML or JSON via mpld3.
@@ -476,7 +502,7 @@ def save_fig(file: str | None, fig=None, dpi: int = 0, transparent: bool = True,
 
     try:
         if not fig.subfigs: # tight_layout would replace a composite figure's layout engine
-            fig.tight_layout()
+            _tight_layout_with_suptitle(fig)
     except Exception:
         pass
 
@@ -2606,9 +2632,17 @@ def scat(graph: str, df: pd.DataFrame | str, x: str, y: str,
                 title=title
             )
 
-            if panel_title != '':
+            # Correlation annotation (from _draw_panel) and the subplot title are
+            # both written to the axis title; keep both by stacking them.
+            corr_title = title_sub if (graph == 'scat' and corr_method is not None) else ''
+            if corr_title and panel_title:
+                ax_title = f"{panel_title}\n{corr_title}"
+            else:
+                ax_title = panel_title or corr_title
+
+            if ax_title != '':
                 ax.set_title(
-                    panel_title,
+                    ax_title,
                     fontsize=title_size,
                     fontweight=title_weight,
                     fontfamily=title_font
@@ -2645,7 +2679,7 @@ def scat(graph: str, df: pd.DataFrame | str, x: str, y: str,
 
     if owns_fig: # The caller saves, shows & closes a provided figure
         # save/show once
-        fig.tight_layout()
+        _tight_layout_with_suptitle(fig)
         _final_save_show(fig, file=file, dpi=dpi, transparent=transparent, PDB_pt=None, icon='scatter', show=show)
     return fig, axes
 
