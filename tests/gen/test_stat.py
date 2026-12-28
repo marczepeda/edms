@@ -426,13 +426,26 @@ def test_icc_oneway_floors_negative_variance_components_at_zero():
     assert out["icc_1_1"] == pytest.approx(0.0)
 
 
-def test_icc_oneway_raises_when_nothing_is_replicated():
-    """Current behaviour, pinned deliberately: with N == k there are no within-entity
-    degrees of freedom and the MSW division is 0/0. It raises rather than returning NaN,
-    so a caller that feeds it an unreplicated table finds out loudly."""
-    singles = pd.DataFrame({"e": ["A", "B"], "v": [1.0, 2.0]})
-    with pytest.raises(ZeroDivisionError):
-        st.icc_oneway(singles, var_col="e", value_col="v")
+def test_icc_oneway_returns_nan_when_nothing_is_replicated():
+    """With N == k there are no within-entity degrees of freedom and the MSW division is
+    0/0. The component is unestimable, not an error: the table comes back with NaN in it."""
+    singles = pd.DataFrame({"e": ["A", "B", "C"], "v": [1.0, 2.0, 3.0]})
+    out = st.icc_oneway(singles, var_col="e", value_col="v").iloc[0]
+    assert out["observations"] == 3 and out["entities"] == 3
+    assert np.isnan(out["var_within"])
+    assert np.isnan(out["var_between"])     # cannot split between from within with neither
+    assert np.isnan(out["icc_1_1"])
+
+
+def test_icc_oneway_reports_what_it_can_with_a_single_entity():
+    """k == 1 kills the between-entity contrast but not the within-entity spread, so the
+    half that is estimable is still reported."""
+    one = pd.DataFrame({"e": ["A", "A", "A"], "v": [1.0, 2.0, 3.0]})
+    out = st.icc_oneway(one, var_col="e", value_col="v").iloc[0]
+    assert out["var_within"] == pytest.approx(1.0)   # SSW = 2 over N-k = 2
+    assert np.isnan(out["var_between"])
+    assert np.isnan(out["n0"])
+    assert np.isnan(out["icc_1_1"])
 
 
 def test_shrink_estimates_hand_computed():
@@ -480,6 +493,43 @@ def test_shrink_estimates_gives_a_singleton_an_error_bar():
     assert out.loc["C", "se"] == pytest.approx(np.sqrt(5.0 / 1))
     assert out.loc["A", "se"] == pytest.approx(np.sqrt(5.0 / 2))
     assert out.loc["C", "ci_upper"] > out.loc["C", "ci_lower"]
+
+
+def test_shrink_estimates_survives_an_unreplicated_table():
+    """Nothing is measured twice, so there is no noise estimate and no shrinkage -- but the
+    raw means are still well defined and still come back."""
+    singles = pd.DataFrame({"e": ["A", "B", "C"], "v": [1.0, 2.0, 3.0]})
+    out = st.shrink_estimates(singles, var_col="e", value_col="v").set_index("e")
+    assert list(out["mean"]) == [1.0, 2.0, 3.0]
+    assert out["se"].isna().all()
+    assert out["shrink_factor"].isna().all()
+    assert out["shrunk"].isna().all()
+
+
+def test_shrink_estimates_does_not_read_unestimable_as_no_difference():
+    """The distinction that matters: shrink_factor 0 means the entities genuinely do not
+    differ, so every estimate IS the grand mean. NaN means nobody can tell. Collapsing an
+    unreplicated table onto its grand mean would be the loudest claim from the least data."""
+    singles = pd.DataFrame({"e": ["A", "B", "C"], "v": [1.0, 2.0, 3.0]})
+    unestimable = st.shrink_estimates(singles, var_col="e", value_col="v")
+    assert not (unestimable["shrink_factor"] == 0.0).any()
+
+    # ... whereas replicated entities that really do agree give 0 and the grand mean
+    agree = pd.DataFrame({"e": ["A", "A", "B", "B"], "v": [1.0, 3.0, 1.0, 3.0]})
+    estimated = st.shrink_estimates(agree, var_col="e", value_col="v")
+    assert (estimated["shrink_factor"] == 0.0).all()
+    assert estimated["shrunk"].apply(lambda v: v == pytest.approx(2.0)).all()
+
+
+def test_shrink_estimates_keeps_the_error_bar_it_can_still_compute():
+    """One entity measured 3 times: the within-entity noise is estimable even though the
+    between-entity variance is not, so `se` survives while the shrinkage does not."""
+    one = pd.DataFrame({"e": ["A", "A", "A"], "v": [1.0, 2.0, 3.0]})
+    out = st.shrink_estimates(one, var_col="e", value_col="v").iloc[0]
+    assert out["se"] == pytest.approx(np.sqrt(1.0 / 3))
+    assert out["ci_upper"] > out["ci_lower"]
+    assert np.isnan(out["shrink_factor"])
+    assert np.isnan(out["shrunk"])
 
 
 # --------------------------------------------------------------------------- #

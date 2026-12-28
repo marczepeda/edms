@@ -1196,6 +1196,10 @@ def icc_oneway(df: pd.DataFrame | str, var_col: str, value_col: str,
     file (str, optional): output file path
 
     Dependencies: pandas, numpy, & io
+
+    Note: a variance component that cannot be estimated comes back as NaN rather than
+          raising -- `var_between` with 1 entity, `var_within` with no entity measured
+          twice, & `icc_1_1` whenever either is missing.
     '''
     if type(df) == str:
         df = io.get(pt=df)
@@ -1213,17 +1217,28 @@ def icc_oneway(df: pd.DataFrame | str, var_col: str, value_col: str,
 
     ssb = float((n_i * (mean_i - grand) ** 2).sum())
     ssw = float(((df[value_col] - df[var_col].map(g.mean())) ** 2).sum())
-    msb = ssb / (k - 1)
-    msw = ssw / (N - k)
+    # Both mean squares are 0/0 in a degenerate table, & neither quantity exists to be
+    # estimated there: k==1 leaves no contrast between entities, & N==k leaves no replicate
+    # to measure spread within one. Each is NaN rather than an exception, so a caller handed
+    # an unreplicated table still gets its table back with the unestimable parts marked.
+    msb = ssb / (k - 1) if k > 1 else np.nan
+    msw = ssw / (N - k) if N > k else np.nan
 
-    n0 = (N - (n_i ** 2).sum() / N) / (k - 1)   # adjusted group size (unbalanced)
-    var_b = max((msb - msw) / n0, 0.0)          # variance components cannot be negative
+    n0 = (N - (n_i ** 2).sum() / N) / (k - 1) if k > 1 else np.nan # adjusted group size (unbalanced)
+    if np.isfinite(msb) and np.isfinite(msw):
+        var_b = max((msb - msw) / n0, 0.0)      # variance components cannot be negative
+    else:
+        var_b = np.nan                          # separating between from within needs both
+
+    icc = np.nan
+    if np.isfinite(var_b) and np.isfinite(msw) and (var_b + msw):
+        icc = var_b / (var_b + msw)
 
     summary = pd.DataFrame({
         'observations': [N], 'entities': [k], 'n0': [n0],
         'var_between': [var_b], 'var_within': [msw],
         'std_between': [np.sqrt(var_b)], 'std_within': [np.sqrt(msw)],
-        'icc_1_1': [var_b / (var_b + msw) if (var_b + msw) else np.nan]})
+        'icc_1_1': [icc]})
 
     if file is not None:
         io.save(obj=summary, file=file)
@@ -1294,6 +1309,11 @@ def shrink_estimates(df: pd.DataFrame | str, var_col: str, value_col: str,
     Note: `se` uses the pooled within-group noise rather than each group's own replicates,
           so singletons get an error bar and n=2/3 groups avoid 1-2 df noise. This is only
           valid when replication is unrelated to the measurement; check replication_bias().
+
+    Note: `n` and `mean` are always returned. Everything downstream of a variance component
+          icc_oneway() could not estimate is NaN -- with nothing measured twice there is no
+          within-group noise, so no error bar and no shrinkage. A `shrink_factor` of 0 is a
+          finding (the entities do not differ); NaN means the data cannot say.
     '''
     # Get dataframe from file path if needed
     if type(df) == str:
@@ -1318,7 +1338,15 @@ def shrink_estimates(df: pd.DataFrame | str, var_col: str, value_col: str,
     out['ci_upper'] = out['mean'] + z * out['se']
 
     # Shrunk (BLUP) estimates: grand mean + shrink_factor*(group mean - grand mean)
-    out['shrink_factor'] = var_b / (var_b + var_w / out['n']) if var_b > 0 else 0.0
+    # `var_b > 0` alone would read an unestimable NaN as 0 & shrink every entity all the
+    # way onto the grand mean -- the loudest possible answer from the least information.
+    # Keep the 2 apart: 0 means the entities really do not differ, NaN means nobody can say.
+    if not (np.isfinite(var_b) and np.isfinite(var_w)):
+        out['shrink_factor'] = np.nan
+    elif var_b > 0:
+        out['shrink_factor'] = var_b / (var_b + var_w / out['n'])
+    else:
+        out['shrink_factor'] = 0.0
     out['shrunk'] = grand + out['shrink_factor'] * (out['mean'] - grand)
     out['shrunk_se'] = np.sqrt(out['shrink_factor'] * var_w / out['n'])
     out['shrunk_ci_lower'] = out['shrunk'] - z * out['shrunk_se']
