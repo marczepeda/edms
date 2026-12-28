@@ -132,6 +132,63 @@ from ..utils import memory_timer, mkdir, load_resource_csv
 from .. import config
 from ..gen.plot import _facet_values, _facet_values, _subset_for_facet, _norm_axis_dims, _axis_dims_share, _facet_panel_dims, _is_faceted, _facet_axis_labels, _handle_panel_legend, _hide_inner_axis_labels, _make_figure_legend, _final_save_show, re_un_cap, _subplot_title, autoscale_xy
 
+# FASTQ files come plain or gzipped. Everything that opens one goes through fastq_open() & names it
+# with fastq_stem(), so the if/elif pairs that used to mirror each other -- 1 arm for .fastq.gz, 1
+# for .fastq, the same body in both -- are 1 arm again & a fix lands in 1 place.
+FASTQ_SUFS = ('.fastq.gz','.fastq') # Longest 1st, so .fastq.gz is stripped whole rather than as .gz left over
+
+def fastq_open(path, mode: str="rt"):
+    '''
+    fastq_open(): open a plain or gzipped fastq file
+
+    Parameters:
+    path (str): fastq file path; a .gz suffix is what picks gzip, so an output path names its own format
+    mode (str, optional): mode to open the file with, text in either case (Default: 'rt')
+
+    Dependencies: gzip
+    '''
+    path = str(path)
+
+    if path.endswith(".gz"):
+        return gzip.open(path, mode)
+
+    return open(path, mode)
+
+def fastq_stem(file: str) -> str | None:
+    '''
+    fastq_stem(): fastq file's name without its suffix, or None if it is not a fastq file
+
+    Parameters:
+    file (str): fastq file name
+
+    Dependencies: FASTQ_SUFS
+    '''
+    for suf in FASTQ_SUFS:
+        if file.endswith(suf):
+            return file[:-len(suf)]
+
+    return None # Not a fastq file; the caller decides what to do about it
+
+def strip_fastq_suffix(path):
+    '''
+    strip_fastq_suffix(): file's name without any of the fastq suffixes, .fq ones included
+
+    Parameters:
+    path (str): file path
+
+    Dependencies: pathlib.Path
+
+    Unlike fastq_stem(), this never returns None: a name it does not recognize comes back without
+    its last suffix, which is what the expected-errors split wants for naming its output files.
+    '''
+    name = Path(path).name
+
+    for suffix in [".fastq.gz", ".fq.gz", ".fastq", ".fq"]:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+
+    return Path(path).stem
+
 # Supporting methods
 def fuzzy_substring_search(text: str, pattern: str, max_distance: int):
     """
@@ -177,7 +234,7 @@ def _iter_fastq_files(root: str) -> Iterable[str]:
     """
     for dirpath, _, filenames in os.walk(root):
         for fn in filenames:
-            if fn.endswith(".fastq") or fn.endswith(".fastq.gz"):
+            if fn.endswith(FASTQ_SUFS):
                 yield os.path.join(dirpath, fn)
 
 def _natural_sorted_paths(paths: list[str], key_root: str | None = None) -> list[str]:
@@ -286,23 +343,11 @@ def revcom_fastqs(in_dir: str, out_dir: str= './revcom_fastqs'):
 
     for filename in os.listdir(in_dir): # Find all .fastq.gz & .fastq files in the input directory
 
-        if filename.endswith(".fastq.gz"):
-            input_fastq_gz = os.path.join(in_dir, filename)
-            output_fastq_gz = os.path.join(out_dir, filename)
-            print(f"Processing {filename}...")
-            with gzip.open(input_fastq_gz, "rt") as infile, gzip.open(output_fastq_gz, "wt") as outfile:
-                for record in SeqIO.parse(infile, "fastq"):
-                    reverse_complement_seq = record.seq.reverse_complement() # Compute the reverse complement of the sequence
-                    reverse_complement_record = record[:] # Create a new record with the reverse complement sequence
-                    reverse_complement_record.seq = reverse_complement_seq # Write the new record to the output file
-                    SeqIO.write(reverse_complement_record, outfile, "fastq")
-            print(f"Saved reverse complement to {output_fastq_gz}")
-        
-        elif filename.endswith(".fastq"):
+        if filename.endswith(FASTQ_SUFS): # The output keeps the input's name, so a gzipped fastq stays gzipped
             input_fastq = os.path.join(in_dir, filename)
             output_fastq = os.path.join(out_dir, filename)
             print(f"Processing {filename}...")
-            with open(input_fastq, "r") as infile, open(output_fastq, "w") as outfile:
+            with fastq_open(input_fastq, "rt") as infile, fastq_open(output_fastq, "wt") as outfile:
                 for record in SeqIO.parse(infile, "fastq"):
                     reverse_complement_seq = record.seq.reverse_complement() # Compute the reverse complement of the sequence
                     reverse_complement_record = record[:] # Create a new record with the reverse complement sequence
@@ -357,18 +402,15 @@ def comb_fastqs(in_dir: str, out_dir: str= './combine_fastqs', out_file: str | N
 
         out_path = os.path.join(out_dir, out_file)
 
-        if out_file.endswith(".fastq.gz"):
-            open_out = lambda p: gzip.open(p, "wt")
-        elif out_file.endswith(".fastq"):
-            open_out = lambda p: open(p, "wt")
-        else:
+        if not out_file.endswith(FASTQ_SUFS):
             raise ValueError("out_file needs .fastq or .fastq.gz suffix")
+        open_out = lambda p: fastq_open(p, "wt") # The suffix checked just above is what picks gzip
 
         # Only files directly under in_dir
         in_paths = []
         for name in os.listdir(in_dir):
             pth = os.path.join(in_dir, name)
-            if os.path.isfile(pth) and (name.endswith(".fastq") or name.endswith(".fastq.gz")):
+            if os.path.isfile(pth) and name.endswith(FASTQ_SUFS):
                 in_paths.append(pth)
 
         in_paths = _natural_sorted_paths(in_paths)  # natural sort by basename
@@ -377,14 +419,9 @@ def comb_fastqs(in_dir: str, out_dir: str= './combine_fastqs', out_file: str | N
             for in_path in in_paths:
                 in_name = os.path.basename(in_path)
                 print(f"Processing {in_name}...")
-                if in_name.endswith(".fastq.gz"):
-                    with gzip.open(in_path, "rt") as handle:
-                        for line in handle:
-                            out.write(line)
-                else:  # .fastq
-                    with open(in_path, "r") as handle:
-                        for line in handle:
-                            out.write(line)
+                with fastq_open(in_path, "rt") as handle:
+                    for line in handle:
+                        out.write(line)
         return
 
     # --------------------------------------------
@@ -408,23 +445,15 @@ def comb_fastqs(in_dir: str, out_dir: str= './combine_fastqs', out_file: str | N
         # natural sort by relpath within the subdir for stable, intuitive ordering
         fastq_paths = _natural_sorted_paths(fastq_paths, key_root=subdir_path)
 
-        if recursive_zip:
-            open_out = lambda p: gzip.open(p, "wt")
-        else:
-            open_out = lambda p: open(p, "wt")
+        open_out = lambda p: fastq_open(p, "wt") # out_fname above already carries the suffix recursive_zip asks for
 
         with open_out(out_path) as out:
             for in_path in fastq_paths:
                 rel = os.path.relpath(in_path, start=subdir_path)
                 print(f"  adding {rel} ...")
-                if in_path.endswith(".fastq.gz"):
-                    with gzip.open(in_path, "rt") as handle:
-                        for line in handle:
-                            out.write(line)
-                else:  # .fastq
-                    with open(in_path, "r") as handle:
-                        for line in handle:
-                            out.write(line)
+                with fastq_open(in_path, "rt") as handle:
+                    for line in handle:
+                        out.write(line)
 
 def split_fastqs_by_expected_errors(
     indir: str | Path,
@@ -452,31 +481,6 @@ def split_fastqs_by_expected_errors(
     Supports: .fastq, .fq, .fastq.gz, .fq.gz
     """
     # Supporting methods
-    def strip_fastq_suffix(path):
-        """
-        Remove FASTQ-related suffixes from filename.
-        """
-        name = Path(path).name
-
-        for suffix in [".fastq.gz", ".fq.gz", ".fastq", ".fq"]:
-            if name.endswith(suffix):
-                return name[: -len(suffix)]
-
-        return Path(path).stem
-
-
-    def fastq_open(path, mode="rt"):
-        """
-        Open plain or gzipped FASTQ.
-        """
-        path = str(path)
-
-        if path.endswith(".gz"):
-            return gzip.open(path, mode)
-
-        return open(path, mode)
-
-
     def split_fastq_by_expected_errors(
         fastq_path,
         output_ee0,
@@ -651,59 +655,33 @@ def count_motif(fastq_dir: str, pattern: str, out_dir: str, motif: str="motif",
         missing_motif = 0
         reads = pd.DataFrame() 
 
-        if fastq_file.endswith(".fastq.gz"): # Compressed fastq
-            fastq_name = fastq_file[:-len(".fastq.gz")] # Get fastq name
-            with gzip.open(os.path.join(fastq_dir,fastq_file), 'rt') as handle:
-                for r,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads
-                    
-                    # Find all substrings that resemble 'pattern' within the Levenshtein 'max_distance'.
-                    read = fuzzy_substring_search(text=str(record.seq),pattern=pattern,max_distance=max_distance)
-                    
-                    # Retain the substring with the smallest Levenshtein distance to 'pattern'. 
-                    if len(read)==0: # No substring
-                        missing_motif += 1
-                        read.loc[0] = [pattern, "N"*len(pattern), -1, -1, -1]
-                    else: # Found substring(s)
-                        has_motif += 1
-                        read = read[read['distance']==min(read['distance'])] # Smallest Levenshtein distance
-                        read = read.iloc[:1] # Isolate first instance 
-                    read['read'] = [r+1] # Add read index
-                    reads = pd.concat([reads,read]).reset_index(drop=True)
-
-                    # Processing status and down sample to reduce computation
-                    if len(reads)%10000==0: 
-                        print(f"Processed {len(reads)} reads")
-                    if (len(reads)+1>max_reads) & (max_reads!=0): 
-                        break
-                 
-        elif fastq_file.endswith(".fastq"): # Uncompressed fastq
-            fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
-            with open(os.path.join(fastq_dir,fastq_file), 'r') as handle:
-                for r,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads 
-
-                    # Find all substrings that resemble 'pattern' within the Levenshtein 'max_distance'.
-                    read = fuzzy_substring_search(text=str(record.seq),pattern=pattern,max_distance=max_distance)
-                    
-                    # Retain the substring with the smallest Levenshtein distance to 'pattern'. 
-                    if len(read)==0: # No substring
-                        missing_motif += 1
-                        read.loc[0] = [pattern, "N"*len(pattern), -1, -1, -1]
-                    else: # Found substring(s)
-                        has_motif += 1
-                        read = read[read['distance']==min(read['distance'])] # Smallest Levenshtein distance
-                        read = read.iloc[:1] # Isolate first instance 
-                    read['read'] = [r+1] # Add read index
-                    reads = pd.concat([reads,read]).reset_index(drop=True)
-
-                    # Processing status and down sample to reduce computation
-                    if len(reads)%10000==0: 
-                        print(f"Processed {len(reads)} reads")
-                    if (len(reads)+1>max_reads) & (max_reads!=0): 
-                        break
-        
-        else: # Not a fastq file
+        fastq_name = fastq_stem(fastq_file) # Get fastq name
+        if fastq_name is None: # Not a fastq file
             print("Not a fastq file")
-            continue         
+            continue
+
+        with fastq_open(os.path.join(fastq_dir,fastq_file)) as handle:
+            for r,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads
+                
+                # Find all substrings that resemble 'pattern' within the Levenshtein 'max_distance'.
+                read = fuzzy_substring_search(text=str(record.seq),pattern=pattern,max_distance=max_distance)
+                
+                # Retain the substring with the smallest Levenshtein distance to 'pattern'. 
+                if len(read)==0: # No substring
+                    missing_motif += 1
+                    read.loc[0] = [pattern, "N"*len(pattern), -1, -1, -1]
+                else: # Found substring(s)
+                    has_motif += 1
+                    read = read[read['distance']==min(read['distance'])] # Smallest Levenshtein distance
+                    read = read.iloc[:1] # Isolate first instance 
+                read['read'] = [r+1] # Add read index
+                reads = pd.concat([reads,read]).reset_index(drop=True)
+
+                # Processing status and down sample to reduce computation
+                if len(reads)%10000==0: 
+                    print(f"Processed {len(reads)} reads")
+                if (len(reads)+1>max_reads) & (max_reads!=0): 
+                    break
         
         # Update memories & stats: # of reads with(out) the region
         print(f'{fastq_name}:\t{len(reads)} reads\t=>\t{has_motif} has motif;\t{missing_motif} missing motif')
@@ -1503,11 +1481,8 @@ def count_region(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     for fastq_file in os.listdir(fastq_dir): # Iterate through fastq files
         
         print(f"Processing {fastq_file}...") # Get reads
-        if fastq_file.endswith(".fastq.gz"): # Compressed fastq
-            fastq_name = fastq_file[:-len(".fastq.gz")] # Get fastq name
-        elif fastq_file.endswith(".fastq"): # Uncompressed fastq
-            fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
-        else: # Not a fastq file
+        fastq_name = fastq_stem(fastq_file) # Get fastq name
+        if fastq_name is None: # Not a fastq file
             print("Not a fastq file")
             continue
         if _align_skip(out_dir=out_dir, fastq_name=fastq_name, resume=resume): # Done by an earlier run
@@ -1631,11 +1606,8 @@ def count_alignments(df_ref: pd.DataFrame | str, align_col: str, id_col: str,
     for fastq_file in os.listdir(fastq_dir): # Iterate through fastq files
         
         print(f"Processing {fastq_file}...") # Get reads
-        if fastq_file.endswith(".fastq.gz"): # Compressed fastq
-            fastq_name = fastq_file[:-len(".fastq.gz")] # Get fastq name
-        elif fastq_file.endswith(".fastq"): # Uncompressed fastq
-            fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
-        else: # Not a fastq file
+        fastq_name = fastq_stem(fastq_file) # Get fastq name
+        if fastq_name is None: # Not a fastq file
             print("Not a fastq file")
             continue
         if _align_skip(out_dir=out_dir, fastq_name=fastq_name, resume=resume): # Done by an earlier run
@@ -2606,7 +2578,7 @@ def _iter_fastq_regions(fastq_dir: str, fastq_file: str, tally: dict, align_dims
                                        length (Default: False)
     """
     pt = os.path.join(fastq_dir,fastq_file)
-    handle = gzip.open(pt, "rt") if fastq_file.endswith(".gz") else open(pt, "r")
+    handle = fastq_open(pt)
     try:
         for i,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads & isolate region between motifs
 
@@ -3221,11 +3193,8 @@ def count_signatures(df_ref: pd.DataFrame | str, signature_col: str, id_col: str
         # Counted by _iter_fastq_regions() as it reads, because nothing holds the whole file now
         tally = {'reads': 0, 'processed': 0, 'regions': 0, 'missing5': 0, 'missing3': 0, 'overlap53': 0}
         
-        if fastq_file.endswith(".fastq.gz"): # Compressed fastq
-            fastq_name = fastq_file[:-len(".fastq.gz")] # Get fastq name
-        elif fastq_file.endswith(".fastq"): # Uncompressed fastq
-            fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
-        else: # Not a fastq file
+        fastq_name = fastq_stem(fastq_file) # Get fastq name
+        if fastq_name is None: # Not a fastq file
             print(f"Processing {fastq_file}...")
             print("Not a fastq file")
             continue
@@ -4399,34 +4368,20 @@ def get_fastqs(in_dir: str, qall:int=10, qavg:int=30, qtrim:int=0, qmask:int=0, 
         seqsN=[]
         phred_scores=[]
 
-        if fastq_file.endswith(".fastq.gz"): # Compressed fastq
-            fastq_name = fastq_file[:-len(".fastq.gz")] # Get fastq name
-            with gzip.open(os.path.join(in_dir,fastq_file), "rt") as handle:
-
-                for r,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads
-                    reads=r+1
-                    record_id,record_seq,record_seqN,record_scores,alls,avgs,trims,masks = trim_filter(record,qall,qavg,qtrim,qmask,alls,avgs,trims,masks) # Trim & filter
-                    if record_id is not None: # Save id, sequence, & quality scores
-                        ids.append(record_id) 
-                        seqs.append(record_seq)
-                        seqsN.append(record_seqN)
-                        phred_scores.append(record_scores)
-
-        elif fastq_file.endswith(".fastq"): # Uncompressed fastq
-            fastq_name = fastq_file[:-len(".fastq")] # Get fastq name
-            with open(os.path.join(in_dir,fastq_file), "r") as handle:
-
-                for r,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads
-                    reads=r+1
-                    record_id,record_seq,record_seqN,record_scores,alls,avgs,trims,masks = trim_filter(record,qall,qavg,qtrim,qmask,alls,avgs,trims,masks) # Trim & filter
-                    if record_id is not None: # Save id, sequence, sequence masked, & quality scores
-                        ids.append(record_id) 
-                        seqs.append(record_seq)
-                        seqsN.append(record_seqN)
-                        phred_scores.append(record_scores)
-        
-        else: # Not a fastq file
+        fastq_name = fastq_stem(fastq_file) # Get fastq name
+        if fastq_name is None: # Not a fastq file
             continue
+
+        with fastq_open(os.path.join(in_dir,fastq_file)) as handle:
+
+            for r,record in enumerate(SeqIO.parse(handle, "fastq")): # Parse reads
+                reads=r+1
+                record_id,record_seq,record_seqN,record_scores,alls,avgs,trims,masks = trim_filter(record,qall,qavg,qtrim,qmask,alls,avgs,trims,masks) # Trim & filter
+                if record_id is not None: # Save id, sequence, sequence masked, & quality scores
+                    ids.append(record_id) 
+                    seqs.append(record_seq)
+                    seqsN.append(record_seqN)
+                    phred_scores.append(record_scores)
 
         fastqs[fastq_name]=pd.DataFrame({'id':ids, # Add dataframe to dictionary 
                                          'seq':seqs,
