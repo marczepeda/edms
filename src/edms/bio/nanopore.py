@@ -473,6 +473,7 @@ class Config:
     _THRESHOLDS = {'min_reads': 10, 'good_reads': 100, 'amb_frac': 0.3,
                    'backbone_identity': 0.99, 'artifact_strong_phred': 40,
                    'artifact_strong_errors': 5, 'artifact_weak_phred': 20,
+                   'artifact_large_indel': 20,
                    'rescue_k': 25, 'rescue_min_reads': 10, 'foreign_min_reads': 10}
 
     def __post_init__(self):
@@ -948,6 +949,36 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
     return df
 
 
+def _call(qs: list, errors: int, agree: str, want_len: int,
+          delta: int, th: dict) -> str:
+    '''
+    _call(): is this difference real, consensus smoothing, or not yet decidable
+
+    Parameters:
+    qs (list, required): consensus phred over the element window
+    errors (int, required): differences counted in that element
+    agree (str, required): 'yes', 'no', or '' when the without-prior consensus
+                           could not be located and so says nothing either way
+    want_len (int, required): length of the expected element
+    delta (int, required): consensus length minus reference length
+    th (dict, required): thresholds
+    '''
+    strong = qs and min(qs) >= th['artifact_strong_phred']
+    weak = qs and min(qs) >= th['artifact_weak_phred']
+    if strong and want_len and errors > th['artifact_strong_errors']:
+        call = 'real'
+    elif weak and agree == 'yes':
+        call = 'real'
+    elif weak or agree == 'yes':
+        call = 'uncertain'
+    else:
+        call = 'likely_artifact'
+    # a big length change that nothing corroborates is Sanger's to settle
+    if call == 'real' and agree != 'yes' and abs(delta) >= th['artifact_large_indel']:
+        call = 'uncertain'
+    return call
+
+
 def artifacts(cfg: Config) -> pd.DataFrame:
     '''
     artifacts(): is a flagged difference real, or consensus smoothing
@@ -960,6 +991,17 @@ def artifacts(cfg: Config) -> pd.DataFrame:
          difference that survives both is not the prior's doing
 
     A difference that is high-quality AND present in both consensuses is real.
+
+    One exception overrides the pair of them.  A consensus short or long by tens
+    of bases is more often the assembler collapsing a region than a real indel:
+    an oligo synthesis error is a base or three, not fifty.  Phred says nothing
+    useful there, because the bases either side of a collapse are called just as
+    confidently as any other.  So a length difference of at least
+    `artifact_large_indel` that the without-prior consensus does not corroborate
+    is `uncertain` however clean the quality looks, which sends the clone to
+    Sanger rather than to the bin.  MUZ380 round 1 called eMUZ380_4 real on 284
+    reads and an indel of -55; re-sequencing the same DNA found a perfect
+    insert.
     The element examined is the last critical element of the cassette, the one
     that carries the edit.
 
@@ -1013,6 +1055,7 @@ def artifacts(cfg: Config) -> pd.DataFrame:
                         break
 
             errors = int(j[f'{target.name}_errors'])
+            delta = len(wp) - len(ref)
             row = {'group_name': group, 'reference': stem,
                    'junction_verdict': j['junction_verdict']}
             for e in cas.critical:
@@ -1022,16 +1065,11 @@ def artifacts(cfg: Config) -> pd.DataFrame:
                 f'{target.name}_min_phred': min(qs) if qs else '',
                 f'{target.name}_mean_phred': round(sum(qs) / len(qs), 1) if qs else '',
                 'no_prior_agrees': agree,
+                'plasmid_len_delta': delta,
                 f'expected_{target.name}': want, f'observed_{target.name}': got,
                 # A handful of differences at high phred could still be the
                 # consensus smoothing over a noisy column; dozens of them cannot.
-                'call': ('real' if (qs and min(qs) >= th['artifact_strong_phred']
-                                    and len(want) and errors > th['artifact_strong_errors'])
-                         else 'real' if (qs and min(qs) >= th['artifact_weak_phred']
-                                         and agree == 'yes')
-                         else 'uncertain' if (qs and min(qs) >= th['artifact_weak_phred']
-                                              or agree == 'yes')
-                         else 'likely_artifact'),
+                'call': _call(qs, errors, agree, len(want), delta, th),
             })
             out.append(row)
 

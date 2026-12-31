@@ -460,6 +460,32 @@ def test_master_covers_only_the_wells_a_gathered_round_sequenced(run_dir):
     assert set(df["pool"]) == {"gathered"}
 
 
+TH = {"artifact_strong_phred": 40, "artifact_strong_errors": 5,
+      "artifact_weak_phred": 20, "artifact_large_indel": 20}
+
+
+def test_call_is_real_for_a_confident_difference():
+    assert n._call([50] * 30, 8, "", 30, 0, TH) == "real"
+
+
+def test_call_downgrades_a_large_uncorroborated_indel():
+    # eMUZ380_4: 284 reads, phred 50, 55 bases missing, nothing to corroborate
+    # it -- and re-sequencing the same DNA found a perfect insert
+    assert n._call([50] * 30, 8, "", 30, -55, TH) == "uncertain"
+
+
+def test_call_keeps_a_large_indel_the_no_prior_consensus_confirms():
+    assert n._call([50] * 30, 8, "yes", 30, -55, TH) == "real"
+
+
+def test_call_keeps_a_small_indel():
+    assert n._call([50] * 30, 8, "", 30, -9, TH) == "real"
+
+
+def test_call_is_an_artifact_without_quality_or_agreement():
+    assert n._call([5] * 30, 8, "no", 30, 0, TH) == "likely_artifact"
+
+
 def test_designs_split_the_insert_into_elements(run_dir):
     cfg = n.load_config(_config(run_dir))
     lib = n.designs(cfg)
