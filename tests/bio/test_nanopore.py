@@ -418,6 +418,74 @@ def test_pool_of_formats_the_pool_name(run_dir):
     assert n.pool_of(cfg, 1, "B") == "p1-2"
 
 
+def _with_pools(run_dir, mixes):
+    """A config whose pools come from a sheet rather than the plate row."""
+    (run_dir / "repick.csv").write_text(
+        "nanopore_name,plasmid_mix\n"
+        + "".join(f'{pool},"{list(nums)}"\n' for pool, nums in mixes.items()))
+    plate = {"sheet": "plate.csv", "rows": "AB", "n_cols": 2,
+             "block_regex": r"96-well\s+(\d+)", "pool_format": "p{plate}-{row_index}",
+             "not_picked": "not_picked.csv",
+             "pools": {"sheet": "repick.csv"}}
+    return n.load_config(_config(run_dir, plate=plate))
+
+
+def test_pool_lookup_is_empty_without_a_pools_sheet(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    assert n.pool_lookup(cfg) == {}
+
+
+def test_pool_lookup_reads_the_sheet(run_dir):
+    cfg = _with_pools(run_dir, {"gathered": [1, 3]})
+    assert n.pool_lookup(cfg) == {"d1": "gathered", "d3": "gathered"}
+
+
+def test_pool_of_prefers_the_sheet_over_the_row(run_dir):
+    cfg = _with_pools(run_dir, {"gathered": [1, 3]})
+    # d3 sits in row B, which the format would call p1-2
+    assert n.pool_of(cfg, 1, "B", "d3") == "gathered"
+
+
+def test_pool_of_falls_back_for_a_design_the_sheet_omits(run_dir):
+    cfg = _with_pools(run_dir, {"gathered": [1]})
+    assert n.pool_of(cfg, 1, "B", "d4") == "p1-2"
+
+
+def test_master_covers_only_the_wells_a_gathered_round_sequenced(run_dir):
+    cfg = _with_pools(run_dir, {"gathered": [1, 3]})
+    for stage in (n.qc, n.cassette_qc, n.artifacts):
+        stage(cfg)
+    df = n.master(cfg)
+    assert sorted(df["design"]) == ["d1", "d3"]
+    assert set(df["pool"]) == {"gathered"}
+
+
+TH = {"artifact_strong_phred": 40, "artifact_strong_errors": 5,
+      "artifact_weak_phred": 20, "artifact_large_indel": 20}
+
+
+def test_call_is_real_for_a_confident_difference():
+    assert n._call([50] * 30, 8, "", 30, 0, TH) == "real"
+
+
+def test_call_downgrades_a_large_uncorroborated_indel():
+    # eMUZ380_4: 284 reads, phred 50, 55 bases missing, nothing to corroborate
+    # it -- and re-sequencing the same DNA found a perfect insert
+    assert n._call([50] * 30, 8, "", 30, -55, TH) == "uncertain"
+
+
+def test_call_keeps_a_large_indel_the_no_prior_consensus_confirms():
+    assert n._call([50] * 30, 8, "yes", 30, -55, TH) == "real"
+
+
+def test_call_keeps_a_small_indel():
+    assert n._call([50] * 30, 8, "", 30, -9, TH) == "real"
+
+
+def test_call_is_an_artifact_without_quality_or_agreement():
+    assert n._call([5] * 30, 8, "no", 30, 0, TH) == "likely_artifact"
+
+
 def test_designs_split_the_insert_into_elements(run_dir):
     cfg = n.load_config(_config(run_dir))
     lib = n.designs(cfg)

@@ -473,6 +473,7 @@ class Config:
     _THRESHOLDS = {'min_reads': 10, 'good_reads': 100, 'amb_frac': 0.3,
                    'backbone_identity': 0.99, 'artifact_strong_phred': 40,
                    'artifact_strong_errors': 5, 'artifact_weak_phred': 20,
+                   'artifact_large_indel': 20,
                    'rescue_k': 25, 'rescue_min_reads': 10, 'foreign_min_reads': 10}
 
     def __post_init__(self):
@@ -948,6 +949,36 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
     return df
 
 
+def _call(qs: list, errors: int, agree: str, want_len: int,
+          delta: int, th: dict) -> str:
+    '''
+    _call(): is this difference real, consensus smoothing, or not yet decidable
+
+    Parameters:
+    qs (list, required): consensus phred over the element window
+    errors (int, required): differences counted in that element
+    agree (str, required): 'yes', 'no', or '' when the without-prior consensus
+                           could not be located and so says nothing either way
+    want_len (int, required): length of the expected element
+    delta (int, required): consensus length minus reference length
+    th (dict, required): thresholds
+    '''
+    strong = qs and min(qs) >= th['artifact_strong_phred']
+    weak = qs and min(qs) >= th['artifact_weak_phred']
+    if strong and want_len and errors > th['artifact_strong_errors']:
+        call = 'real'
+    elif weak and agree == 'yes':
+        call = 'real'
+    elif weak or agree == 'yes':
+        call = 'uncertain'
+    else:
+        call = 'likely_artifact'
+    # a big length change that nothing corroborates is Sanger's to settle
+    if call == 'real' and agree != 'yes' and abs(delta) >= th['artifact_large_indel']:
+        call = 'uncertain'
+    return call
+
+
 def artifacts(cfg: Config) -> pd.DataFrame:
     '''
     artifacts(): is a flagged difference real, or consensus smoothing
@@ -960,6 +991,17 @@ def artifacts(cfg: Config) -> pd.DataFrame:
          difference that survives both is not the prior's doing
 
     A difference that is high-quality AND present in both consensuses is real.
+
+    One exception overrides the pair of them.  A consensus short or long by tens
+    of bases is more often the assembler collapsing a region than a real indel:
+    an oligo synthesis error is a base or three, not fifty.  Phred says nothing
+    useful there, because the bases either side of a collapse are called just as
+    confidently as any other.  So a length difference of at least
+    `artifact_large_indel` that the without-prior consensus does not corroborate
+    is `uncertain` however clean the quality looks, which sends the clone to
+    Sanger rather than to the bin.  MUZ380 round 1 called eMUZ380_4 real on 284
+    reads and an indel of -55; re-sequencing the same DNA found a perfect
+    insert.
     The element examined is the last critical element of the cassette, the one
     that carries the edit.
 
@@ -1013,6 +1055,7 @@ def artifacts(cfg: Config) -> pd.DataFrame:
                         break
 
             errors = int(j[f'{target.name}_errors'])
+            delta = len(wp) - len(ref)
             row = {'group_name': group, 'reference': stem,
                    'junction_verdict': j['junction_verdict']}
             for e in cas.critical:
@@ -1022,16 +1065,11 @@ def artifacts(cfg: Config) -> pd.DataFrame:
                 f'{target.name}_min_phred': min(qs) if qs else '',
                 f'{target.name}_mean_phred': round(sum(qs) / len(qs), 1) if qs else '',
                 'no_prior_agrees': agree,
+                'plasmid_len_delta': delta,
                 f'expected_{target.name}': want, f'observed_{target.name}': got,
                 # A handful of differences at high phred could still be the
                 # consensus smoothing over a noisy column; dozens of them cannot.
-                'call': ('real' if (qs and min(qs) >= th['artifact_strong_phred']
-                                    and len(want) and errors > th['artifact_strong_errors'])
-                         else 'real' if (qs and min(qs) >= th['artifact_weak_phred']
-                                         and agree == 'yes')
-                         else 'uncertain' if (qs and min(qs) >= th['artifact_weak_phred']
-                                              or agree == 'yes')
-                         else 'likely_artifact'),
+                'call': _call(qs, errors, agree, len(want), delta, th),
             })
             out.append(row)
 
@@ -1393,15 +1431,55 @@ def platemap(cfg: Config) -> tuple[dict, dict]:
     return well_of, grid
 
 
-def pool_of(cfg: Config, plate: int, row: str) -> str:
+def pool_lookup(cfg: Config) -> dict:
     '''
-    pool_of(): the pool one plate row was sequenced in
+    pool_lookup(): design -> pool, read from a nanopore sheet
+
+    A first round pools one plate row per sample, so the pool follows from the
+    well and `plate.pool_format` is enough.  A re-pick round gathers wells from
+    anywhere on the plates into a few pools, and then only the sheet knows
+    which pool a design went into.  Configure `plate.pools` with that sheet to
+    use it; without it this returns {} and pool_of() falls back to the format.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: Config.path(), Config.design_name()
+    '''
+    pl = cfg.plate.get('pools')
+    if not pl:
+        return {}
+    pool_col = pl.get('pool_col', 'nanopore_name')
+    mix_col = pl.get('mix_col', 'plasmid_mix')
+    name_format = cfg.designs.get('name_format', '{n}')
+    out = {}
+    with open(cfg.path(pl['sheet']), encoding='utf-8-sig', newline='') as f:
+        for r in csv.DictReader(f):
+            pool = r[pool_col].strip()
+            for n in re.findall(r'\d+', r[mix_col]):
+                out[name_format.format(n=n)] = pool
+    return out
+
+
+def pool_of(cfg: Config, plate: int, row: str, design: str = '',
+            lookup: dict | None = None) -> str:
+    '''
+    pool_of(): the pool a well was sequenced in
 
     Parameters:
     cfg (Config, required): run configuration
     plate (int, required): plate number
     row (str, required): plate row letter
+    design (str, optional): design in the well; only a sheet lookup uses it
+    lookup (dict, optional): design -> pool from pool_lookup(), built once by
+                             the caller rather than per well (Default: None)
+
+    Dependencies: pool_lookup()
     '''
+    if lookup is None:
+        lookup = pool_lookup(cfg)
+    if design and design in lookup:
+        return lookup[design]
     rows_label = cfg.plate.get('rows', 'ABCDEFGH')
     fmt = cfg.plate.get('pool_format', '{plate}-{row_index}')
     return fmt.format(plate=plate, row=row, row_index=rows_label.index(row) + 1)
@@ -1423,6 +1501,9 @@ def master(cfg: Config) -> pd.DataFrame:
     a = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_artifact.csv'))}
     _, grid = platemap(cfg)
     lib = designs(cfg)
+    # a re-pick round sequences a handful of wells from across the plates, so
+    # its master is those wells, not every well on the plate map
+    lookup = pool_lookup(cfg)
 
     # wells where no colony was picked (red on the transformation plate).  These
     # are not clone failures, and keeping them apart is the only way the pass
@@ -1434,7 +1515,9 @@ def master(cfg: Config) -> pd.DataFrame:
 
     out = []
     for (plate, row, col), design in sorted(grid.items()):
-        pool = pool_of(cfg, plate, row)
+        if lookup and design not in lookup:
+            continue
+        pool = pool_of(cfg, plate, row, design, lookup)
         qr, jr, ar = q.get((pool, design), {}), j.get((pool, design), {}), a.get((pool, design), {})
         m = lib.get(design, {})
         rec = {
@@ -1467,7 +1550,7 @@ def master(cfg: Config) -> pd.DataFrame:
         out.append(rec)
 
     df = _write(out, cfg.out('_master.csv'))
-    print(f'{len(out)} wells')
+    print(f'{len(out)} wells' + (f' of {len(grid)} on the plate map' if lookup else ''))
     picked = [r for r in out if r['picked'] == 'yes']
     print(f"{len(out) - len(picked)} wells never picked; "
           f"{sum(r['verdict'].startswith('PASS') for r in picked)}/{len(picked)} picked wells pass")
@@ -1635,8 +1718,10 @@ def plots(cfg: Config) -> None:
     for r in rows:
         r['bucket'] = bucket(r, cas, empty)
 
-    rows_label = ''.join(sorted({r['row'] for r in rows}))
-    n_cols = max(int(r['col']) for r in rows)
+    # a sparse round would otherwise draw a plate as tall and wide as the wells
+    # that happen to be in it, so prefer the plate's own shape
+    rows_label = cfg.plate.get('rows') or ''.join(sorted({r['row'] for r in rows}))
+    n_cols = int(cfg.plate.get('n_cols') or max(int(r['col']) for r in rows))
     plates = sorted({int(r['plate']) for r in rows})
     ncol = 2 if len(plates) > 1 else 1
     nrow = (len(plates) + ncol - 1) // ncol
