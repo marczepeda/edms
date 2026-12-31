@@ -1393,15 +1393,55 @@ def platemap(cfg: Config) -> tuple[dict, dict]:
     return well_of, grid
 
 
-def pool_of(cfg: Config, plate: int, row: str) -> str:
+def pool_lookup(cfg: Config) -> dict:
     '''
-    pool_of(): the pool one plate row was sequenced in
+    pool_lookup(): design -> pool, read from a nanopore sheet
+
+    A first round pools one plate row per sample, so the pool follows from the
+    well and `plate.pool_format` is enough.  A re-pick round gathers wells from
+    anywhere on the plates into a few pools, and then only the sheet knows
+    which pool a design went into.  Configure `plate.pools` with that sheet to
+    use it; without it this returns {} and pool_of() falls back to the format.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: Config.path(), Config.design_name()
+    '''
+    pl = cfg.plate.get('pools')
+    if not pl:
+        return {}
+    pool_col = pl.get('pool_col', 'nanopore_name')
+    mix_col = pl.get('mix_col', 'plasmid_mix')
+    name_format = cfg.designs.get('name_format', '{n}')
+    out = {}
+    with open(cfg.path(pl['sheet']), encoding='utf-8-sig', newline='') as f:
+        for r in csv.DictReader(f):
+            pool = r[pool_col].strip()
+            for n in re.findall(r'\d+', r[mix_col]):
+                out[name_format.format(n=n)] = pool
+    return out
+
+
+def pool_of(cfg: Config, plate: int, row: str, design: str = '',
+            lookup: dict | None = None) -> str:
+    '''
+    pool_of(): the pool a well was sequenced in
 
     Parameters:
     cfg (Config, required): run configuration
     plate (int, required): plate number
     row (str, required): plate row letter
+    design (str, optional): design in the well; only a sheet lookup uses it
+    lookup (dict, optional): design -> pool from pool_lookup(), built once by
+                             the caller rather than per well (Default: None)
+
+    Dependencies: pool_lookup()
     '''
+    if lookup is None:
+        lookup = pool_lookup(cfg)
+    if design and design in lookup:
+        return lookup[design]
     rows_label = cfg.plate.get('rows', 'ABCDEFGH')
     fmt = cfg.plate.get('pool_format', '{plate}-{row_index}')
     return fmt.format(plate=plate, row=row, row_index=rows_label.index(row) + 1)
@@ -1423,6 +1463,9 @@ def master(cfg: Config) -> pd.DataFrame:
     a = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_artifact.csv'))}
     _, grid = platemap(cfg)
     lib = designs(cfg)
+    # a re-pick round sequences a handful of wells from across the plates, so
+    # its master is those wells, not every well on the plate map
+    lookup = pool_lookup(cfg)
 
     # wells where no colony was picked (red on the transformation plate).  These
     # are not clone failures, and keeping them apart is the only way the pass
@@ -1434,7 +1477,9 @@ def master(cfg: Config) -> pd.DataFrame:
 
     out = []
     for (plate, row, col), design in sorted(grid.items()):
-        pool = pool_of(cfg, plate, row)
+        if lookup and design not in lookup:
+            continue
+        pool = pool_of(cfg, plate, row, design, lookup)
         qr, jr, ar = q.get((pool, design), {}), j.get((pool, design), {}), a.get((pool, design), {})
         m = lib.get(design, {})
         rec = {
@@ -1467,7 +1512,7 @@ def master(cfg: Config) -> pd.DataFrame:
         out.append(rec)
 
     df = _write(out, cfg.out('_master.csv'))
-    print(f'{len(out)} wells')
+    print(f'{len(out)} wells' + (f' of {len(grid)} on the plate map' if lookup else ''))
     picked = [r for r in out if r['picked'] == 'yes']
     print(f"{len(out) - len(picked)} wells never picked; "
           f"{sum(r['verdict'].startswith('PASS') for r in picked)}/{len(picked)} picked wells pass")
@@ -1635,8 +1680,10 @@ def plots(cfg: Config) -> None:
     for r in rows:
         r['bucket'] = bucket(r, cas, empty)
 
-    rows_label = ''.join(sorted({r['row'] for r in rows}))
-    n_cols = max(int(r['col']) for r in rows)
+    # a sparse round would otherwise draw a plate as tall and wide as the wells
+    # that happen to be in it, so prefer the plate's own shape
+    rows_label = cfg.plate.get('rows') or ''.join(sorted({r['row'] for r in rows}))
+    n_cols = int(cfg.plate.get('n_cols') or max(int(r['col']) for r in rows))
     plates = sorted({int(r['plate']) for r in rows})
     ncol = 2 if len(plates) > 1 else 1
     nrow = (len(plates) + ncol - 1) // ncol
