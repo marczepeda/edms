@@ -2302,6 +2302,79 @@ def run(config: str | Path, stages: list[str] | None = None) -> None:
 
 
 # Staging
+_MIX_TOKEN = re.compile(r'^(?P<lib>[A-Za-z]*?)(?P<n>\d+)(?P<colony>[Cc]\d+)?$')
+
+
+def _stage_libraries(cfg: Config) -> dict:
+    '''
+    _stage_libraries(): the plasmid source each mix prefix draws from
+
+    A pool can hold more than one library - a plate of epegRNAs with a few
+    ngRNA re-picks dropped into the wells a red colony emptied - and then the
+    letter in front of a mix entry says which library the design came from.
+    `stage.libraries` maps that letter to the directory its .fasta files sit in
+    and the name they are written under.  With no `libraries` block there is a
+    single unnamed library, which is what every single-library run has.
+
+    Parameters:
+    cfg (Config, required): run configuration, using its `stage` block
+
+    Dependencies: Config.path()
+    '''
+    st = cfg.stage or {}
+    fmt = cfg.designs.get('name_format', '{n}')
+    libs = {}
+    for key, spec in (st.get('libraries') or {}).items():
+        spec = spec or {}
+        libs[str(key).strip()] = {
+            'plasmids': cfg.path(spec.get('plasmids', st.get('plasmids', ''))),
+            'name_format': spec.get('name_format', fmt)}
+    default = str(st.get('default_library', '')).strip()
+    libs.setdefault(default, {'plasmids': cfg.path(st.get('plasmids', '')),
+                              'name_format': fmt})
+    return libs
+
+
+def _mix_refs(mix: str, pool: str, libs: dict, default_lib: str, aliases: dict) -> list:
+    '''
+    _mix_refs(): the (reference, .fasta) pairs one row of a nanopore sheet names
+
+    A mix entry is a design number, optionally with its library's letter in
+    front and the colony it was picked from behind: `n199c2` is the second
+    colony of ngRNA design 199.  Both colonies hold the same designed plasmid,
+    so the suffix chooses no different reference and is dropped here - it is
+    the bench's record of which tube, not a sequence.  Reading the numbers out
+    with a bare digit scan instead would take `e705c1` for designs 705 and 1,
+    which is why the entry is parsed whole and an entry that will not parse
+    stops the staging rather than quietly contributing a wrong reference.
+
+    Parameters:
+    mix (str, required): the sheet's mix cell, e.g. "[384,392,e459,n199c2,]"
+    pool (str, required): the pool the cell belongs to, for error messages
+    libs (dict, required): library letter -> {plasmids, name_format}
+    default_lib (str, required): the library an entry with no letter belongs to
+    aliases (dict, required): entry (letter + number) -> reference name, for the
+                              designs whose sheet position is not their own number
+    '''
+    refs = []
+    for token in (t.strip() for t in str(mix).strip().strip('[]').split(',')):
+        if not token:
+            continue
+        m = _MIX_TOKEN.match(token)
+        if not m:
+            raise ValueError(f'{pool}: cannot read {token!r} as a design in {mix!r}. A mix '
+                             'entry is a number, optionally with its library letter in front '
+                             'and the colony (c1, c2) behind.')
+        lib = m.group('lib') or default_lib
+        if lib not in libs:
+            raise ValueError(f'{pool}: {token!r} names library {lib!r}, which stage.libraries '
+                             f'does not define (it has {sorted(libs)})')
+        key = f'{lib}{m.group("n")}'
+        name = aliases.get(key, aliases.get(token, libs[lib]['name_format'].format(n=m.group('n'))))
+        refs.append((name, os.path.join(libs[lib]['plasmids'], f'{name}.fasta')))
+    return refs
+
+
 def stage(cfg: Config, copy_fastq: bool = True) -> pd.DataFrame:
     '''
     stage(): build a SAVEMONEY cluster_src/ - fasta/, fastq/ and samples.csv
@@ -2320,49 +2393,77 @@ def stage(cfg: Config, copy_fastq: bool = True) -> pd.DataFrame:
     it go away - its reads attach to whichever designed plasmid is nearest, and
     a well that was never inoculated can come back with hundreds of them.
 
+    A pool that holds two libraries needs the backbone of each, and only of
+    each: stage.extra_by_pool adds references to the pools whose names match a
+    pattern, so a mixed plate can carry both while the single-library plates
+    beside it are not given a decoy they cannot contain.
+
     Parameters:
     cfg (Config, required): run configuration, using its `stage` block
     copy_fastq (bool, optional): copy the per-pool reads in as well (Default: True)
 
-    Dependencies: shutil, Config.path(), Config.design_name()
+    Dependencies: fnmatch, shutil, Counter, Config.path(), _stage_libraries(), _mix_refs()
     '''
+    import fnmatch
     import shutil
+    from collections import Counter
 
     st = cfg.stage
     if not st:
         raise ValueError('stage requires a `stage` block in the configuration')
     pool_col = st.get('pool_col', 'nanopore_name')
     mix_col = st.get('mix_col', 'plasmid_mix')
-    name_format = cfg.designs.get('name_format', '{n}')
+    libs = _stage_libraries(cfg)
+    default_lib = str(st.get('default_library', '')).strip()
+    aliases = {str(k).strip(): str(v).strip() for k, v in (st.get('aliases') or {}).items()}
 
     pools = {}
     with open(cfg.path(st['sheet']), encoding='utf-8-sig', newline='') as f:
         for r in csv.DictReader(f):
-            pools[r[pool_col].strip()] = re.findall(r'\d+', r[mix_col])
+            pool = r[pool_col].strip()
+            pools[pool] = _mix_refs(r[mix_col], pool, libs, default_lib, aliases)
 
     extras = [cfg.path(x) for x in st.get('extra', [])]
-    extra_stems = [os.path.basename(x)[:-len('.fasta')] for x in extras]
+    by_pool = {k: [cfg.path(x) for x in (v or [])]
+               for k, v in (st.get('extra_by_pool') or {}).items()}
+
+    def pool_extras(pool: str) -> list:
+        got = list(extras)
+        for pattern, files in by_pool.items():
+            if fnmatch.fnmatch(pool, pattern):
+                got += [f for f in files if f not in got]
+        return got
+
     out_dir = cfg.path(st['out'])
     fa_dir = os.path.join(out_dir, 'fasta')
     os.makedirs(fa_dir, exist_ok=True)
     prefix = str(st['prefix']).rstrip('/')
 
-    rows, staged, missing = [], set(), []
-    for pool, nums in pools.items():
-        for ref in [name_format.format(n=n) for n in nums] + extra_stems:
+    rows, sources, missing, extra_stems = [], {}, [], []
+    for pool, refs in pools.items():
+        entries = list(refs)
+        for x in pool_extras(pool):
+            stem = os.path.basename(x)[:-len('.fasta')]
+            entries.append((stem, x))
+            if stem not in extra_stems:
+                extra_stems.append(stem)
+        seen = set()
+        for ref, src in entries:
+            if ref in seen:
+                raise ValueError(f'{pool} names {ref} twice: a pool cannot tell two copies of '
+                                 'one reference apart, so the second would never be assigned')
+            seen.add(ref)
+            if sources.setdefault(ref, src) != src:
+                raise ValueError(f'{ref} is two different files: {sources[ref]} and {src}')
             rows.append({'group_name': pool,
                          'ref_fname': f'{prefix}/fasta/{ref}.fasta',
                          'fastq_fname': f'{prefix}/fastq/{pool}.fastq.gz'})
-            staged.add(ref)
 
-    plasmids = cfg.path(st.get('plasmids', ''))
-    for ref in sorted(staged):
-        src = next((x for x in extras if os.path.basename(x) == f'{ref}.fasta'),
-                   os.path.join(plasmids, f'{ref}.fasta'))
-        if not os.path.exists(src):
+    for ref in sorted(sources):
+        if not os.path.exists(sources[ref]):
             missing.append(ref)
             continue
-        shutil.copy2(src, os.path.join(fa_dir, f'{ref}.fasta'))
+        shutil.copy2(sources[ref], os.path.join(fa_dir, f'{ref}.fasta'))
 
     if copy_fastq and st.get('fastq'):
         fq_dir = os.path.join(out_dir, 'fastq')
@@ -2376,12 +2477,15 @@ def stage(cfg: Config, copy_fastq: bool = True) -> pd.DataFrame:
 
     df = _write(rows, os.path.join(out_dir, 'samples.csv'),
                 ['group_name', 'ref_fname', 'fastq_fname'])
-    per = sorted({len(v) + len(extra_stems) for v in pools.values()})
+    per = sorted(set(Counter(r['group_name'] for r in rows).values()))
     print(f'{len(pools)} pools x {per} refs = {len(rows)} rows')
-    print(f'{len(staged)} fastas staged to {fa_dir}')
+    print(f'{len(sources)} fastas staged to {fa_dir}')
+    held = Counter(os.path.basename(x)[:-len('.fasta')]
+                   for pool in pools for x in pool_extras(pool))
     for stem in extra_stems:
+        where = 'every pool' if held[stem] == len(pools) else f'{held[stem]}/{len(pools)} pools'
         flag = '' if stem in cfg.vectors else '  (not in `vector`: it will be scored as a design)'
-        print(f'  every pool also references {stem}{flag}')
+        print(f'  {where} also references {stem}{flag}')
     bb_stem = os.path.basename(cfg.path(cfg.backbone))[:-len('.fasta')] if cfg.backbone else ''
     if bb_stem and bb_stem not in extra_stems:
         print(f'  note: {bb_stem}, the bare backbone, is not staged. Self-ligated backbone is '
