@@ -1494,6 +1494,12 @@ def identify(cfg: Config) -> pd.DataFrame:
     member, because a consensus one base off its own design is a synthesis
     error, not a swap, however close some other member happens to sit.
 
+    A well no colony was ever picked into cannot be a swap, whatever its
+    consensus says: there is nothing in it to be mislabelled, and reads under
+    its reference came from its pool-mates.  Those are reported too, because an
+    exact hit on a pool-mate is the signature of that bleed-through, but they
+    are never named as holding anything.
+
     Parameters:
     cfg (Config, required): run configuration
 
@@ -1502,6 +1508,11 @@ def identify(cfg: Config) -> pd.DataFrame:
     lib = designs(cfg)
     if not lib:
         raise ValueError('identify needs designs.sheet: the library to match against')
+
+    nopick = set()
+    npk = cfg.path(cfg.plate.get('not_picked', ''))
+    if npk and os.path.exists(npk):
+        nopick = {r['design'] for r in _rows(npk)}
 
     # one pool of candidates per library, so a match can only come from the
     # library the well belongs to
@@ -1533,7 +1544,11 @@ def identify(cfg: Config) -> pd.DataFrame:
                     best, bd = name, d
             hit, dist = best, bd
         own_n = int(own) if own != '' else None
-        if not hit:
+        if stem in nopick:
+            # no colony went into this well, so nothing here is mislabelled
+            kind = ('pool-mate read into an empty well' if dist == 0 and hit != stem
+                    else 'well never picked')
+        elif not hit:
             kind = 'no library to match against'
         elif dist == 0 and hit != stem:
             kind = 'swap'

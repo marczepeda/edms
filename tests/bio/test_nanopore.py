@@ -1332,3 +1332,18 @@ def test_every_status_has_a_colour_a_label_and_a_css_rule():
         assert colour.startswith("#") and label
         assert f"td.s-{n._cls(key)}{{background:{colour}}}" in css
     assert set(n.CMAP) == set(keys) == set(n.SLABEL)
+
+
+def test_a_well_no_colony_went_into_is_never_called_a_swap(run_dir):
+    # d4 is the fixture's never-picked well.  Give its reference a consensus that
+    # matches d1 exactly: in a pool that is bleed-through, not a mislabelled clone.
+    out = run_dir / "run" / "p1-2" / "p1-2"
+    for which in ("with_prior", "without_prior"):
+        _fastq(out / f"d4.fasta.consensus_{which}.fastq", _insert(1) + BACKBONE)
+    cfg = n.load_config(_config(run_dir))
+    n.run(_config(run_dir), stages=["qc", "identify"])
+    with open(cfg.out("_identity.csv"), newline="") as f:
+        rows = {r["reference"]: r for r in csv.DictReader(f)}
+    assert rows["d4"]["kind"] == "pool-mate read into an empty well"
+    assert rows["d4"]["holds"] == ""       # nothing is in it to be mislabelled
+    assert rows["d4"]["nearest"] == "d1"   # but say where the reads came from
