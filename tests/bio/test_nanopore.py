@@ -845,3 +845,122 @@ def test_stage_is_not_part_of_run(staged, tmp_path):
     cfg_path = _stage_config(staged, ["template/backbone.fasta"], out)
     n.run(cfg_path)
     assert not out.exists()
+
+
+# --------------------------------------------------------------------------- #
+# Staging a pool that holds more than one library
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def mixed(staged, tmp_path):
+    """A second library beside the first, and a sheet whose pools draw on both."""
+    other = tmp_path / "other_plasmids"
+    other.mkdir()
+    for i in SPACERS:
+        (other / f"x{i}.fasta").write_text(f">x{i}\n{_insert(i) + BACKBONE}\n")
+    (staged / "nanopore.csv").write_text(
+        "nanopore_name,plasmid_mix\n"
+        'p1-1,"[1,2,]"\n'
+        'p1-2,"[3,x4,]"\n')
+    return staged, other
+
+
+def _mixed_config(staged, other, out, **stage_extra):
+    block = {
+        "sheet": "nanopore.csv", "pool_col": "nanopore_name", "mix_col": "plasmid_mix",
+        "plasmids": "plasmids", "extra": [],
+        "libraries": {"x": {"plasmids": str(other), "name_format": "x{n}"}},
+        "prefix": "/n/data/lib/", "out": str(out)}
+    block.update(stage_extra)
+    return _config(staged, stage=block)
+
+
+def _refs(df, pool):
+    return {Path(r).stem for r in df[df["group_name"] == pool]["ref_fname"]}
+
+
+def test_stage_draws_a_prefixed_entry_from_its_own_library(mixed, tmp_path):
+    """A letter in front of a mix entry names the library it came from."""
+    staged, other = mixed
+    out = tmp_path / "mix1"
+    df = n.stage(n.load_config(_mixed_config(staged, other, out)), copy_fastq=False)
+    assert _refs(df, "p1-1") == {"d1", "d2"}
+    assert _refs(df, "p1-2") == {"d3", "x4"}
+    assert (out / "fasta" / "x4.fasta").read_text() == (other / "x4.fasta").read_text()
+
+
+def test_stage_reads_a_colony_suffix_as_the_same_plasmid(mixed, tmp_path):
+    """Two colonies of one design are one sequence, so they are one reference."""
+    staged, other = mixed
+    (staged / "nanopore.csv").write_text(
+        'nanopore_name,plasmid_mix\np1-1,"[1,2,]"\np1-2,"[3c2,x4c1,]"\n')
+    out = tmp_path / "mix2"
+    df = n.stage(n.load_config(_mixed_config(staged, other, out)), copy_fastq=False)
+    assert _refs(df, "p1-2") == {"d3", "x4"}
+
+
+def test_stage_does_not_read_a_colony_suffix_as_another_design(mixed, tmp_path):
+    """`705c1` is one design, not 705 and 1; a digit scan would make it two."""
+    staged, other = mixed
+    (staged / "nanopore.csv").write_text(
+        'nanopore_name,plasmid_mix\np1-1,"[1c1,]"\n')
+    out = tmp_path / "mix3"
+    df = n.stage(n.load_config(_mixed_config(staged, other, out)), copy_fastq=False)
+    assert _refs(df, "p1-1") == {"d1"}
+    assert len(df) == 1
+
+
+def test_stage_stops_on_a_mix_entry_it_cannot_read(mixed, tmp_path):
+    """Staging the wrong reference silently is worse than not staging at all."""
+    staged, other = mixed
+    (staged / "nanopore.csv").write_text(
+        'nanopore_name,plasmid_mix\np1-1,"[1,well 2 spoiled,]"\n')
+    out = tmp_path / "mix4"
+    cfg = n.load_config(_mixed_config(staged, other, out))
+    with pytest.raises(ValueError, match="well 2 spoiled"):
+        n.stage(cfg, copy_fastq=False)
+
+
+def test_stage_stops_on_a_library_it_does_not_know(mixed, tmp_path):
+    staged, other = mixed
+    (staged / "nanopore.csv").write_text(
+        'nanopore_name,plasmid_mix\np1-1,"[1,z2,]"\n')
+    out = tmp_path / "mix5"
+    cfg = n.load_config(_mixed_config(staged, other, out))
+    with pytest.raises(ValueError, match="stage.libraries"):
+        n.stage(cfg, copy_fastq=False)
+
+
+def test_stage_renames_an_aliased_entry(mixed, tmp_path):
+    """A design the bench counts by sheet position, not by its own number."""
+    staged, other = mixed
+    (staged / "nanopore.csv").write_text(
+        'nanopore_name,plasmid_mix\np1-1,"[1,x9c2,]"\n')
+    out = tmp_path / "mix6"
+    cfg = n.load_config(_mixed_config(staged, other, out, aliases={"x9": "x4"}))
+    df = n.stage(cfg, copy_fastq=False)
+    assert _refs(df, "p1-1") == {"d1", "x4"}
+
+
+def test_stage_gives_an_extra_only_to_the_pools_it_names(mixed, tmp_path):
+    """A pool that cannot hold the other library's backbone is not given it."""
+    staged, other = mixed
+    out = tmp_path / "mix7"
+    cfg = n.load_config(_mixed_config(
+        staged, other, out,
+        extra=["template/backbone.fasta"],
+        extra_by_pool={"p1-2": ["template/parental.fasta"]}))
+    df = n.stage(cfg, copy_fastq=False)
+    assert "parental" not in _refs(df, "p1-1")
+    assert "parental" in _refs(df, "p1-2")
+    assert {"backbone"} <= _refs(df, "p1-1") and {"backbone"} <= _refs(df, "p1-2")
+
+
+def test_stage_stops_when_one_pool_names_a_reference_twice(mixed, tmp_path):
+    """Two identical references in a pool cannot be told apart by any caller."""
+    staged, other = mixed
+    (staged / "nanopore.csv").write_text(
+        'nanopore_name,plasmid_mix\np1-1,"[1,1c2,]"\n')
+    out = tmp_path / "mix8"
+    cfg = n.load_config(_mixed_config(staged, other, out))
+    with pytest.raises(ValueError, match="twice"):
+        n.stage(cfg, copy_fastq=False)
