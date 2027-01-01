@@ -964,3 +964,221 @@ def test_stage_stops_when_one_pool_names_a_reference_twice(mixed, tmp_path):
     cfg = n.load_config(_mixed_config(staged, other, out))
     with pytest.raises(ValueError, match="twice"):
         n.stage(cfg, copy_fastq=False)
+
+
+# --------------------------------------------------------------------------- #
+# Scoring a pool that holds more than one library
+# --------------------------------------------------------------------------- #
+# 40 bp longer than BACKBONE, the way two vectors of one series differ: close
+# enough that every reference still anchors, far enough that using the wrong
+# one moves the insert boundary well into the vector.
+BACKBONE2 = BACKBONE[:400] + "ACGTTGCAACGTTGCAACGTTGCAACGTTGCAACGTTGCA" + BACKBONE[400:]
+NSPACERS = {1: "TTACCGGTTAACCGGTTAAC", 2: "GGTTAACCGGTTAACCGGTT"}
+
+# a second library: its own backbone, a bare-spacer cassette, its own sheet
+NLIB = {
+    "match": "^n",
+    "backbone": "template/backbone2.fasta",
+    "cassette": {
+        "elements": [{"name": "spacer", "kind": "variable", "critical": True}],
+        "windows": [{"name": "insert", "pad": 0},
+                    {"name": "flank30", "pad": 30, "verdict": "flank"}],
+        "n_control": 3, "control_anchor": 20,
+    },
+    "designs": {"sheet": "ngRNA.csv", "id_regex": r"NLIB\.(\d+)", "name_format": "n{n}"},
+}
+
+
+@pytest.fixture
+def two_lib(run_dir):
+    """The first library's run with a second library's plasmids in pool p1-1.
+
+    n1 and n2 are built on a backbone 40 bp longer than the first library's and
+    their insert is a bare spacer, so the run's own backbone would put the
+    insert boundary 40 bp into the vector and the run's own cassette would look
+    for a scaffold that is not there.
+    """
+    (run_dir / "template" / "backbone2.fasta").write_text(">bb2\n" + BACKBONE2 + "\n")
+    fasta = run_dir / "run" / "fasta"
+    refs = {}
+    for i, spacer in NSPACERS.items():
+        refs[f"n{i}"] = spacer + BACKBONE2
+        (fasta / f"n{i}.fasta").write_text(f">n{i}\n{refs[f'n{i}']}\n")
+
+    out = run_dir / "run" / "p1-1" / "p1-1"
+    _log(out / "p1-1.log", ["d1", "d2", "n1", "n2", "vector"],
+         {"d1": 120, "d2": 110, "n1": 80, "n2": 70, "vector": 2})
+    for i in NSPACERS:
+        for which in ("with_prior", "without_prior"):
+            _fastq(out / f"n{i}.fasta.consensus_{which}.fastq", refs[f"n{i}"])
+
+    with open(run_dir / "ngRNA.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["ID", "Edit", "Insert"])
+        for i, spacer in NSPACERS.items():
+            w.writerow([f"NLIB.{i}.gene.spacer", "", spacer])
+    return run_dir
+
+
+def _two_lib_cfg(two_lib, **overrides):
+    return n.load_config(_config(two_lib, libraries={"ngRNA": NLIB}, **overrides))
+
+
+def _row(rows, reference, pool="p1-1"):
+    return next(r for r in rows if r["reference"] == reference and r["group_name"] == pool)
+
+
+def _read(cfg, suffix):
+    with open(cfg.out(f"_{suffix}.csv"), newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def test_library_of_matches_a_reference_to_its_library(two_lib):
+    cfg = _two_lib_cfg(two_lib)
+    assert cfg.library_of("n1").name == "ngRNA"
+
+
+def test_library_of_falls_back_to_the_runs_own_library(two_lib):
+    cfg = _two_lib_cfg(two_lib)
+    assert cfg.library_of("d1").name == ""
+    assert cfg.library_of("d1").backbone == "template/backbone.fasta"
+
+
+def test_backbone_seq_follows_the_reference_not_the_run(two_lib):
+    cfg = _two_lib_cfg(two_lib)
+    assert len(cfg.backbone_seq("n1")) == len(BACKBONE2)
+    assert len(cfg.backbone_seq("d1")) == len(BACKBONE)
+
+
+def test_qc_takes_the_insert_boundary_from_the_right_backbone(two_lib):
+    cfg = _two_lib_cfg(two_lib)
+    n.qc(cfg)
+    row = _row(_read(cfg, "qc"), "n1")
+    assert row["expected_insert"] == NSPACERS[1]
+    assert row["insert_match"] == "yes" and row["verdict"] == "PASS"
+
+
+def test_qc_on_the_runs_backbone_would_read_vector_as_insert(two_lib):
+    """Without the library block the same reference is scored 40 bp too wide."""
+    cfg = n.load_config(_config(two_lib))
+    n.qc(cfg)
+    row = _row(_read(cfg, "qc"), "n1")
+    assert len(row["expected_insert"]) == len(NSPACERS[1]) + 40
+
+
+def test_qc_still_scores_the_runs_own_library(two_lib):
+    cfg = _two_lib_cfg(two_lib)
+    n.qc(cfg)
+    assert _row(_read(cfg, "qc"), "d1")["expected_insert"] == _insert(1)
+
+
+def test_cassette_qc_scores_a_second_library_with_its_own_cassette(two_lib):
+    cfg = _two_lib_cfg(two_lib)
+    n.qc(cfg)
+    row = _row(n.cassette_qc(cfg).to_dict("records"), "n1")
+    assert row["status"] == "scored"
+    assert row["insert_len"] == len(NSPACERS[1])
+    assert row["spacer_len"] == len(NSPACERS[1])
+    assert row["spacer_errors"] == 0
+
+
+def test_cassette_qc_cannot_score_a_second_library_on_the_runs_cassette(two_lib):
+    """The run's cassette needs a scaffold the second library does not have."""
+    cfg = n.load_config(_config(two_lib))
+    n.qc(cfg)
+    row = _row(n.cassette_qc(cfg).to_dict("records"), "n1")
+    assert row["status"] == "no_scaffold_in_design"
+
+
+def test_cassette_qc_keeps_every_librarys_columns(two_lib):
+    cfg = _two_lib_cfg(two_lib)
+    n.qc(cfg)
+    n.cassette_qc(cfg)
+    cols = _read(cfg, "cassette_qc")[0].keys()
+    for name in ("spacer_errors", "scaffold_errors", "ext_errors", "flank30_errors"):
+        assert name in cols
+
+
+def test_designs_read_each_library_from_its_own_sheet(two_lib):
+    lib = n.designs(_two_lib_cfg(two_lib))
+    assert lib["d1"]["elements"]["ext"] == EXTS[1]
+    assert lib["n1"]["elements"] == {"spacer": NSPACERS[1],
+                                     "insert": NSPACERS[1], "flank30": NSPACERS[1]}
+    assert lib["n1"]["oligo_id"] == "NLIB.1.gene.spacer"
+
+
+def test_a_library_without_a_sheet_contributes_no_designs(two_lib):
+    spec = {k: v for k, v in NLIB.items() if k != "designs"}
+    cfg = n.load_config(_config(two_lib, libraries={"ngRNA": spec}))
+    assert "n1" not in n.designs(cfg)
+
+
+def test_load_config_names_the_library_whose_cassette_is_empty(two_lib):
+    spec = {**NLIB, "cassette": {"windows": []}}
+    with pytest.raises(ValueError, match=r"libraries\.ngRNA\.cassette\.elements"):
+        n.load_config(_config(two_lib, libraries={"ngRNA": spec}))
+
+
+def test_a_library_inherits_what_it_does_not_override(two_lib):
+    cfg = n.load_config(_config(two_lib, libraries={"ngRNA": {"match": "^n"}}))
+    lib = cfg.library_of("n1")
+    assert lib.backbone == "template/backbone.fasta"
+    assert [e.name for e in lib.cassette.elements] == ["spacer", "scaffold", "ext"]
+
+
+# --------------------------------------------------------------------------- #
+# Reading a planner cell that names its library
+# --------------------------------------------------------------------------- #
+def _sheet_cfg(run_dir, plate_text, **stage_extra):
+    (run_dir / "plate2.csv").write_text(plate_text)
+    stage = {"libraries": {"n": {"name_format": "n{n}"}}, "default_library": ""}
+    stage.update(stage_extra)
+    plate = {"sheet": "plate2.csv", "rows": "AB", "n_cols": 2,
+             "block_regex": r"96-well\s+(\d+)", "pool_format": "p{plate}-{row_index}"}
+    return n.load_config(_config(run_dir, plate=plate, stage=stage))
+
+
+def test_platemap_reads_a_cell_that_names_its_library(run_dir):
+    cfg = _sheet_cfg(run_dir, "96-well 1,1,2\nA,1,n2\nB,3,4\n")
+    assert n.platemap(cfg)[1][(1, "A", 2)] == "n2"
+
+
+def test_platemap_reads_a_colony_suffix_as_one_design(run_dir):
+    cfg = _sheet_cfg(run_dir, "96-well 1,1,2\nA,1,2c2\nB,3,4\n")
+    grid = n.platemap(cfg)[1]
+    assert grid[(1, "A", 2)] == "d2"
+    assert n.platemap(cfg)[0]["d2"] == [(1, "A", 2)]
+
+
+def test_platemap_skips_a_cell_that_names_no_design(run_dir):
+    cfg = _sheet_cfg(run_dir, "96-well 1,1,2\nA,1,#REF!\nB,3,4\n")
+    assert (1, "A", 2) not in n.platemap(cfg)[1]
+
+
+def test_platemap_applies_an_alias(run_dir):
+    cfg = _sheet_cfg(run_dir, "96-well 1,1,2\nA,1,705\nB,3,4\n",
+                     aliases={"705": "d2"})
+    assert n.platemap(cfg)[1][(1, "A", 2)] == "d2"
+
+
+def test_pool_lookup_reads_an_entry_that_names_its_library(run_dir):
+    (run_dir / "repick.csv").write_text(
+        'nanopore_name,plasmid_mix\ngathered,"[1,n2,]"\n')
+    plate = {"sheet": "plate.csv", "rows": "AB", "n_cols": 2,
+             "block_regex": r"96-well\s+(\d+)", "pool_format": "p{plate}-{row_index}",
+             "pools": {"sheet": "repick.csv"}}
+    cfg = n.load_config(_config(run_dir, plate=plate,
+                                stage={"libraries": {"n": {"name_format": "n{n}"}},
+                                       "default_library": ""}))
+    assert n.pool_lookup(cfg) == {"d1": "gathered", "n2": "gathered"}
+
+
+def test_pool_lookup_does_not_split_a_colony_suffix_into_two_designs(run_dir):
+    """A bare digit scan reads 'd1c2' as designs 1 and 2."""
+    (run_dir / "repick.csv").write_text(
+        'nanopore_name,plasmid_mix\ngathered,"[1c2,]"\n')
+    plate = {"sheet": "plate.csv", "rows": "AB", "n_cols": 2,
+             "block_regex": r"96-well\s+(\d+)", "pool_format": "p{plate}-{row_index}",
+             "pools": {"sheet": "repick.csv"}}
+    cfg = n.load_config(_config(run_dir, plate=plate))
+    assert n.pool_lookup(cfg) == {"d1": "gathered"}

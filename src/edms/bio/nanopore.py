@@ -426,6 +426,87 @@ class Cassette:
         return ' and '.join(labels)
 
 
+def _cassette(raw: dict, where: str = 'cassette') -> Cassette:
+    '''
+    _cassette(): build and check one cassette layout from its configuration block
+
+    Parameters:
+    raw (dict, required): the configuration block
+    where (str, optional): its name in the configuration, for error messages
+                           (Default: 'cassette')
+    '''
+    cas = Cassette(
+        elements=[Element(**e) for e in raw.get('elements', [])],
+        windows=[Window(**w) for w in raw.get('windows', [])],
+        anchor=raw.get('anchor', 30),
+        n_control=raw.get('n_control', 8),
+        control_anchor=raw.get('control_anchor', 25),
+    )
+    if not cas.elements:
+        raise ValueError(f'{where}.elements is required: declare the layout of your insert')
+    if not cas.windows:
+        cas.windows = [Window('insert'), Window('flank100', pad=100, verdict='flank',
+                                                label='cassette ±100 bp',
+                                                error_label='the flanking vector')]
+    if not cas.critical:
+        cas.elements[0].critical = True
+    names = [e.name for e in cas.regions]
+    if len(set(names)) != len(names):
+        raise ValueError(f'{where} element and window names must be unique: {names}')
+    kinds = [e.kind for e in cas.elements]
+    for a, b in zip(kinds, kinds[1:]):
+        if a == b == 'variable':
+            raise ValueError('two variable elements in a row are not resolvable; '
+                             'separate them with a constant element')
+    return cas
+
+
+@dataclass
+class Library:
+    '''
+    Library: one source of designed plasmids in a run
+
+    A pool can hold plasmids from more than one library, and two libraries
+    rarely share a backbone, a cassette layout or an oligo sheet.  Every
+    per-reference measurement - where the insert ends, which elements it is
+    made of, what it was ordered as - therefore has to be taken from the
+    library the reference belongs to rather than from the run as a whole.
+    Using the run's backbone on a reference built from a different one moves
+    the insert boundary by the difference between them, which silently scores
+    a stretch of vector as though it were part of the design.
+
+    The per-well stages that join everything together - master(), worklist(),
+    plots(), report() - name their columns from the default library's
+    cassette, so a second library should use a subset of its element and
+    window names.  Reusing a name keeps one column per region across the run;
+    inventing one leaves that library's measurements out of the joined table.
+
+    Attributes:
+    name (str): the library's key in the configuration
+    match (str): regular expression a reference stem must match to belong here
+    backbone (str): backbone .fasta for this library's references
+    cassette (Cassette): this library's element layout
+    designs (dict): this library's oligo sheet and how a design name is read off it
+    '''
+    name: str = ''
+    match: str = ''
+    backbone: str = ''
+    cassette: Cassette = field(default_factory=Cassette)
+    designs: dict = field(default_factory=dict)
+
+    def design_name(self, raw: str) -> str:
+        '''
+        design_name(): the design name one of this library's oligo sheet IDs maps to
+
+        Parameters:
+        raw (str, required): the value of the sheet's id column
+        '''
+        m = re.search(self.designs.get('id_regex', r'\.(\d+)'), raw)
+        if not m:
+            return ''
+        return self.designs.get('name_format', '{n}').format(n=m.group(1))
+
+
 @dataclass
 class Config:
     '''
@@ -445,6 +526,12 @@ class Config:
     gif (str): relative path template for the alignment GIF, with {pool} and {design}
     cassette (Cassette): the element layout
     designs (dict): the oligo sheet and how a design name is read off it
+    libraries (dict): the other libraries this run's pools hold, each naming the
+                      reference stems that belong to it and whichever of
+                      `backbone`, `cassette` and `designs` differ from the run's
+                      own.  A reference no entry matches belongs to the run's
+                      own library, so a configuration without this block is a
+                      one-library run and behaves exactly as before.
     plate (dict): the plate sheet, pool naming and the never-picked list
     stage (dict): the nanopore sheet, plasmid directory and extra references
                   stage() builds cluster_src/ from, before the run
@@ -463,6 +550,7 @@ class Config:
     gif: str = ''
     cassette: Cassette = field(default_factory=Cassette)
     designs: dict = field(default_factory=dict)
+    libraries: dict = field(default_factory=dict)
     plate: dict = field(default_factory=dict)
     stage: dict = field(default_factory=dict)
     rescue_cfg: dict = field(default_factory=dict)
@@ -481,6 +569,8 @@ class Config:
         raw = self.vector if isinstance(self.vector, (list, tuple, set)) else \
             str(self.vector or '').split(',')
         self.vector = [str(v).strip() for v in raw if str(v).strip()]
+        self._libs = None
+        self._backbones = {}
 
     @property
     def vectors(self) -> set:
@@ -496,6 +586,62 @@ class Config:
         stem is scored as a design: each is reported present or absent.
         '''
         return set(self.vector)
+
+    @property
+    def libs(self) -> list:
+        '''
+        libs(): every library in the run, the run's own last
+
+        A configuration with no `libraries` block has exactly one library: the
+        run's own backbone, cassette and oligo sheet.  That entry is also what
+        a reference no pattern matches falls back to, which is why it is last.
+        '''
+        if self._libs is None:
+            libs = []
+            for name, spec in (self.libraries or {}).items():
+                spec = spec or {}
+                libs.append(Library(
+                    name=str(name),
+                    match=spec.get('match', ''),
+                    backbone=spec.get('backbone') or self.backbone,
+                    cassette=(_cassette(spec['cassette'], f'libraries.{name}.cassette')
+                              if spec.get('cassette') else self.cassette),
+                    designs={**(self.designs or {}), **(spec.get('designs') or {})}))
+            libs.append(Library(name='', match='', backbone=self.backbone,
+                                cassette=self.cassette, designs=self.designs or {}))
+            self._libs = libs
+        return self._libs
+
+    def library_of(self, stem: str) -> Library:
+        '''
+        library_of(): the library a reference belongs to
+
+        Parameters:
+        stem (str, required): reference stem, e.g. 'nMUZ380_199'
+        '''
+        for lib in self.libs:
+            if lib.match and re.search(lib.match, stem):
+                return lib
+        return self.libs[-1]
+
+    def backbone_seq(self, stem: str) -> str:
+        '''
+        backbone_seq(): the backbone sequence of the library a reference belongs to
+
+        Read once per backbone file and kept, since every reference of a
+        library asks for the same one.
+
+        Parameters:
+        stem (str, required): reference stem
+
+        Dependencies: library_of(), read_fasta()
+        '''
+        file = self.path(self.library_of(stem).backbone)
+        if not file:
+            return ''
+        if file not in self._backbones:
+            self._backbones[file] = read_fasta(file)
+        return self._backbones[file]
 
     def path(self, value: str) -> str:
         '''
@@ -533,12 +679,10 @@ class Config:
 
         Parameters:
         raw (str, required): the value of the sheet's id column
+
+        Dependencies: Library.design_name()
         '''
-        pattern = self.designs.get('id_regex', r'\.(\d+)')
-        m = re.search(pattern, raw)
-        if not m:
-            return ''
-        return self.designs.get('name_format', '{n}').format(n=m.group(1))
+        return self.libs[-1].design_name(raw)
 
 
 def load_config(file: str | Path) -> Config:
@@ -553,35 +697,67 @@ def load_config(file: str | Path) -> Config:
     # a key starting with _ is a comment, so a configuration can document itself
     raw = {k: v for k, v in raw.items() if not k.startswith('_')}
     raw['rescue_cfg'] = raw.pop('rescue', raw.get('rescue_cfg', {})) or {}
-    cas = raw.pop('cassette', {}) or {}
-    cassette = Cassette(
-        elements=[Element(**e) for e in cas.get('elements', [])],
-        windows=[Window(**w) for w in cas.get('windows', [])],
-        anchor=cas.get('anchor', 30),
-        n_control=cas.get('n_control', 8),
-        control_anchor=cas.get('control_anchor', 25),
-    )
+    cassette = _cassette(raw.pop('cassette', {}) or {})
     cfg = Config(cassette=cassette, base=str(file.parent.resolve()), **raw)
-    if not cfg.cassette.elements:
-        raise ValueError('cassette.elements is required: declare the layout of your insert')
-    if not cfg.cassette.windows:
-        cfg.cassette.windows = [Window('insert'), Window('flank100', pad=100, verdict='flank',
-                                       label='cassette ±100 bp',
-                                       error_label='the flanking vector')]
-    if not cfg.cassette.critical:
-        cfg.cassette.elements[0].critical = True
-    names = [e.name for e in cfg.cassette.regions]
-    if len(set(names)) != len(names):
-        raise ValueError(f'cassette element and window names must be unique: {names}')
-    kinds = [e.kind for e in cfg.cassette.elements]
-    for a, b in zip(kinds, kinds[1:]):
-        if a == b == 'variable':
-            raise ValueError('two variable elements in a row are not resolvable; '
-                             'separate them with a constant element')
+    # build every library now, so a bad one is a load error rather than a
+    # surprise part-way through a stage
+    cfg.libs
     return cfg
 
 
 # Internal helpers
+# the planner writes a design as a number, optionally with its library's letter
+# in front and the colony behind: 384, e459, n199, e705c1
+_MIX_TOKEN = re.compile(r'^(?P<lib>[A-Za-z]*?)(?P<n>\d+)(?P<colony>[Cc]\d+)?$')
+
+
+def _sheet_libraries(cfg: Config) -> tuple[dict, str, dict]:
+    '''
+    _sheet_libraries(): how to read a design name out of a planner cell
+
+    Which letter means which library, and how a number becomes a reference
+    name, is the question staging already answers, so the answer is taken from
+    the same `stage` block rather than configured twice.  A run with no such
+    block has one library and one name format, which is how a plate sheet of
+    bare numbers has always been read.
+
+    Returns (name format by library letter, the letter a bare number means,
+    aliases by design key).
+
+    Parameters:
+    cfg (Config, required): run configuration
+    '''
+    st = cfg.stage or {}
+    fmt = (cfg.designs or {}).get('name_format', '{n}')
+    libs = {str(k).strip(): (v or {}).get('name_format', fmt)
+            for k, v in (st.get('libraries') or {}).items()}
+    default = str(st.get('default_library', '')).strip()
+    libs.setdefault(default, fmt)
+    aliases = {str(k).strip(): str(v).strip() for k, v in (st.get('aliases') or {}).items()}
+    return libs, default, aliases
+
+
+def _design_of(token: str, libs: dict, default_lib: str, aliases: dict) -> str:
+    '''
+    _design_of(): the design one planner cell names, or '' where it names none
+
+    Parameters:
+    token (str, required): one cell, or one entry of a mix list, e.g. 'e705c1'
+    libs (dict, required): name format by library letter
+    default_lib (str, required): the letter a bare number means
+    aliases (dict, required): design key -> the reference name it really is
+    '''
+    token = str(token).strip()
+    m = _MIX_TOKEN.match(token)
+    if not m:
+        return ''
+    lib = m.group('lib') or default_lib
+    if lib not in libs:
+        return ''
+    key = f'{lib}{m.group("n")}'
+    return aliases.get(key, aliases.get(token, libs[lib].format(n=m.group('n'))))
+
+
 def _write(rows: list[dict], file: str, cols: list[str] | None = None) -> pd.DataFrame:
     '''
     _write(): write rows to .csv and hand them back as a DataFrame
@@ -750,7 +926,6 @@ def qc(cfg: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
     '''
     th = cfg.thresholds
     results_dir, fasta_dir = cfg.path(cfg.results_dir), cfg.path(cfg.fasta_dir)
-    backbone_len = len(read_fasta(cfg.path(cfg.backbone))) if cfg.backbone else None
 
     rows, group_rows = [], []
     for group, run_dir, log_path in _runs(results_dir):
@@ -781,9 +956,13 @@ def qc(cfg: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
                 con = lines[1].strip().upper() if len(lines) >= 4 else None
 
             is_vector = stem in cfg.vectors
+            # the insert ends where this reference's own backbone begins, which
+            # is not the same place for two libraries built on different ones
+            lib = cfg.library_of(stem)
+            backbone_len = len(cfg.backbone_seq(stem))
             insert_len = (len(ref) - backbone_len) if (backbone_len and ref and not is_vector) else 0
 
-            cmp = (_compare(ref, con, insert_len, cfg.cassette.anchor)
+            cmp = (_compare(ref, con, insert_len, lib.cassette.anchor)
                    if (ref and insert_len > 0)
                    else {'orientation': '', 'observed_insert': '', 'insert_match': '',
                          'insert_diffs': '',
@@ -847,11 +1026,9 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
 
     Dependencies: read_fasta(), read_consensus(), frame(), cut(), edit_distance()
     '''
-    cas = cfg.cassette
-    bb = read_fasta(cfg.path(cfg.backbone))
     fasta_dir = cfg.path(cfg.fasta_dir)
-    first_var = cas.variables[0].name if cas.variables else cas.elements[0].name
-    control = cas.windows[-1]
+    default = cfg.cassette
+    first_var = default.variables[0].name if default.variables else default.elements[0].name
     out = []
 
     for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
@@ -859,6 +1036,10 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
             fa = os.path.join(fasta_dir, stem + '.fasta')
             if not os.path.exists(fa):
                 continue
+            cas = cfg.library_of(stem).cassette
+            control = cas.windows[-1]
+            fv = cas.variables[0].name if cas.variables else cas.elements[0].name
+            bb = cfg.backbone_seq(stem)
             ref = read_fasta(fa)
             ilen = len(ref) - len(bb)
             if ilen <= 0:
@@ -866,7 +1047,7 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
             sp = cas.spans(ref[:ilen])
             seq, qual = read_consensus(cons)
             row = {'group_name': group, 'reference': stem, 'insert_len': ilen,
-                   f'{first_var}_len': (sp[first_var][1] - sp[first_var][0]) if sp else -1,
+                   f'{fv}_len': (sp[fv][1] - sp[fv][0]) if sp else -1,
                    'consensus_len': len(seq)}
             if not seq:
                 row['status'] = 'no_consensus'
@@ -927,9 +1108,12 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
             row['status'] = 'scored'
             out.append(row)
 
+    # every library's regions, so a second library's columns are written rather
+    # than quietly dropped by the writer
+    critical = [e for lib in cfg.libs for e in lib.cassette.critical]
     cols = ['group_name', 'reference', 'status', 'junction_verdict', 'insert_len',
-            f'{first_var}_len', 'consensus_len'] + [f'{e.name}_exact' for e in cas.critical]
-    for region in cas.regions:
+            f'{first_var}_len', 'consensus_len'] + [f'{e.name}_exact' for e in critical]
+    for region in [r for lib in cfg.libs for r in lib.cassette.regions]:
         cols += [f'{region.name}_len', f'{region.name}_errors', f'{region.name}_expected',
                  f'{region.name}_above_background']
     cols += ['control_windows', 'control_median_errors', 'control_max_errors',
@@ -940,7 +1124,7 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
     scored = [r for r in out if r.get('status') == 'scored']
     print(f'{len(out)} plasmids, {len(scored)} scored')
     print('  status          :', dict(Counter(r.get('status') for r in out)))
-    for e in cas.critical:
+    for e in {e.name: e for e in critical}.values():
         print(f'  {e.name} exact    :', dict(Counter(r.get(f'{e.name}_exact') for r in scored)))
     print('  cassette verdict:', dict(Counter(r.get('junction_verdict') for r in scored)))
     bgs = [r['background_per_kb'] for r in scored if r.get('background_per_kb') != '']
@@ -979,6 +1163,26 @@ def _call(qs: list, errors: int, agree: str, want_len: int,
     return call
 
 
+def _artifact_target(cas: Cassette, want: str):
+    '''
+    _artifact_target(): the element an artifact check examines in one cassette
+
+    The configured element is the run's, and a second library need not have an
+    element of that name; where it does not, its own last critical element is
+    the one that carries the edit.
+
+    Parameters:
+    cas (Cassette, required): the cassette to look in
+    want (str, required): the configured element name, or '' for none
+    '''
+    if want:
+        try:
+            return cas.by_name(want)
+        except KeyError:
+            pass
+    return cas.critical[-1]
+
+
 def artifacts(cfg: Config) -> pd.DataFrame:
     '''
     artifacts(): is a flagged difference real, or consensus smoothing
@@ -1010,10 +1214,9 @@ def artifacts(cfg: Config) -> pd.DataFrame:
 
     Dependencies: cassette_qc() output, read_fasta(), read_consensus(), frame()
     '''
-    cas, th = cfg.cassette, cfg.thresholds
-    bb = read_fasta(cfg.path(cfg.backbone))
+    th = cfg.thresholds
     fasta_dir = cfg.path(cfg.fasta_dir)
-    target = cas.by_name(cfg.report.get('artifact_element') or cas.critical[-1].name)
+    want = cfg.report.get('artifact_element') or ''
     jr = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_cassette_qc.csv'))}
     out = []
 
@@ -1025,6 +1228,9 @@ def artifacts(cfg: Config) -> pd.DataFrame:
             fa = os.path.join(fasta_dir, stem + '.fasta')
             if not os.path.exists(fa):
                 continue
+            cas = cfg.library_of(stem).cassette
+            target = _artifact_target(cas, want)
+            bb = cfg.backbone_seq(stem)
             ref = read_fasta(fa)
             ilen = len(ref) - len(bb)
             sp = cas.spans(ref[:ilen])
@@ -1073,7 +1279,14 @@ def artifacts(cfg: Config) -> pd.DataFrame:
             })
             out.append(row)
 
-    df = _write(out, cfg.out('_artifact.csv'))
+    cols = ['group_name', 'reference', 'junction_verdict']
+    cols += [f'{e.name}_errors' for lib in cfg.libs for e in lib.cassette.critical]
+    targets = [_artifact_target(lib.cassette, want) for lib in cfg.libs]
+    cols += [f'{t.name}_{s}' for t in targets for s in ('len', 'min_phred', 'mean_phred')]
+    cols += ['no_prior_agrees', 'plasmid_len_delta']
+    cols += [f'{p}_{t.name}' for t in targets for p in ('expected', 'observed')]
+    cols += ['call']
+    df = _write(out, cfg.out('_artifact.csv'), list(dict.fromkeys(cols)))
     print(f'{len(out)} flagged clones assessed')
     print('  call:', dict(Counter(r['call'] for r in out)))
     return df
@@ -1095,7 +1308,6 @@ def empty_backbone(cfg: Config) -> pd.DataFrame:
 
     Dependencies: read_fasta(), read_consensus(), _match_rate()
     '''
-    bb = read_fasta(cfg.path(cfg.backbone))
     fasta_dir = cfg.path(cfg.fasta_dir)
     rows = []
     for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
@@ -1103,6 +1315,7 @@ def empty_backbone(cfg: Config) -> pd.DataFrame:
             fa = os.path.join(fasta_dir, stem + '.fasta')
             if not os.path.exists(fa):
                 continue
+            bb = cfg.backbone_seq(stem)
             ref = read_fasta(fa)
             seq = read_consensus(cons)[0]
             if not seq:
@@ -1198,34 +1411,48 @@ def _pool_fastq(cfg: Config, pool: str) -> str:
 
 def designs(cfg: Config) -> dict[str, dict]:
     '''
-    designs(): design -> insert, edit and element sequences, from the oligo sheet
+    designs(): design -> insert, edit and element sequences, from the oligo sheets
+
+    One sheet per library, each read with that library's own cassette, so a
+    design's elements are the ones it was actually built from.  A library that
+    names no sheet of its own contributes nothing here rather than being read
+    off another library's.
 
     Parameters:
     cfg (Config, required): run configuration
 
-    Dependencies: Cassette.spans()
+    Dependencies: Cassette.spans(), Library.design_name()
     '''
-    d = cfg.designs
-    sheet = cfg.path(d.get('sheet', ''))
-    if not sheet:
-        raise ValueError('designs.sheet is required: the oligo sheet the library was ordered from')
-    id_col = d.get('id_col', 'ID')
-    insert_col = d.get('insert_col', 'Insert')
-    edit_col = d.get('edit_col', '')
-    out = {}
-    with open(sheet, encoding='utf-8-sig', newline='') as f:
-        for r in csv.DictReader(f):
-            name = cfg.design_name(r[id_col])
-            if not name:
+    out, seen = {}, set()
+    for lib in cfg.libs:
+        d = lib.designs
+        sheet = cfg.path(d.get('sheet', ''))
+        if not sheet:
+            if lib.name:
                 continue
-            insert = r[insert_col].strip().upper()
-            spans = cfg.cassette.spans(insert)
-            out[name] = {
-                'oligo_id': r[id_col], 'insert': insert,
-                'edit': r.get(edit_col, '') if edit_col else '',
-                'elements': ({k: insert[max(v[0], 0):v[1]] for k, v in spans.items()}
-                             if spans else {}),
-            }
+            raise ValueError('designs.sheet is required: '
+                             'the oligo sheet the library was ordered from')
+        # two libraries can share a sheet and read different names off it, but
+        # reading the same sheet the same way twice is just work
+        if (sheet, d.get('id_regex', ''), d.get('name_format', '')) in seen:
+            continue
+        seen.add((sheet, d.get('id_regex', ''), d.get('name_format', '')))
+        id_col = d.get('id_col', 'ID')
+        insert_col = d.get('insert_col', 'Insert')
+        edit_col = d.get('edit_col', '')
+        with open(sheet, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f):
+                name = lib.design_name(r[id_col])
+                if not name:
+                    continue
+                insert = r[insert_col].strip().upper()
+                spans = lib.cassette.spans(insert)
+                out[name] = {
+                    'oligo_id': r[id_col], 'insert': insert,
+                    'edit': r.get(edit_col, '') if edit_col else '',
+                    'elements': ({k: insert[max(v[0], 0):v[1]] for k, v in spans.items()}
+                                 if spans else {}),
+                }
     return out
 
 
@@ -1397,17 +1624,24 @@ def platemap(cfg: Config) -> tuple[dict, dict]:
     keeps a transposed column or a well picked twice intact, which is exactly
     what a plate map is for.
 
+    A cell is read the way the planner writes one, so a plate that carries two
+    libraries maps as readily as a plate of bare numbers; a cell that names no
+    design is skipped, which is what the columns of working notes beside the
+    grid amount to.
+
     Returns (well_of, grid) where well_of maps a design to every (plate, row,
     col) it occupies and grid maps (plate, row, col) to its design.
 
     Parameters:
     cfg (Config, required): run configuration
+
+    Dependencies: _sheet_libraries(), _design_of()
     '''
     pl = cfg.plate
     rows_label = pl.get('rows', 'ABCDEFGH')
     n_cols = int(pl.get('n_cols', 12))
     block = re.compile(pl.get('block_regex', r'96-well\s+(\d+)'))
-    name_format = cfg.designs.get('name_format', '{n}')
+    libs, default_lib, aliases = _sheet_libraries(cfg)
 
     well_of, grid, plate = {}, {}, None
     with open(cfg.path(pl['sheet'])) as f:
@@ -1422,9 +1656,9 @@ def platemap(cfg: Config) -> tuple[dict, dict]:
             if plate and cells[0] in rows_label:
                 row = cells[0]
                 for j, v in enumerate(cells[1:n_cols + 1], start=1):
-                    if not v or not v.isdigit():
+                    d = _design_of(v, libs, default_lib, aliases)
+                    if not d:
                         continue
-                    d = name_format.format(n=v)
                     grid[(plate, row, j)] = d
                     # a design picked twice keeps every well it occupies
                     well_of.setdefault(d, []).append((plate, row, j))
@@ -1444,20 +1678,22 @@ def pool_lookup(cfg: Config) -> dict:
     Parameters:
     cfg (Config, required): run configuration
 
-    Dependencies: Config.path(), Config.design_name()
+    Dependencies: _sheet_libraries(), _design_of()
     '''
     pl = cfg.plate.get('pools')
     if not pl:
         return {}
     pool_col = pl.get('pool_col', 'nanopore_name')
     mix_col = pl.get('mix_col', 'plasmid_mix')
-    name_format = cfg.designs.get('name_format', '{n}')
+    libs, default_lib, aliases = _sheet_libraries(cfg)
     out = {}
     with open(cfg.path(pl['sheet']), encoding='utf-8-sig', newline='') as f:
         for r in csv.DictReader(f):
             pool = r[pool_col].strip()
-            for n in re.findall(r'\d+', r[mix_col]):
-                out[name_format.format(n=n)] = pool
+            for token in str(r[mix_col]).strip().strip('[]').split(','):
+                name = _design_of(token, libs, default_lib, aliases)
+                if name:
+                    out[name] = pool
     return out
 
 
@@ -2302,9 +2538,6 @@ def run(config: str | Path, stages: list[str] | None = None) -> None:
 
 
 # Staging
-_MIX_TOKEN = re.compile(r'^(?P<lib>[A-Za-z]*?)(?P<n>\d+)(?P<colony>[Cc]\d+)?$')
-
-
 def _stage_libraries(cfg: Config) -> dict:
     '''
     _stage_libraries(): the plasmid source each mix prefix draws from
@@ -2357,6 +2590,7 @@ def _mix_refs(mix: str, pool: str, libs: dict, default_lib: str, aliases: dict) 
                               designs whose sheet position is not their own number
     '''
     refs = []
+    fmts = {k: v['name_format'] for k, v in libs.items()}
     for token in (t.strip() for t in str(mix).strip().strip('[]').split(',')):
         if not token:
             continue
@@ -2369,8 +2603,7 @@ def _mix_refs(mix: str, pool: str, libs: dict, default_lib: str, aliases: dict) 
         if lib not in libs:
             raise ValueError(f'{pool}: {token!r} names library {lib!r}, which stage.libraries '
                              f'does not define (it has {sorted(libs)})')
-        key = f'{lib}{m.group("n")}'
-        name = aliases.get(key, aliases.get(token, libs[lib]['name_format'].format(n=m.group('n'))))
+        name = _design_of(token, fmts, default_lib, aliases)
         refs.append((name, os.path.join(libs[lib]['plasmids'], f'{name}.fasta')))
     return refs
 
@@ -2486,11 +2719,14 @@ def stage(cfg: Config, copy_fastq: bool = True) -> pd.DataFrame:
         where = 'every pool' if held[stem] == len(pools) else f'{held[stem]}/{len(pools)} pools'
         flag = '' if stem in cfg.vectors else '  (not in `vector`: it will be scored as a design)'
         print(f'  {where} also references {stem}{flag}')
-    bb_stem = os.path.basename(cfg.path(cfg.backbone))[:-len('.fasta')] if cfg.backbone else ''
-    if bb_stem and bb_stem not in extra_stems:
-        print(f'  note: {bb_stem}, the bare backbone, is not staged. Self-ligated backbone is '
-              'the failure that survives picking, and with no reference of its own its reads '
-              'attach to the nearest designed plasmid. Add it to stage.extra and to vector.')
+    # one note per library: a pool that holds two libraries can self-ligate either
+    for bb in dict.fromkeys(lib.backbone for lib in cfg.libs if lib.backbone):
+        bb_stem = os.path.basename(cfg.path(bb))[:-len('.fasta')]
+        if bb_stem not in extra_stems:
+            print(f'  note: {bb_stem}, the bare backbone, is not staged. Self-ligated backbone '
+                  'is the failure that survives picking, and with no reference of its own its '
+                  'reads attach to the nearest designed plasmid. Add it to stage.extra and to '
+                  'vector.')
     if missing:
         print(f'MISSING ({len(missing)}): ' + ', '.join(missing[:10]))
     return df
