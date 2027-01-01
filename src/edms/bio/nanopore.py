@@ -1922,6 +1922,23 @@ PALETTE = [('PASS', '#2b7a4b'), ('PASS(flagged)', '#8bc34a'), ('EDIT_ERROR', '#f
 CMAP = dict(PALETTE)
 
 
+def well_label(cfg: Config, design: str) -> str:
+    '''
+    well_label(): how a well is labelled on a plate map
+
+    The number alone, as the planner writes it, except on a run holding more
+    than one library: there the number alone collides, since each library
+    numbers its designs from one, so the library's letter goes in front and the
+    label reads the way the planner writes a mixed plate - n199, e384.
+
+    Parameters:
+    cfg (Config, required): run configuration
+    design (str, required): design name, e.g. 'nMUZ380_199'
+    '''
+    number = design.split('_')[-1]
+    return f'{design[0]}{number}' if len(cfg.libs) > 1 else number
+
+
 def bucket(row: dict, cas: Cassette, empty: set) -> str:
     '''
     bucket(): collapse the detailed verdicts into the outcomes shown on a plate map
@@ -1989,7 +2006,7 @@ def plots(cfg: Config) -> None:
                                        edgecolor='#bbb' if r['bucket'] == 'NOT_PICKED' else 'white',
                                        linewidth=1.2))
             if r['bucket'] != 'PASS':
-                ax.text(c, y, r['design'].split('_')[-1], ha='center', va='center',
+                ax.text(c, y, well_label(cfg, r['design']), ha='center', va='center',
                         fontsize=5.5, weight='bold',
                         color='#999' if r['bucket'] == 'NOT_PICKED' else 'white')
         ax.set_xlim(.4, n_cols + .6)
@@ -2295,7 +2312,7 @@ def report(cfg: Config) -> str:
                     tds.append('<td class="empty"></td>')
                     continue
                 tds.append(f'<td class="{status[key]}" data-k="{key}" tabindex="0">'
-                           f'<span class="n">{detail[key]["design"].split("_")[-1]}</span></td>')
+                           f'<span class="n">{well_label(cfg, detail[key]["design"])}</span></td>')
             out.append('<tr>' + ''.join(tds) + '</tr>')
         return '\n'.join(out) + '</table>'
 

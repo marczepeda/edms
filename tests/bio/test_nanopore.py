@@ -1198,3 +1198,14 @@ def test_empty_backbone_still_calls_a_self_ligated_short_insert(two_lib):
         _fastq(out / f"n2.fasta.consensus_{which}.fastq", BACKBONE2)
     row = _row(n.empty_backbone(_two_lib_cfg(two_lib)).to_dict("records"), "n2")
     assert row["empty_backbone"] == "yes" and row["len_delta"] == -len(NSPACERS[2])
+
+
+def test_well_label_is_the_number_alone_on_a_one_library_run(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    assert n.well_label(cfg, "eMUZ380_384") == "384"
+
+
+def test_well_label_keeps_the_library_letter_on_a_mixed_run(two_lib):
+    cfg = _two_lib_cfg(two_lib)
+    assert n.well_label(cfg, "nMUZ380_199") == "n199"
+    assert n.well_label(cfg, "eMUZ380_199") == "e199"
