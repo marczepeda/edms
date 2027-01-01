@@ -1528,6 +1528,8 @@ Examples:[/red]
         ("cassette", nanopore.cassette_qc, "Score the cassette element by element against background"),
         ("artifacts", nanopore.artifacts, "Is a flagged difference real, or consensus smoothing"),
         ("empty", nanopore.empty_backbone, "Flag consensuses that are backbone with no insert"),
+        ("identify", nanopore.identify, "Name the design a wrong insert actually holds"),
+        ("combine", nanopore.combine, "Pull several runs together into one answer per design"),
         ("rescue", nanopore.rescue, "Find every design in every pool's raw reads"),
         ("master", nanopore.master, "Join every analysis onto the plate map"),
         ("worklist", nanopore.worklist, "One bench disposition per well"),

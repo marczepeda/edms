@@ -426,6 +426,87 @@ class Cassette:
         return ' and '.join(labels)
 
 
+def _cassette(raw: dict, where: str = 'cassette') -> Cassette:
+    '''
+    _cassette(): build and check one cassette layout from its configuration block
+
+    Parameters:
+    raw (dict, required): the configuration block
+    where (str, optional): its name in the configuration, for error messages
+                           (Default: 'cassette')
+    '''
+    cas = Cassette(
+        elements=[Element(**e) for e in raw.get('elements', [])],
+        windows=[Window(**w) for w in raw.get('windows', [])],
+        anchor=raw.get('anchor', 30),
+        n_control=raw.get('n_control', 8),
+        control_anchor=raw.get('control_anchor', 25),
+    )
+    if not cas.elements:
+        raise ValueError(f'{where}.elements is required: declare the layout of your insert')
+    if not cas.windows:
+        cas.windows = [Window('insert'), Window('flank100', pad=100, verdict='flank',
+                                                label='cassette ±100 bp',
+                                                error_label='the flanking vector')]
+    if not cas.critical:
+        cas.elements[0].critical = True
+    names = [e.name for e in cas.regions]
+    if len(set(names)) != len(names):
+        raise ValueError(f'{where} element and window names must be unique: {names}')
+    kinds = [e.kind for e in cas.elements]
+    for a, b in zip(kinds, kinds[1:]):
+        if a == b == 'variable':
+            raise ValueError('two variable elements in a row are not resolvable; '
+                             'separate them with a constant element')
+    return cas
+
+
+@dataclass
+class Library:
+    '''
+    Library: one source of designed plasmids in a run
+
+    A pool can hold plasmids from more than one library, and two libraries
+    rarely share a backbone, a cassette layout or an oligo sheet.  Every
+    per-reference measurement - where the insert ends, which elements it is
+    made of, what it was ordered as - therefore has to be taken from the
+    library the reference belongs to rather than from the run as a whole.
+    Using the run's backbone on a reference built from a different one moves
+    the insert boundary by the difference between them, which silently scores
+    a stretch of vector as though it were part of the design.
+
+    The per-well stages that join everything together - master(), worklist(),
+    plots(), report() - name their columns from the default library's
+    cassette, so a second library should use a subset of its element and
+    window names.  Reusing a name keeps one column per region across the run;
+    inventing one leaves that library's measurements out of the joined table.
+
+    Attributes:
+    name (str): the library's key in the configuration
+    match (str): regular expression a reference stem must match to belong here
+    backbone (str): backbone .fasta for this library's references
+    cassette (Cassette): this library's element layout
+    designs (dict): this library's oligo sheet and how a design name is read off it
+    '''
+    name: str = ''
+    match: str = ''
+    backbone: str = ''
+    cassette: Cassette = field(default_factory=Cassette)
+    designs: dict = field(default_factory=dict)
+
+    def design_name(self, raw: str) -> str:
+        '''
+        design_name(): the design name one of this library's oligo sheet IDs maps to
+
+        Parameters:
+        raw (str, required): the value of the sheet's id column
+        '''
+        m = re.search(self.designs.get('id_regex', r'\.(\d+)'), raw)
+        if not m:
+            return ''
+        return self.designs.get('name_format', '{n}').format(n=m.group(1))
+
+
 @dataclass
 class Config:
     '''
@@ -445,12 +526,20 @@ class Config:
     gif (str): relative path template for the alignment GIF, with {pool} and {design}
     cassette (Cassette): the element layout
     designs (dict): the oligo sheet and how a design name is read off it
+    libraries (dict): the other libraries this run's pools hold, each naming the
+                      reference stems that belong to it and whichever of
+                      `backbone`, `cassette` and `designs` differ from the run's
+                      own.  A reference no entry matches belongs to the run's
+                      own library, so a configuration without this block is a
+                      one-library run and behaves exactly as before.
     plate (dict): the plate sheet, pool naming and the never-picked list
     stage (dict): the nanopore sheet, plasmid directory and extra references
                   stage() builds cluster_src/ from, before the run
     rescue_cfg (dict): what the raw-read scan anchors on and probes with
     thresholds (dict): read-count, ambiguity, artifact and rescue cut-offs
     report (dict): page title, narrative notes and the bench protocol
+    combine (dict): for a configuration that pulls several runs together - the
+                    runs to read, and how a design name says which library it is
     '''
     name: str = 'library'
     out_dir: str = '.'
@@ -463,11 +552,18 @@ class Config:
     gif: str = ''
     cassette: Cassette = field(default_factory=Cassette)
     designs: dict = field(default_factory=dict)
+    libraries: dict = field(default_factory=dict)
     plate: dict = field(default_factory=dict)
     stage: dict = field(default_factory=dict)
     rescue_cfg: dict = field(default_factory=dict)
     thresholds: dict = field(default_factory=dict)
+    # A spacer cloned with one extra G at its 5' end still works: U6 and 7SK
+    # both prefer a G there, and the extra base sits outside the protospacer
+    # match.  Set this and such a well is confirmed rather than failed, with the
+    # extra base recorded so it is never silently lost.
+    accept_extra_5g: bool = False
     report: dict = field(default_factory=dict)
+    combine: dict = field(default_factory=dict)
     base: str = '.'
 
     _THRESHOLDS = {'min_reads': 10, 'good_reads': 100, 'amb_frac': 0.3,
@@ -481,6 +577,8 @@ class Config:
         raw = self.vector if isinstance(self.vector, (list, tuple, set)) else \
             str(self.vector or '').split(',')
         self.vector = [str(v).strip() for v in raw if str(v).strip()]
+        self._libs = None
+        self._backbones = {}
 
     @property
     def vectors(self) -> set:
@@ -496,6 +594,62 @@ class Config:
         stem is scored as a design: each is reported present or absent.
         '''
         return set(self.vector)
+
+    @property
+    def libs(self) -> list:
+        '''
+        libs(): every library in the run, the run's own last
+
+        A configuration with no `libraries` block has exactly one library: the
+        run's own backbone, cassette and oligo sheet.  That entry is also what
+        a reference no pattern matches falls back to, which is why it is last.
+        '''
+        if self._libs is None:
+            libs = []
+            for name, spec in (self.libraries or {}).items():
+                spec = spec or {}
+                libs.append(Library(
+                    name=str(name),
+                    match=spec.get('match', ''),
+                    backbone=spec.get('backbone') or self.backbone,
+                    cassette=(_cassette(spec['cassette'], f'libraries.{name}.cassette')
+                              if spec.get('cassette') else self.cassette),
+                    designs={**(self.designs or {}), **(spec.get('designs') or {})}))
+            libs.append(Library(name='', match='', backbone=self.backbone,
+                                cassette=self.cassette, designs=self.designs or {}))
+            self._libs = libs
+        return self._libs
+
+    def library_of(self, stem: str) -> Library:
+        '''
+        library_of(): the library a reference belongs to
+
+        Parameters:
+        stem (str, required): reference stem, e.g. 'nMUZ380_199'
+        '''
+        for lib in self.libs:
+            if lib.match and re.search(lib.match, stem):
+                return lib
+        return self.libs[-1]
+
+    def backbone_seq(self, stem: str) -> str:
+        '''
+        backbone_seq(): the backbone sequence of the library a reference belongs to
+
+        Read once per backbone file and kept, since every reference of a
+        library asks for the same one.
+
+        Parameters:
+        stem (str, required): reference stem
+
+        Dependencies: library_of(), read_fasta()
+        '''
+        file = self.path(self.library_of(stem).backbone)
+        if not file:
+            return ''
+        if file not in self._backbones:
+            self._backbones[file] = read_fasta(file)
+        return self._backbones[file]
 
     def path(self, value: str) -> str:
         '''
@@ -533,12 +687,10 @@ class Config:
 
         Parameters:
         raw (str, required): the value of the sheet's id column
+
+        Dependencies: Library.design_name()
         '''
-        pattern = self.designs.get('id_regex', r'\.(\d+)')
-        m = re.search(pattern, raw)
-        if not m:
-            return ''
-        return self.designs.get('name_format', '{n}').format(n=m.group(1))
+        return self.libs[-1].design_name(raw)
 
 
 def load_config(file: str | Path) -> Config:
@@ -553,35 +705,70 @@ def load_config(file: str | Path) -> Config:
     # a key starting with _ is a comment, so a configuration can document itself
     raw = {k: v for k, v in raw.items() if not k.startswith('_')}
     raw['rescue_cfg'] = raw.pop('rescue', raw.get('rescue_cfg', {})) or {}
-    cas = raw.pop('cassette', {}) or {}
-    cassette = Cassette(
-        elements=[Element(**e) for e in cas.get('elements', [])],
-        windows=[Window(**w) for w in cas.get('windows', [])],
-        anchor=cas.get('anchor', 30),
-        n_control=cas.get('n_control', 8),
-        control_anchor=cas.get('control_anchor', 25),
-    )
+    # a configuration that only combines other runs has no sequencing of its
+    # own, so it declares no cassette: each run it names brings its own
+    spec = raw.pop('cassette', {}) or {}
+    cassette = Cassette() if (raw.get('combine') and not spec) else _cassette(spec)
     cfg = Config(cassette=cassette, base=str(file.parent.resolve()), **raw)
-    if not cfg.cassette.elements:
-        raise ValueError('cassette.elements is required: declare the layout of your insert')
-    if not cfg.cassette.windows:
-        cfg.cassette.windows = [Window('insert'), Window('flank100', pad=100, verdict='flank',
-                                       label='cassette ±100 bp',
-                                       error_label='the flanking vector')]
-    if not cfg.cassette.critical:
-        cfg.cassette.elements[0].critical = True
-    names = [e.name for e in cfg.cassette.regions]
-    if len(set(names)) != len(names):
-        raise ValueError(f'cassette element and window names must be unique: {names}')
-    kinds = [e.kind for e in cfg.cassette.elements]
-    for a, b in zip(kinds, kinds[1:]):
-        if a == b == 'variable':
-            raise ValueError('two variable elements in a row are not resolvable; '
-                             'separate them with a constant element')
+    # build every library now, so a bad one is a load error rather than a
+    # surprise part-way through a stage
+    cfg.libs
     return cfg
 
 
 # Internal helpers
+# the planner writes a design as a number, optionally with its library's letter
+# in front and the colony behind: 384, e459, n199, e705c1
+_MIX_TOKEN = re.compile(r'^(?P<lib>[A-Za-z]*?)(?P<n>\d+)(?P<colony>[Cc]\d+)?$')
+
+
+def _sheet_libraries(cfg: Config) -> tuple[dict, str, dict]:
+    '''
+    _sheet_libraries(): how to read a design name out of a planner cell
+
+    Which letter means which library, and how a number becomes a reference
+    name, is the question staging already answers, so the answer is taken from
+    the same `stage` block rather than configured twice.  A run with no such
+    block has one library and one name format, which is how a plate sheet of
+    bare numbers has always been read.
+
+    Returns (name format by library letter, the letter a bare number means,
+    aliases by design key).
+
+    Parameters:
+    cfg (Config, required): run configuration
+    '''
+    st = cfg.stage or {}
+    fmt = (cfg.designs or {}).get('name_format', '{n}')
+    libs = {str(k).strip(): (v or {}).get('name_format', fmt)
+            for k, v in (st.get('libraries') or {}).items()}
+    default = str(st.get('default_library', '')).strip()
+    libs.setdefault(default, fmt)
+    aliases = {str(k).strip(): str(v).strip() for k, v in (st.get('aliases') or {}).items()}
+    return libs, default, aliases
+
+
+def _design_of(token: str, libs: dict, default_lib: str, aliases: dict) -> str:
+    '''
+    _design_of(): the design one planner cell names, or '' where it names none
+
+    Parameters:
+    token (str, required): one cell, or one entry of a mix list, e.g. 'e705c1'
+    libs (dict, required): name format by library letter
+    default_lib (str, required): the letter a bare number means
+    aliases (dict, required): design key -> the reference name it really is
+    '''
+    token = str(token).strip()
+    m = _MIX_TOKEN.match(token)
+    if not m:
+        return ''
+    lib = m.group('lib') or default_lib
+    if lib not in libs:
+        return ''
+    key = f'{lib}{m.group("n")}'
+    return aliases.get(key, aliases.get(token, libs[lib].format(n=m.group('n'))))
+
+
 def _write(rows: list[dict], file: str, cols: list[str] | None = None) -> pd.DataFrame:
     '''
     _write(): write rows to .csv and hand them back as a DataFrame
@@ -642,7 +829,8 @@ def _consensuses(run_dir: str, vectors: set):
         yield stem, cons
 
 
-def _compare(ref: str, con: str, insert_len: int, anchor: int = 30) -> dict:
+def _compare(ref: str, con: str, insert_len: int, anchor: int = 30,
+             accept_extra_5g: bool = False) -> dict:
     '''
     _compare(): locate the insert in a consensus and diff it against the reference
 
@@ -657,6 +845,8 @@ def _compare(ref: str, con: str, insert_len: int, anchor: int = 30) -> dict:
     con (str, required): consensus sequence
     insert_len (int, required): designed insert length
     anchor (int, optional): anchor length (Default: 30)
+    accept_extra_5g (bool, optional): call an insert that is the design with one
+        extra G at its 5' end 'extra_5g' rather than a mismatch (Default: False)
     '''
     out = {'orientation': '', 'observed_insert': '', 'insert_match': '',
            'insert_diffs': '', 'plasmid_len_delta': '', 'plasmid_mismatches': ''}
@@ -678,9 +868,14 @@ def _compare(ref: str, con: str, insert_len: int, anchor: int = 30) -> dict:
         observed = doubled[i + anchor:j]
         out['orientation'] = orient
         out['observed_insert'] = observed
-        out['insert_match'] = 'yes' if observed == expected else 'no'
+        extra_g = (accept_extra_5g and observed[:1] == 'G'
+                   and observed[1:] == expected)
+        out['insert_match'] = ('yes' if observed == expected
+                               else 'extra_5g' if extra_g else 'no')
         if observed == expected:
             out['insert_diffs'] = 0
+        elif extra_g:
+            out['insert_diffs'] = "extra 5' G"
         elif len(observed) == len(expected):
             out['insert_diffs'] = sum(a != b for a, b in zip(observed, expected))
         else:
@@ -708,7 +903,8 @@ def _verdict(assigned: int, classified: int, not_assigned: int, insert_match: st
     assigned (int, required): reads assigned to this reference
     classified (int, required): reads classified in this pool
     not_assigned (int, required): classified reads that went to no single reference
-    insert_match (str, required): 'yes', 'no', 'unanchored' or '' for no consensus
+    insert_match (str, required): 'yes', 'extra_5g', 'no', 'unanchored', or ''
+        for no consensus
     min_reads (int, required): below this a plasmid fails
     good_reads (int, required): below this a plasmid is flagged LOW_READS
     amb_frac (float, required): not_assigned/classified above this flags AMBIGUOUS
@@ -727,6 +923,8 @@ def _verdict(assigned: int, classified: int, not_assigned: int, insert_match: st
     if insert_match == 'no':
         return 'FAIL_WRONG_INSERT'
     flags = []
+    if insert_match == 'extra_5g':
+        flags.append('EXTRA_5G')
     if classified and not_assigned / classified > amb_frac:
         flags.append('AMBIGUOUS')
     if assigned < good_reads:
@@ -750,7 +948,6 @@ def qc(cfg: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
     '''
     th = cfg.thresholds
     results_dir, fasta_dir = cfg.path(cfg.results_dir), cfg.path(cfg.fasta_dir)
-    backbone_len = len(read_fasta(cfg.path(cfg.backbone))) if cfg.backbone else None
 
     rows, group_rows = [], []
     for group, run_dir, log_path in _runs(results_dir):
@@ -781,9 +978,14 @@ def qc(cfg: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
                 con = lines[1].strip().upper() if len(lines) >= 4 else None
 
             is_vector = stem in cfg.vectors
+            # the insert ends where this reference's own backbone begins, which
+            # is not the same place for two libraries built on different ones
+            lib = cfg.library_of(stem)
+            backbone_len = len(cfg.backbone_seq(stem))
             insert_len = (len(ref) - backbone_len) if (backbone_len and ref and not is_vector) else 0
 
-            cmp = (_compare(ref, con, insert_len, cfg.cassette.anchor)
+            cmp = (_compare(ref, con, insert_len, lib.cassette.anchor,
+                            cfg.accept_extra_5g)
                    if (ref and insert_len > 0)
                    else {'orientation': '', 'observed_insert': '', 'insert_match': '',
                          'insert_diffs': '',
@@ -847,11 +1049,9 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
 
     Dependencies: read_fasta(), read_consensus(), frame(), cut(), edit_distance()
     '''
-    cas = cfg.cassette
-    bb = read_fasta(cfg.path(cfg.backbone))
     fasta_dir = cfg.path(cfg.fasta_dir)
-    first_var = cas.variables[0].name if cas.variables else cas.elements[0].name
-    control = cas.windows[-1]
+    default = cfg.cassette
+    first_var = default.variables[0].name if default.variables else default.elements[0].name
     out = []
 
     for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
@@ -859,6 +1059,10 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
             fa = os.path.join(fasta_dir, stem + '.fasta')
             if not os.path.exists(fa):
                 continue
+            cas = cfg.library_of(stem).cassette
+            control = cas.windows[-1]
+            fv = cas.variables[0].name if cas.variables else cas.elements[0].name
+            bb = cfg.backbone_seq(stem)
             ref = read_fasta(fa)
             ilen = len(ref) - len(bb)
             if ilen <= 0:
@@ -866,7 +1070,7 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
             sp = cas.spans(ref[:ilen])
             seq, qual = read_consensus(cons)
             row = {'group_name': group, 'reference': stem, 'insert_len': ilen,
-                   f'{first_var}_len': (sp[first_var][1] - sp[first_var][0]) if sp else -1,
+                   f'{fv}_len': (sp[fv][1] - sp[fv][0]) if sp else -1,
                    'consensus_len': len(seq)}
             if not seq:
                 row['status'] = 'no_consensus'
@@ -927,9 +1131,12 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
             row['status'] = 'scored'
             out.append(row)
 
+    # every library's regions, so a second library's columns are written rather
+    # than quietly dropped by the writer
+    critical = [e for lib in cfg.libs for e in lib.cassette.critical]
     cols = ['group_name', 'reference', 'status', 'junction_verdict', 'insert_len',
-            f'{first_var}_len', 'consensus_len'] + [f'{e.name}_exact' for e in cas.critical]
-    for region in cas.regions:
+            f'{first_var}_len', 'consensus_len'] + [f'{e.name}_exact' for e in critical]
+    for region in [r for lib in cfg.libs for r in lib.cassette.regions]:
         cols += [f'{region.name}_len', f'{region.name}_errors', f'{region.name}_expected',
                  f'{region.name}_above_background']
     cols += ['control_windows', 'control_median_errors', 'control_max_errors',
@@ -940,7 +1147,7 @@ def cassette_qc(cfg: Config) -> pd.DataFrame:
     scored = [r for r in out if r.get('status') == 'scored']
     print(f'{len(out)} plasmids, {len(scored)} scored')
     print('  status          :', dict(Counter(r.get('status') for r in out)))
-    for e in cas.critical:
+    for e in {e.name: e for e in critical}.values():
         print(f'  {e.name} exact    :', dict(Counter(r.get(f'{e.name}_exact') for r in scored)))
     print('  cassette verdict:', dict(Counter(r.get('junction_verdict') for r in scored)))
     bgs = [r['background_per_kb'] for r in scored if r.get('background_per_kb') != '']
@@ -979,6 +1186,26 @@ def _call(qs: list, errors: int, agree: str, want_len: int,
     return call
 
 
+def _artifact_target(cas: Cassette, want: str):
+    '''
+    _artifact_target(): the element an artifact check examines in one cassette
+
+    The configured element is the run's, and a second library need not have an
+    element of that name; where it does not, its own last critical element is
+    the one that carries the edit.
+
+    Parameters:
+    cas (Cassette, required): the cassette to look in
+    want (str, required): the configured element name, or '' for none
+    '''
+    if want:
+        try:
+            return cas.by_name(want)
+        except KeyError:
+            pass
+    return cas.critical[-1]
+
+
 def artifacts(cfg: Config) -> pd.DataFrame:
     '''
     artifacts(): is a flagged difference real, or consensus smoothing
@@ -1010,10 +1237,9 @@ def artifacts(cfg: Config) -> pd.DataFrame:
 
     Dependencies: cassette_qc() output, read_fasta(), read_consensus(), frame()
     '''
-    cas, th = cfg.cassette, cfg.thresholds
-    bb = read_fasta(cfg.path(cfg.backbone))
+    th = cfg.thresholds
     fasta_dir = cfg.path(cfg.fasta_dir)
-    target = cas.by_name(cfg.report.get('artifact_element') or cas.critical[-1].name)
+    want = cfg.report.get('artifact_element') or ''
     jr = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_cassette_qc.csv'))}
     out = []
 
@@ -1025,6 +1251,9 @@ def artifacts(cfg: Config) -> pd.DataFrame:
             fa = os.path.join(fasta_dir, stem + '.fasta')
             if not os.path.exists(fa):
                 continue
+            cas = cfg.library_of(stem).cassette
+            target = _artifact_target(cas, want)
+            bb = cfg.backbone_seq(stem)
             ref = read_fasta(fa)
             ilen = len(ref) - len(bb)
             sp = cas.spans(ref[:ilen])
@@ -1073,7 +1302,14 @@ def artifacts(cfg: Config) -> pd.DataFrame:
             })
             out.append(row)
 
-    df = _write(out, cfg.out('_artifact.csv'))
+    cols = ['group_name', 'reference', 'junction_verdict']
+    cols += [f'{e.name}_errors' for lib in cfg.libs for e in lib.cassette.critical]
+    targets = [_artifact_target(lib.cassette, want) for lib in cfg.libs]
+    cols += [f'{t.name}_{s}' for t in targets for s in ('len', 'min_phred', 'mean_phred')]
+    cols += ['no_prior_agrees', 'plasmid_len_delta']
+    cols += [f'{p}_{t.name}' for t in targets for p in ('expected', 'observed')]
+    cols += ['call']
+    df = _write(out, cfg.out('_artifact.csv'), list(dict.fromkeys(cols)))
     print(f'{len(out)} flagged clones assessed')
     print('  call:', dict(Counter(r['call'] for r in out)))
     return df
@@ -1095,7 +1331,6 @@ def empty_backbone(cfg: Config) -> pd.DataFrame:
 
     Dependencies: read_fasta(), read_consensus(), _match_rate()
     '''
-    bb = read_fasta(cfg.path(cfg.backbone))
     fasta_dir = cfg.path(cfg.fasta_dir)
     rows = []
     for group, run_dir, _ in _runs(cfg.path(cfg.results_dir)):
@@ -1103,14 +1338,21 @@ def empty_backbone(cfg: Config) -> pd.DataFrame:
             fa = os.path.join(fasta_dir, stem + '.fasta')
             if not os.path.exists(fa):
                 continue
+            bb = cfg.backbone_seq(stem)
             ref = read_fasta(fa)
             seq = read_consensus(cons)[0]
             if not seq:
                 continue
             ilen = len(ref) - len(bb)
             delta = len(seq) - len(ref)
-            # only worth testing when the consensus is short by about an insert
-            if not (-(ilen + 60) <= delta <= -(ilen - 60)):
+            # Only worth testing when the consensus is short by about an insert.
+            # The tolerance can never reach half an insert, or the window would
+            # span zero and a full-length plasmid would answer to it: a 21 nt
+            # spacer is inside a flat +/-60 bp of its own backbone, and the
+            # identity test cannot separate them either, since 21 bases in 8.8 kb
+            # leave a correct plasmid 99.8% identical to the bare backbone.
+            tol = min(60, ilen // 2)
+            if not (-(ilen + tol) <= delta <= -(ilen - tol)):
                 continue
             rate = _match_rate(bb, seq)
             cut_off = cfg.thresholds['backbone_identity']
@@ -1198,35 +1440,159 @@ def _pool_fastq(cfg: Config, pool: str) -> str:
 
 def designs(cfg: Config) -> dict[str, dict]:
     '''
-    designs(): design -> insert, edit and element sequences, from the oligo sheet
+    designs(): design -> insert, edit and element sequences, from the oligo sheets
+
+    One sheet per library, each read with that library's own cassette, so a
+    design's elements are the ones it was actually built from.  A library that
+    names no sheet of its own contributes nothing here rather than being read
+    off another library's.
 
     Parameters:
     cfg (Config, required): run configuration
 
-    Dependencies: Cassette.spans()
+    Dependencies: Cassette.spans(), Library.design_name()
     '''
-    d = cfg.designs
-    sheet = cfg.path(d.get('sheet', ''))
-    if not sheet:
-        raise ValueError('designs.sheet is required: the oligo sheet the library was ordered from')
-    id_col = d.get('id_col', 'ID')
-    insert_col = d.get('insert_col', 'Insert')
-    edit_col = d.get('edit_col', '')
-    out = {}
-    with open(sheet, encoding='utf-8-sig', newline='') as f:
-        for r in csv.DictReader(f):
-            name = cfg.design_name(r[id_col])
-            if not name:
+    out, seen = {}, set()
+    for lib in cfg.libs:
+        d = lib.designs
+        sheet = cfg.path(d.get('sheet', ''))
+        if not sheet:
+            if lib.name:
                 continue
-            insert = r[insert_col].strip().upper()
-            spans = cfg.cassette.spans(insert)
-            out[name] = {
-                'oligo_id': r[id_col], 'insert': insert,
-                'edit': r.get(edit_col, '') if edit_col else '',
-                'elements': ({k: insert[max(v[0], 0):v[1]] for k, v in spans.items()}
-                             if spans else {}),
-            }
+            raise ValueError('designs.sheet is required: '
+                             'the oligo sheet the library was ordered from')
+        # two libraries can share a sheet and read different names off it, but
+        # reading the same sheet the same way twice is just work
+        if (sheet, d.get('id_regex', ''), d.get('name_format', '')) in seen:
+            continue
+        seen.add((sheet, d.get('id_regex', ''), d.get('name_format', '')))
+        id_col = d.get('id_col', 'ID')
+        insert_col = d.get('insert_col', 'Insert')
+        edit_col = d.get('edit_col', '')
+        with open(sheet, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f):
+                name = lib.design_name(r[id_col])
+                if not name:
+                    continue
+                insert = r[insert_col].strip().upper()
+                spans = lib.cassette.spans(insert)
+                out[name] = {
+                    'oligo_id': r[id_col], 'insert': insert,
+                    'edit': r.get(edit_col, '') if edit_col else '',
+                    'elements': ({k: insert[max(v[0], 0):v[1]] for k, v in spans.items()}
+                                 if spans else {}),
+                }
     return out
+
+
+def identify(cfg: Config) -> pd.DataFrame:
+    '''
+    identify(): name the design a wrong insert actually holds
+
+    Every consensus that does not match its own design is matched against the
+    whole library it belongs to, never across libraries - an ngRNA spacer is
+    compared with the other ngRNA spacers, not with epegRNA inserts, which are
+    a different length and could only ever match by accident.
+
+    An exact hit on another member is a swap: the well holds a real plasmid,
+    just not the one it is labelled with.  Everything else is reported with the
+    distance to its own design alongside the distance to the nearest other
+    member, because a consensus one base off its own design is a synthesis
+    error, not a swap, however close some other member happens to sit.
+
+    A well no colony was ever picked into cannot be a swap, whatever its
+    consensus says: there is nothing in it to be mislabelled, and reads under
+    its reference came from its pool-mates.  Those are reported too, because an
+    exact hit on a pool-mate is the signature of that bleed-through, but they
+    are never named as holding anything.
+
+    Parameters:
+    cfg (Config, required): run configuration
+
+    Dependencies: designs(), edit_distance()
+    '''
+    lib = designs(cfg)
+    if not lib:
+        raise ValueError('identify needs designs.sheet: the library to match against')
+
+    nopick = set()
+    npk = cfg.path(cfg.plate.get('not_picked', ''))
+    if npk and os.path.exists(npk):
+        nopick = {r['design'] for r in _rows(npk)}
+
+    # one pool of candidates per library, so a match can only come from the
+    # library the well belongs to
+    members = defaultdict(dict)
+    for name, m in lib.items():
+        members[cfg.library_of(name).name][m['insert']] = \
+            members[cfg.library_of(name).name].get(m['insert'], name)
+
+    rows = []
+    for r in _rows(cfg.out('_qc.csv')):
+        obs = (r.get('observed_insert') or '').strip().upper()
+        exp = (r.get('expected_insert') or '').strip().upper()
+        if r.get('is_vector') == 'True' or not obs or obs == exp:
+            continue
+        if r.get('insert_match') == 'extra_5g':
+            continue
+        stem = r['reference']
+        pool = members.get(cfg.library_of(stem).name, {})
+        own = edit_distance(obs, exp) if exp else ''
+        hit, dist = pool.get(obs, ''), 0 if obs in pool else None
+        if not hit:
+            # length alone rules most of the library out before any alignment
+            best, bd = '', None
+            for seq, name in pool.items():
+                if bd is not None and abs(len(seq) - len(obs)) > bd:
+                    continue
+                d = edit_distance(obs, seq)
+                if bd is None or d < bd:
+                    best, bd = name, d
+            hit, dist = best, bd
+        own_n = int(own) if own != '' else None
+        if stem in nopick:
+            # no colony went into this well, so nothing here is mislabelled
+            kind = ('pool-mate read into an empty well' if dist == 0 and hit != stem
+                    else 'well never picked')
+        elif not hit:
+            kind = 'no library to match against'
+        elif dist == 0 and hit != stem:
+            kind = 'swap'
+        elif own_n is not None and (dist is None or own_n <= dist):
+            kind = 'own design, with errors'
+        else:
+            kind = 'nearer another member'
+        a = _number(stem)
+        b = _number(hit)
+        rows.append({
+            'group_name': r['group_name'], 'reference': stem,
+            'verdict': r.get('verdict', ''), 'assigned': r.get('assigned', ''),
+            'kind': kind, 'holds': hit if kind == 'swap' else '',
+            'nearest': hit, 'nearest_dist': '' if dist is None else dist,
+            'own_dist': own, 'offset': (b - a) if (a is not None and b is not None) else '',
+            'observed_len': len(obs), 'expected_len': len(exp),
+            'observed_insert': obs,
+        })
+
+    cols = ['group_name', 'reference', 'kind', 'holds', 'nearest', 'nearest_dist',
+            'own_dist', 'offset', 'verdict', 'assigned', 'observed_len',
+            'expected_len', 'observed_insert']
+    df = _write(rows, cfg.out('_identity.csv'), cols)
+    tally = Counter(r['kind'] for r in rows)
+    print(f'{len(rows)} wells whose insert differs from its design')
+    for k in sorted(tally, key=lambda k: (-tally[k], k)):
+        print(f'  {tally[k]:4d}  {k}')
+    swaps = [r for r in rows if r['kind'] == 'swap']
+    if swaps:
+        off = Counter(r['offset'] for r in swaps)
+        print('  swap offsets:', dict(sorted(off.items(), key=lambda kv: -kv[1])))
+    return df
+
+
+def _number(design: str) -> int | None:
+    '''_number(): the design number, or None when the name carries none'''
+    m = re.search(r'(\d+)$', design or '')
+    return int(m.group(1)) if m else None
 
 
 def _pool_refs(cfg: Config) -> dict[str, list[str]]:
@@ -1361,9 +1727,14 @@ def rescue(cfg: Config) -> pd.DataFrame:
                          'reads_with_probe': c, 'pool_reads': n_reads,
                          'expected_here': name in expected,
                          'home_pool': next((g for g, v in pool_refs.items() if name in v), '')})
+        # only a design with a probe of its own can be looked for, so say how
+        # many those are: a pool whose designs share an identifying element is
+        # thinly covered, not empty
         found = set(hits)
-        print(f'  {pool}: {n_reads} reads | expected {len(expected)} | '
-              f'found {len(found & expected)} expected, {len(found - expected)} foreign')
+        askable = expected & set(probes.values())
+        print(f'  {pool}: {n_reads} reads | expected {len(expected)}, '
+              f'{len(askable)} with a probe | found {len(found & askable)}, '
+              f'{len(found - expected)} foreign')
 
     return _write(rows, cfg.out('_rescue.csv'),
                   ['group_name', 'design', 'reads_with_probe', 'pool_reads',
@@ -1397,17 +1768,24 @@ def platemap(cfg: Config) -> tuple[dict, dict]:
     keeps a transposed column or a well picked twice intact, which is exactly
     what a plate map is for.
 
+    A cell is read the way the planner writes one, so a plate that carries two
+    libraries maps as readily as a plate of bare numbers; a cell that names no
+    design is skipped, which is what the columns of working notes beside the
+    grid amount to.
+
     Returns (well_of, grid) where well_of maps a design to every (plate, row,
     col) it occupies and grid maps (plate, row, col) to its design.
 
     Parameters:
     cfg (Config, required): run configuration
+
+    Dependencies: _sheet_libraries(), _design_of()
     '''
     pl = cfg.plate
     rows_label = pl.get('rows', 'ABCDEFGH')
     n_cols = int(pl.get('n_cols', 12))
     block = re.compile(pl.get('block_regex', r'96-well\s+(\d+)'))
-    name_format = cfg.designs.get('name_format', '{n}')
+    libs, default_lib, aliases = _sheet_libraries(cfg)
 
     well_of, grid, plate = {}, {}, None
     with open(cfg.path(pl['sheet'])) as f:
@@ -1422,9 +1800,9 @@ def platemap(cfg: Config) -> tuple[dict, dict]:
             if plate and cells[0] in rows_label:
                 row = cells[0]
                 for j, v in enumerate(cells[1:n_cols + 1], start=1):
-                    if not v or not v.isdigit():
+                    d = _design_of(v, libs, default_lib, aliases)
+                    if not d:
                         continue
-                    d = name_format.format(n=v)
                     grid[(plate, row, j)] = d
                     # a design picked twice keeps every well it occupies
                     well_of.setdefault(d, []).append((plate, row, j))
@@ -1444,20 +1822,22 @@ def pool_lookup(cfg: Config) -> dict:
     Parameters:
     cfg (Config, required): run configuration
 
-    Dependencies: Config.path(), Config.design_name()
+    Dependencies: _sheet_libraries(), _design_of()
     '''
     pl = cfg.plate.get('pools')
     if not pl:
         return {}
     pool_col = pl.get('pool_col', 'nanopore_name')
     mix_col = pl.get('mix_col', 'plasmid_mix')
-    name_format = cfg.designs.get('name_format', '{n}')
+    libs, default_lib, aliases = _sheet_libraries(cfg)
     out = {}
     with open(cfg.path(pl['sheet']), encoding='utf-8-sig', newline='') as f:
         for r in csv.DictReader(f):
             pool = r[pool_col].strip()
-            for n in re.findall(r'\d+', r[mix_col]):
-                out[name_format.format(n=n)] = pool
+            for token in str(r[mix_col]).strip().strip('[]').split(','):
+                name = _design_of(token, libs, default_lib, aliases)
+                if name:
+                    out[name] = pool
     return out
 
 
@@ -1499,6 +1879,9 @@ def master(cfg: Config) -> pd.DataFrame:
     q = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_qc.csv'))}
     j = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_cassette_qc.csv'))}
     a = {(r['group_name'], r['reference']): r for r in _rows(cfg.out('_artifact.csv'))}
+    # identify() is optional: without it a wrong insert is simply unnamed
+    idn = ({(r['group_name'], r['reference']): r for r in _rows(cfg.out('_identity.csv'))}
+           if os.path.exists(cfg.out('_identity.csv')) else {})
     _, grid = platemap(cfg)
     lib = designs(cfg)
     # a re-pick round sequences a handful of wells from across the plates, so
@@ -1531,6 +1914,10 @@ def master(cfg: Config) -> pd.DataFrame:
             'consensus_len': qr.get('consensus_len', ''), 'ref_len': qr.get('ref_len', ''),
             'junction_status': jr.get('status', ''),
             'junction_verdict': jr.get('junction_verdict', ''),
+            'holds': idn.get((pool, design), {}).get('holds', ''),
+            'holds_offset': idn.get((pool, design), {}).get('offset', ''),
+            'nearest_design': idn.get((pool, design), {}).get('nearest', ''),
+            'nearest_dist': idn.get((pool, design), {}).get('nearest_dist', ''),
         }
         for e in cas.elements:
             rec[f'{e.name}_errors'] = jr.get(f'{e.name}_errors', '')
@@ -1614,6 +2001,15 @@ def worklist(cfg: Config) -> pd.DataFrame:
             action, issue = 're-pick', 'empty backbone (vector self-ligation)'
         elif v == 'FAIL_NO_READS':
             action, issue = 're-pick', 'no reads: nothing detectable in the pool'
+        elif v == 'FAIL_WRONG_INSERT' and r.get('holds'):
+            # the well holds a real plasmid of a different design.  Sending the
+            # bench back to that colony risks picking the same wrong one again,
+            # so relabel it and pick this design somewhere else.
+            action = 're-pick'
+            issue = (f'holds {r["holds"]}'
+                     + (f' ({r["holds_offset"]} from this design)'
+                        if r.get('holds_offset') not in (None, '') else '')
+                     + ' - keep and relabel the well; pick this design elsewhere')
         elif v == 'FAIL_WRONG_INSERT':
             if ac == 'real':
                 el = cas.label_of(jv)
@@ -1623,6 +2019,10 @@ def worklist(cfg: Config) -> pd.DataFrame:
                 action, issue = 'sanger', 'insert differs, but looks like consensus noise'
             else:
                 action, issue = 'sanger', 'wrong insert (uncertain)'
+        elif r['insert_match'] == 'extra_5g':
+            # the cassette still scores this as a spacer difference, correctly -
+            # it is one.  It is just one we accept, so say so and move on.
+            action, issue = 'confirmed', "spacer carries an extra 5' G (accepted)"
         elif v == 'CHECK_MANUALLY':
             action, issue = 'sanger', 'consensus would not anchor'
         elif v == 'FAIL_LOW_READS':
@@ -1668,11 +2068,68 @@ def worklist(cfg: Config) -> pd.DataFrame:
     return df
 
 
-# Figures
-PALETTE = [('PASS', '#2b7a4b'), ('PASS(flagged)', '#8bc34a'), ('EDIT_ERROR', '#f2a900'),
-           ('WRONG_INSERT', '#e2571e'), ('EMPTY_BACKBONE', '#9c27b0'), ('LOW_READS', '#8d9db6'),
-           ('NO_READS', '#d9d9d9'), ('NOT_PICKED', '#ffffff'), ('CHECK_MANUALLY', '#5b6bbf')]
-CMAP = dict(PALETTE)
+# One status vocabulary, shared by the figures and the HTML report so the two
+# can never drift: (key, colour, label).  Ordered worst-known-last, which is the
+# order a legend reads in.
+STATUS = [
+    ('PASS',            '#2b7a4b', 'sequence confirmed'),
+    ("PASS(+5'G)",      '#5ba45f', "confirmed, spacer carries an extra 5' G"),
+    ('PASS(flagged)',   '#8bc34a', 'confirmed on few or ambiguous reads'),
+    ('EDIT_ERROR',      '#f2a900', 'error inside the cassette'),
+    ('SWAPPED',         '#7b2d8e', 'holds a different design, identified'),
+    ('WRONG_INSERT',    '#c1403d', 'wrong insert, not identified'),
+    ('EMPTY_BACKBONE',  '#6b4ea3', 'vector self-ligation'),
+    ('CHECK_MANUALLY',  '#5b6bbf', 'consensus would not anchor'),
+    ('LOW_READS',       '#8d9db6', 'too few reads to call'),
+    ('NO_READS',        '#d9d9d9', 'nothing detectable in the pool'),
+    ('NOT_PICKED',      '#ffffff', 'no colony picked'),
+]
+CMAP = {k: c for k, c, _ in STATUS}
+SLABEL = {k: l for k, _, l in STATUS}
+PALETTE = [(k, c) for k, c, _ in STATUS]
+
+# How sure the call is, independent of what the call says.  Read counts alone,
+# except that a difference the artifact check could not settle drops a grade.
+CONFIDENCE = [('high', 'corroborated, deep enough to call'),
+              ('medium', 'callable, but thin'),
+              ('low', 'below the calling floor, or unresolved')]
+
+
+def css_status() -> str:
+    '''css_status(): the status palette as CSS rules, generated from STATUS'''
+    out = []
+    for key, colour, _ in STATUS:
+        cls = _cls(key)
+        dark = key in ('NO_READS', 'NOT_PICKED', 'LOW_READS')
+        out.append(f'td.s-{cls}{{background:{colour}}}'
+                   + ('' if dark else
+                      f' td.s-{cls} .n,td.s-{cls} .c'
+                      '{color:rgba(255,255,255,.9)}'))
+    out.append('td.s-not_picked{box-shadow:inset 0 0 0 1px #d6d1c9}'
+               'td.s-not_picked .n,td.s-not_picked .c{color:#b3ada3}')
+    return '\n'.join(out)
+
+
+def _cls(key: str) -> str:
+    '''_cls(): a status key as a CSS class suffix'''
+    return re.sub(r"[^a-z0-9]+", '_', key.lower()).strip('_')
+
+
+def well_label(cfg: Config, design: str) -> str:
+    '''
+    well_label(): how a well is labelled on a plate map
+
+    The number alone, as the planner writes it, except on a run holding more
+    than one library: there the number alone collides, since each library
+    numbers its designs from one, so the library's letter goes in front and the
+    label reads the way the planner writes a mixed plate - n199, e384.
+
+    Parameters:
+    cfg (Config, required): run configuration
+    design (str, required): design name, e.g. 'nMUZ380_199'
+    '''
+    number = design.split('_')[-1]
+    return f'{design[0]}{number}' if len(cfg.libs) > 1 else number
 
 
 def bucket(row: dict, cas: Cassette, empty: set) -> str:
@@ -1692,14 +2149,41 @@ def bucket(row: dict, cas: Cassette, empty: set) -> str:
     if v == 'CHECK_MANUALLY':
         return 'EMPTY_BACKBONE' if (row['pool'], row['design']) in empty else 'CHECK_MANUALLY'
     if v == 'FAIL_WRONG_INSERT':
-        return 'WRONG_INSERT'
+        # naming the design a well actually holds is a different finding from
+        # "this is not what it should be", and sends the bench somewhere else
+        return 'SWAPPED' if row.get('holds') else 'WRONG_INSERT'
     if v == 'FAIL_LOW_READS':
         return 'LOW_READS'
+    if row.get('insert_match') == 'extra_5g':
+        return "PASS(+5'G)"
     if jv in cas.element_verdicts:
         return 'EDIT_ERROR'
-    if v.startswith('PASS') and v != 'PASS':
+    if not v.startswith('PASS'):
+        # a verdict no branch above claims is not a pass.  Falling through to
+        # one would count a plasmid we do not have as one we do, which is the
+        # one error this whole table exists to prevent.
+        return 'CHECK_MANUALLY'
+    if v != 'PASS':
         return 'PASS(flagged)'
     return 'PASS'
+
+
+def confidence(row: dict, th: dict) -> str:
+    '''
+    confidence(): how sure the call is, independent of what the call says
+
+    Parameters:
+    row (dict, required): one master row
+    th (dict, required): thresholds
+    '''
+    n = int(row.get('assigned') or 0)
+    if n < th['min_reads']:
+        return 'low'
+    if row.get('artifact_call') == 'uncertain':
+        return 'low' if n < th['good_reads'] else 'medium'
+    if n < th['good_reads']:
+        return 'medium'
+    return 'high'
 
 
 def plots(cfg: Config) -> None:
@@ -1742,7 +2226,7 @@ def plots(cfg: Config) -> None:
                                        edgecolor='#bbb' if r['bucket'] == 'NOT_PICKED' else 'white',
                                        linewidth=1.2))
             if r['bucket'] != 'PASS':
-                ax.text(c, y, r['design'].split('_')[-1], ha='center', va='center',
+                ax.text(c, y, well_label(cfg, r['design']), ha='center', va='center',
                         fontsize=5.5, weight='bold',
                         color='#999' if r['bucket'] == 'NOT_PICKED' else 'white')
         ax.set_xlim(.4, n_cols + .6)
@@ -1829,28 +2313,29 @@ th{background:#f3f0ec;font-weight:600}
 tr.weak td{background:#fdf0ee;font-weight:600}
 table.plate{margin:6px 0 18px;font-size:11px}
 table.plate th{background:#f3f0ec;text-align:center;min-width:17px;padding:3px}
-table.plate td{width:46px;height:30px;text-align:center;padding:0;cursor:pointer}
+table.plate td{width:46px;height:30px;text-align:center;padding:0;cursor:pointer;
+ position:relative}
 table.plate td:hover,table.plate td:focus{outline:3px solid #111;outline-offset:-3px}
 table.plate td.sel{outline:3px solid #111;outline-offset:-3px}
 table.plate td .n{font-size:10px;color:rgba(0,0,0,.6);font-weight:600;pointer-events:none}
-td.pass{background:#2a7f62} td.pass .n{color:rgba(255,255,255,.85)}
-td.nocall{background:#cfcfcf}
-td.wrong{background:#c1403d} td.wrong .n{color:rgba(255,255,255,.92)}
-td.swap{background:#7b2d8e} td.swap .n{color:#fff}
-td.sanger{background:#e3b23c}
-td.notpick{background:#fff;box-shadow:inset 0 0 0 1px #d6d1c9}
-td.notpick .n{color:#b3ada3}
+/*STATUS*/
 td.empty{background:#f7f5f2;cursor:default}
+/* how sure the call is, read as a tick in the corner: three dots is
+   corroborated and deep, one dot is below the calling floor. */
+table.plate td .c{position:absolute;right:2px;bottom:0;line-height:1;font-size:9px;
+ letter-spacing:-1.5px;font-weight:700;opacity:.75;pointer-events:none;color:rgba(0,0,0,.55)}
+.legend i.c1,.legend i.c2,.legend i.c3{background:#8d9db6;border-radius:2px}
+.legend i.c2{opacity:.72} .legend i.c1{opacity:.42}
 .legend{display:flex;gap:15px;flex-wrap:wrap;margin:10px 0 18px;font-size:12.5px;align-items:center}
 .legend i{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:6px;vertical-align:-2px}
 .wrap{display:flex;gap:28px;align-items:flex-start;flex-wrap:wrap}
 .plates{display:flex;flex-wrap:wrap;gap:30px;flex:1 1 600px}
-#panel{flex:0 0 380px;position:sticky;top:18px;background:#fff;border:1px solid #e6e2db;
+.panel{flex:0 0 380px;position:sticky;top:18px;background:#fff;border:1px solid #e6e2db;
  border-radius:9px;padding:17px 19px;font-size:13px;min-height:220px}
-#panel h4{margin:0 0 3px;font-size:16px}
-#panel .well{color:#666;font-size:12.5px;margin-bottom:11px}
-#panel dl{display:grid;grid-template-columns:auto 1fr;gap:3px 11px;margin:0 0 11px}
-#panel dt{color:#777;font-size:12px} #panel dd{margin:0;font-size:12.5px}
+.panel h4{margin:0 0 3px;font-size:16px}
+.panel .well{color:#666;font-size:12.5px;margin-bottom:11px}
+.panel dl{display:grid;grid-template-columns:auto 1fr;gap:3px 11px;margin:0 0 11px}
+.panel dt{color:#777;font-size:12px} .panel dd{margin:0;font-size:12.5px}
 .seq{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;
  background:#f7f5f2;padding:5px 7px;border-radius:4px;margin:2px 0 8px}
 .seq b{color:#c1403d;background:#fde8e6;font-weight:700}
@@ -1870,7 +2355,7 @@ a{color:#2a5db0}
 figure{margin:18px 0}
 figure img{max-width:100%;border:1px solid #e6e2db;border-radius:6px;background:#fff}
 footer{margin-top:46px;color:#888;font-size:12px;border-top:1px solid #e6e2db;padding-top:14px}
-@media print{#panel{position:static}}
+@media print{.panel{position:static}}
 '''
 
 JS = '''
@@ -1893,6 +2378,15 @@ function show(k){
   if(d.picked==='no') extra += '<dt>well</dt><dd><b>never inoculated</b> &mdash; no colony was '+
     'picked, so any reads under this reference came from elsewhere in the pool.</dd>';
   if(d.empty==='yes') extra += '<dt>backbone</dt><dd><b>self-ligated, no insert</b></dd>';
+  if(d.holds) extra += '<dt>actually holds</dt><dd><b>'+esc(d.holds)+'</b>'+
+    (d.holds_offset?' ('+esc(d.holds_offset)+' from this design)':'')+
+    ' &mdash; an exact match to another member of the library, so the plasmid is '+
+    'good, only mislabelled.</dd>';
+  else if(d.nearest_design) extra += '<dt>nearest member</dt><dd>'+esc(d.nearest_design)+
+    ' at '+esc(d.nearest_dist)+' differences &mdash; too far to call it that design.</dd>';
+  if(d.insert_match==='extra_5g') extra += "<dt>spacer</dt><dd>carries one extra 5' G, "+
+    'which is accepted here: U6 and 7SK both prefer a G there and the extra base sits '+
+    'outside the protospacer match.</dd>';
   if(d.note) extra += '<dt>pool note</dt><dd>'+esc(d.note)+'</dd>';
   EL.innerHTML =
     '<h4>'+esc(d.design)+'</h4>'+
@@ -1900,6 +2394,8 @@ function show(k){
     '<dl>'+
       '<dt>oligo</dt><dd>'+esc(d.oligo)+'</dd>'+
       '<dt>edit</dt><dd>'+esc(d.edit)+'</dd>'+
+      '<dt>status</dt><dd><b>'+esc(d.status)+'</b> &mdash; '+esc(d.slabel)+'</dd>'+
+      '<dt>confidence</dt><dd>'+esc(d.conf)+' &mdash; '+esc(d.clabel)+'</dd>'+
       '<dt>verdict</dt><dd>'+esc(d.verdict)+'</dd>'+
       '<dt>cassette</dt><dd>'+esc(d.jverdict||'not scored')+'</dd>'+
       '<dt>action</dt><dd><b>'+esc(d.action)+'</b>'+(d.issue?' &mdash; '+esc(d.issue):'')+'</dd>'+
@@ -1921,9 +2417,6 @@ document.addEventListener('keydown',e=>{
 });
 show(Object.keys(D)[0]);
 '''
-
-CLS = {'confirmed': 'pass', 'sanger': 'sanger', 're-pick': 'wrong', 'pick-again': 'notpick'}
-
 
 def _diffmark(exp: str, obs: str) -> str:
     '''
@@ -1994,18 +2487,15 @@ def report(cfg: Config) -> str:
     target = cas.by_name(rep.get('artifact_element') or cas.critical[-1].name)
 
     # one entry per well for the detail panel
-    detail, status, grid = {}, {}, defaultdict(dict)
+    detail, status, conf, grid = {}, {}, {}, defaultdict(dict)
+    empty_keys = {k for k, v in empty.items() if v.get('empty_backbone') == 'yes'}
     for r in master_rows:
         plate, well, design, pool = r['plate'], r['well'], r['design'], r['pool']
         key = f'{plate}:{well}'
         w = work[(plate, well)]
         act = w['action']
-        cls = CLS[act]
-        if act == 're-pick' and 'empty backbone' in w['issue']:
-            cls = 'swap'
-        if act == 're-pick' and r['verdict'] == 'FAIL_NO_READS':
-            cls = 'nocall'
-        status[key] = cls
+        status[key] = bucket(r, cas, empty_keys)
+        conf[key] = confidence(r, th)
         grid[int(plate)][(r['row'], int(r['col']))] = key
 
         j = junc.get((pool, design), {})
@@ -2020,6 +2510,12 @@ def report(cfg: Config) -> str:
             'design': design, 'pool': pool, 'plate': plate, 'well': well,
             'oligo': r['oligo_id'], 'edit': r['edit'],
             'verdict': r['verdict'], 'jverdict': r['junction_verdict'],
+            'status': status[key], 'slabel': SLABEL[status[key]],
+            'conf': conf[key], 'clabel': dict(CONFIDENCE)[conf[key]],
+            'holds': r.get('holds', ''), 'holds_offset': r.get('holds_offset', ''),
+            'nearest_design': r.get('nearest_design', ''),
+            'nearest_dist': r.get('nearest_dist', ''),
+            'insert_match': r.get('insert_match', ''),
             'action': act, 'issue': w['issue'], 'note': w['note'],
             'classified': r['classified'], 'assigned': r['assigned'],
             'amb': r['ambiguous_frac'], 'bg': r['background_per_kb'],
@@ -2047,8 +2543,12 @@ def report(cfg: Config) -> str:
                 if not key:
                     tds.append('<td class="empty"></td>')
                     continue
-                tds.append(f'<td class="{status[key]}" data-k="{key}" tabindex="0">'
-                           f'<span class="n">{detail[key]["design"].split("_")[-1]}</span></td>')
+                dots = {'high': '&bull;&bull;&bull;', 'medium': '&bull;&bull;',
+                        'low': '&bull;'}[conf[key]]
+                tds.append(f'<td class="s-{_cls(status[key])}" data-k="{key}" '
+                           f'tabindex="0" title="{status[key]} / {conf[key]} confidence">'
+                           f'<span class="n">{well_label(cfg, detail[key]["design"])}</span>'
+                           f'<span class="c">{dots}</span></td>')
             out.append('<tr>' + ''.join(tds) + '</tr>')
         return '\n'.join(out) + '</table>'
 
@@ -2101,8 +2601,8 @@ def report(cfg: Config) -> str:
     for g in pools:
         b = bygrp[g]
         cells = [k for k in detail if detail[k]['pool'] == g]
-        good = sum(1 for k in cells if status[k] == 'pass')
-        held = sum(1 for k in cells if status[k] != 'notpick')
+        good = sum(1 for k in cells if status[k].startswith('PASS'))
+        held = sum(1 for k in cells if status[k] != 'NOT_PICKED')
         wk = ' class="weak"' if g in weak else ''
         prows += (f'<tr{wk}><td>{g}</td>'
                   f'<td>{b["total_reads"]}</td><td>{b["classified"]}</td>'
@@ -2152,8 +2652,9 @@ def report(cfg: Config) -> str:
         for lo, hi in ((1, mid), (mid + 1, n_cols)):
             cells = [k for k in detail if int(detail[k]['plate']) == plate
                      and lo <= int(detail[k]['well'][1:]) <= hi]
-            held = [k for k in cells if status[k] != 'notpick']
-            half[(plate, lo)] = (sum(1 for k in held if status[k] == 'pass'), len(held),
+            held = [k for k in cells if status[k] != 'NOT_PICKED']
+            half[(plate, lo)] = (sum(1 for k in held if status[k].startswith('PASS')),
+                                 len(held),
                                  len(cells) - len(held))
 
     def hcell(plate, lo):
@@ -2198,15 +2699,17 @@ def report(cfg: Config) -> str:
         f'<div class="card"><div class="v"{f" style=color:{c}" if c else ""}>{v}</div>'
         f'<div class="k">{_html.escape(str(k))}</div></div>' for v, k, c in cards) + '</div>'
 
-    legend = ('<div class="legend">'
-              '<span><i style="background:#2a7f62"></i>confirmed</span>'
-              '<span><i style="background:#e3b23c"></i>Sanger needed</span>'
-              '<span><i style="background:#c1403d"></i>re-pick &mdash; wrong sequence</span>'
-              '<span><i style="background:#7b2d8e"></i>re-pick &mdash; empty backbone</span>'
-              '<span><i style="background:#cfcfcf"></i>re-pick &mdash; no reads</span>'
-              '<span><i style="background:#fff;box-shadow:inset 0 0 0 1px #d6d1c9"></i>'
-              'never picked</span>'
-              '<span class="muted">click any well for its detail</span></div>')
+    # only the statuses this run actually produced, so the key stays short
+    seen = set(status.values())
+    edge = ';box-shadow:inset 0 0 0 1px #d6d1c9'
+    legend = ('<div class="legend">' + ''.join(
+        f'<span><i style="background:{c}'
+        f'{edge if k == "NOT_PICKED" else ""}"></i>{lab}</span>'
+        for k, c, lab in STATUS if k in seen) +
+        '<span class="muted">click any well for its detail</span></div>'
+        '<div class="legend"><span class="muted">confidence:</span>' + ''.join(
+        f'<span><i class="c{3 - i}"></i>{c} &mdash; {lab}</span>'
+        for i, (c, lab) in enumerate(CONFIDENCE)) + '</div>')
 
     plates_html = ''.join(
         f'<div><h3>Plate {plate} &nbsp;<span class="muted">'
@@ -2238,12 +2741,14 @@ def report(cfg: Config) -> str:
 
     page = (
         '<!DOCTYPE html>\n<meta charset="utf-8">\n'
-        f'<title>{_html.escape(title)}</title>\n<style>{CSS}</style>\n'
+        f'<title>{_html.escape(title)}</title>\n'
+        f'<style>{CSS.replace("/*STATUS*/", css_status())}</style>\n'
         f'<h1>{title}</h1>\n'
         + (f'<p class="sub">{subtitle}</p>\n' if subtitle else '')
         + cards_html + slot('summary')
         + '<h2>What the plates look like</h2>' + legend
-        + f'<div class="wrap"><div class="plates">{plates_html}</div><div id="panel"></div></div>'
+        + f'<div class="wrap"><div class="plates">{plates_html}</div>'
+        + '<div class="panel" id="panel"></div></div>'
         + '<h2>Reading the cassette element by element</h2>' + slot('cassette')
         + f'<figure><img src="{cfg.prefix}_cassette.png" alt="errors by cassette element"></figure>'
         + ('<h3>Every clone whose cassette is not clean</h3>' + t_cassette
@@ -2279,6 +2784,522 @@ def report(cfg: Config) -> str:
     return pt
 
 
+def _run_cfg(run: dict, base: str) -> Config:
+    '''
+    _run_cfg(): load one run named by a combine block
+
+    Parameters:
+    run (dict, required): one entry of the combine block: config, label
+    base (str, required): directory the combining configuration sits in
+    '''
+    path = run['config'] if os.path.isabs(run['config']) else os.path.join(base, run['config'])
+    return load_config(path)
+
+
+def _attempts(run: dict, base: str) -> list:
+    '''
+    _attempts(): one record per well of one run, ready to compare across runs
+
+    A run with a plate map is read from its master table, which already carries
+    the plate, the well and whatever identify() named.  A run without one - a
+    pool of cherry-picked wells, say - is read from its QC table instead and
+    simply has no well to name; it can still confirm a design.
+
+    Parameters:
+    run (dict, required): one entry of the combine block: config, label
+    base (str, required): directory the combining configuration sits in
+
+    Dependencies: load_config(), bucket(), confidence()
+    '''
+    sub = _run_cfg(run, base)
+    label = run.get('label') or sub.name
+    empty = set()
+    if os.path.exists(sub.out('_empty.csv')):
+        empty = {(r['group_name'], r['reference']) for r in _rows(sub.out('_empty.csv'))
+                 if r['empty_backbone'] == 'yes'}
+
+    if os.path.exists(sub.out('_master.csv')):
+        rows = _rows(sub.out('_master.csv'))
+    else:
+        rows = _qc_as_wells(sub)
+
+    out = []
+    for r in rows:
+        cas = sub.library_of(r['design']).cassette
+        out.append({**r, 'run': label, 'status': bucket(r, cas, empty),
+                    'confidence': confidence(r, sub.thresholds),
+                    'reads': int(r.get('assigned') or 0)})
+    return out
+
+
+def _qc_as_wells(sub: Config) -> list:
+    '''
+    _qc_as_wells(): a run with no plate map, shaped like one that has one
+
+    Parameters:
+    sub (Config, required): the run's own configuration
+    '''
+    def side(suffix):
+        return {(r['group_name'], r['reference']): r for r in _rows(sub.out(suffix))} \
+            if os.path.exists(sub.out(suffix)) else {}
+
+    junc, idn = side('_cassette_qc.csv'), side('_identity.csv')
+    rows = []
+    for r in _rows(sub.out('_qc.csv')):
+        if r.get('is_vector') == 'True':
+            continue
+        k = (r['group_name'], r['reference'])
+        rows.append({**r, 'design': r['reference'], 'pool': r['group_name'],
+                     'plate': '', 'well': '', 'picked': 'yes', 'oligo_id': '', 'edit': '',
+                     'junction_verdict': junc.get(k, {}).get('junction_verdict', ''),
+                     'junction_status': junc.get(k, {}).get('status', ''),
+                     'holds': idn.get(k, {}).get('holds', ''),
+                     'holds_offset': idn.get(k, {}).get('offset', '')})
+    return rows
+
+
+def _ids_by_design(run: dict, base: str) -> dict:
+    '''
+    _ids_by_design(): every oligo id that maps onto each design name
+
+    Inserts are deduplicated before they are ordered, so one design can serve
+    several rows of the oligo sheet.  The transfer list names them all, because
+    one well of plasmid closes more than one line of the order.
+
+    Parameters:
+    run (dict, required): one entry of the combine block
+    base (str, required): directory the combining configuration sits in
+    '''
+    sub = _run_cfg(run, base)
+    out = defaultdict(list)
+    for lib in sub.libs:
+        sheet = sub.path(lib.designs.get('sheet', ''))
+        if not sheet or not os.path.exists(sheet):
+            continue
+        idc = lib.designs.get('id_col', 'ID')
+        with open(sheet, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f):
+                name = lib.design_name(r.get(idc, ''))
+                if name and r[idc] not in out[name]:
+                    out[name].append(r[idc])
+    return out
+
+
+def combine(cfg: Config) -> pd.DataFrame:
+    '''
+    combine(): one answer per design, across every run of a project
+
+    A library is rarely finished in one sequencing run.  Each run scores the
+    wells it saw, and a design can fail in one and pass in the next, so the
+    question the bench actually asks - do we have this plasmid, and where is it -
+    is only answerable across runs.
+
+    Every well of every run named in the `combine` block is collapsed to one
+    record per design: the best attempt wins, a confirmed well ahead of any
+    failure and, among equals, the deepest.  Confirmed designs are then laid
+    out into fresh 96-well plates in ascending design number, column-major, and
+    written as a transfer list the bench can pipette from.
+
+    The page uses the same status vocabulary as every per-run report, so a
+    colour means the same thing wherever it is read.
+
+    Parameters:
+    cfg (Config, required): a configuration whose `combine` block names the runs
+
+    Dependencies: _attempts(), _ids_by_design(), bucket(), css_status()
+    '''
+    spec = cfg.combine or {}
+    if not spec.get('runs'):
+        raise ValueError('combine needs a combine.runs list: the runs to pull together')
+
+    labels = spec.get('libraries') or {}
+
+    def lib_of(design):
+        for label, rx in labels.items():
+            if re.search(rx, design):
+                return label
+        return cfg.library_of(design).name or cfg.name
+
+    attempts, ids = [], defaultdict(list)
+    for run in spec['runs']:
+        attempts += _attempts(run, cfg.base)
+        for design, got in _ids_by_design(run, cfg.base).items():
+            for i in got:
+                if i not in ids[design]:
+                    ids[design].append(i)
+
+    by = defaultdict(list)
+    for a in attempts:
+        by[a['design']].append(a)
+    # the question is which of the designed plasmids exist, so the denominator
+    # is the oligo sheet, not the runs: a design that was never staged at all is
+    # as missing as one whose well failed, and has to be visible as such
+    for design in ids:
+        by.setdefault(design, [])
+    # a plate sheet can carry a slot past the end of the library - a number
+    # written into a spare well.  With no oligo behind it and no read under it,
+    # it is a gap in the plate, not a plasmid anyone is waiting for
+    phantom = [d for d, got in by.items()
+               if d not in ids and not any(a['reads'] for a in got)]
+    for d in phantom:
+        del by[d]
+    if phantom:
+        print(f'{len(phantom)} plate slot(s) with no oligo and no reads left out: '
+              + ', '.join(sorted(phantom)[:6]) + ('...' if len(phantom) > 6 else ''))
+
+    rank = {k: i for i, (k, _, _) in enumerate(STATUS)}
+
+    def best_first(a):
+        # a confirmed well beats any failure however deep, and among equals the
+        # deepest well wins: that is the one whose consensus is most trustworthy
+        return (not a['status'].startswith('PASS'), rank[a['status']], -a['reads'])
+
+    rows = []
+    for design, got in by.items():
+        got.sort(key=best_first)
+        b = got[0] if got else {'status': 'NOT_PICKED', 'confidence': 'low',
+                                'run': '', 'reads': 0, 'verdict': 'NEVER_SEQUENCED'}
+        picked = [a for a in got if a.get('picked') != 'no']
+        rows.append({
+            'library': lib_of(design), 'design': design, 'number': _number(design) or 0,
+            'status': b['status'], 'confidence': b['confidence'],
+            'edit': b.get('edit', ''), 'oligo': b.get('oligo_id', ''),
+            'ids': '; '.join(ids.get(design, [])),
+            'attempts': len(picked), 'runs': '; '.join(dict.fromkeys(a['run'] for a in got)),
+            'run': b['run'], 'source_plate': b.get('plate', ''), 'source_well': b.get('well', ''),
+            'nanopore_mix': b.get('pool', ''), 'reads': b['reads'],
+            'verdict': b.get('verdict', ''), 'junction': b.get('junction_verdict', ''),
+            'holds': b.get('holds', ''), 'holds_offset': b.get('holds_offset', ''),
+            'insert_match': b.get('insert_match', ''),
+            'designed_insert': b.get('expected_insert', ''),
+            'observed_insert': b.get('observed_insert', ''),
+        })
+    rows.sort(key=lambda r: (r['library'], r['number']))
+
+    cols = ['library', 'design', 'number', 'status', 'confidence', 'edit', 'oligo', 'ids',
+            'attempts', 'runs', 'run', 'source_plate', 'source_well', 'nanopore_mix',
+            'reads', 'verdict', 'junction', 'holds', 'holds_offset', 'insert_match',
+            'designed_insert', 'observed_insert']
+    df = _write(rows, cfg.out('_by_design.csv'), cols)
+
+    for label in dict.fromkeys(r['library'] for r in rows):
+        mine = [r for r in rows if r['library'] == label]
+        ok = sum(1 for r in mine if r['status'].startswith('PASS'))
+        print(f'{label}: {ok}/{len(mine)} confirmed')
+    # two pages: the plates to build, and the library as it stands
+    _combine_page(cfg, rows, 'generated')
+    _combine_page(cfg, rows, 'attempted')
+    return df
+
+
+COMBINE_JS = '''
+const D = DATA;
+function esc(s){return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function show(k){
+  const d = D[k]; if(!d) return;
+  const td = document.querySelector('td[data-k="'+k+'"]');
+  document.querySelectorAll('td.sel').forEach(t=>t.classList.remove('sel'));
+  document.querySelectorAll('td[data-k="'+k+'"]').forEach(t=>t.classList.add('sel'));
+  const el = td ? td.closest('.wrap').querySelector('.panel') : null;
+  if(!el) return;
+  let extra = '';
+  if(d.holds) extra += '<dt>actually holds</dt><dd><b>'+esc(d.holds)+'</b> &mdash; an exact '+
+    'match to another member of this library, so the plasmid is good, only mislabelled.</dd>';
+  if(d.insert_match==='extra_5g') extra += "<dt>spacer</dt><dd>carries one extra 5' G, "+
+    'accepted here: U6 and 7SK both prefer a G there and the base sits outside the '+
+    'protospacer match.</dd>';
+  if(d.attempts>1) extra += '<dt>attempts</dt><dd>'+d.attempts+' wells picked, across '+
+    esc(d.runs)+'</dd>';
+  el.innerHTML =
+    '<h4>'+esc(d.design)+'</h4>'+
+    '<div class="well">'+PLATE_WORD+' '+d.np+' well <b>'+d.nw+'</b></div>'+
+    '<dl>'+
+      '<dt>status</dt><dd><b>'+esc(d.status)+'</b> &mdash; '+esc(d.slabel)+'</dd>'+
+      '<dt>confidence</dt><dd>'+esc(d.conf)+' &mdash; '+esc(d.clabel)+'</dd>'+
+      '<dt>edit</dt><dd>'+esc(d.edit)+'</dd>'+
+      '<dt>serves</dt><dd>'+esc(d.ids||d.oligo)+'</dd>'+
+      '<dt>'+(d.status.indexOf('PASS')===0?'take from':'well tried')+'</dt>'+
+      '<dd>'+(d.sp?'plate '+esc(d.sp)+' well <b>'+esc(d.sw)+'</b>':'&mdash;')+
+        ' <span class="muted">('+esc(d.run)+', mix '+esc(d.mix)+')</span></dd>'+
+      '<dt>reads</dt><dd>'+d.reads+'</dd>'+
+      '<dt>cassette</dt><dd>'+esc(d.junction||'not scored')+'</dd>'+
+      extra +
+    '</dl>'+
+    (d.obs?'<div><b>observed insert</b><div class="seq">'+d.obs+'</div></div>':'');
+}
+document.addEventListener('click',e=>{const td=e.target.closest('td[data-k]'); if(td) show(td.dataset.k);});
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'&&e.key!==' ')return;
+  const td=document.activeElement.closest?document.activeElement.closest('td[data-k]'):null;
+  if(td){e.preventDefault();show(td.dataset.k);}
+});
+document.querySelectorAll('button.tsv').forEach(b=>b.addEventListener('click',()=>{
+  const t = document.getElementById(b.dataset.for);
+  const text = [...t.querySelectorAll('tr')].map(r =>
+    [...r.children].map(c=>c.innerText.replace(/\\t/g,' ')).join('\\t')).join('\\n');
+  navigator.clipboard.writeText(text).then(()=>{
+    const was = b.textContent; b.textContent = 'copied'; setTimeout(()=>b.textContent=was, 1200);
+  });
+}));
+document.querySelectorAll('table.sortable th').forEach((th,i)=>{
+  th.style.cursor='pointer';
+  th.addEventListener('click',()=>{
+    const tb=th.closest('table').tBodies[0];
+    const asc=!(th.dataset.asc==='1'); th.dataset.asc=asc?'1':'0';
+    const rows=[...tb.rows].sort((a,b)=>{
+      const x=a.cells[i].innerText, y=b.cells[i].innerText;
+      const nx=parseFloat(x), ny=parseFloat(y);
+      const c=(!isNaN(nx)&&!isNaN(ny))?nx-ny:x.localeCompare(y);
+      return asc?c:-c;
+    });
+    rows.forEach(r=>tb.appendChild(r));
+  });
+});
+'''
+
+
+def _new_plates(designs: list, rows_label: str, n_cols: int) -> list:
+    '''
+    _new_plates(): lay confirmed designs out into fresh plates, column-major
+
+    Ascending design number down each column, so the new plate reads in the
+    same order as the oligo sheet with the gaps closed up.
+
+    Parameters:
+    designs (list, required): design records, already in the order to lay out
+    rows_label (str, required): row letters, e.g. 'ABCDEFGH'
+    n_cols (int, required): columns per plate
+    '''
+    per = len(rows_label) * n_cols
+    out = []
+    for i, d in enumerate(designs):
+        plate, slot = divmod(i, per)
+        col, row = divmod(slot, len(rows_label))
+        out.append({**d, 'np': plate + 1, 'nw': f'{rows_label[row]}{col + 1}',
+                    'nrow': rows_label[row], 'ncol': col + 1})
+    return out
+
+
+def _combine_page(cfg: Config, rows: list, which: str = 'generated') -> str:
+    '''
+    _combine_page(): the cross-run page - plate maps, a list, exceptions
+
+    Two shapes, because two different questions are asked of this data.
+
+    'generated' lays out only the designs that are confirmed, in ascending
+    number with the gaps closed up, and is a plan for the bench: these plates
+    are the ones to build, and the transfer list says which well to pipette
+    each one from.
+
+    'attempted' lays out every design in the library, gaps included, so a
+    well's position is its design number and the map reads as the library
+    itself: what is here, what failed and what was never picked, in place.
+
+    Parameters:
+    cfg (Config, required): the combining configuration
+    rows (list, required): one record per design, as combine() built them
+    which (str, optional): 'generated' or 'attempted' (Default: 'generated')
+
+    Dependencies: _new_plates(), css_status()
+    '''
+    full = which == 'attempted'
+    spec = cfg.combine or {}
+    rep = cfg.report or {}
+    rows_label = spec.get('rows', 'ABCDEFGH')
+    n_cols = int(spec.get('n_cols', 12))
+    libs = list(dict.fromkeys(r['library'] for r in rows))
+
+    laid, data = {}, {}
+    for lib in libs:
+        ok = [r for r in rows if r['library'] == lib
+              and (full or r['status'].startswith('PASS'))]
+        laid[lib] = _new_plates(sorted(ok, key=lambda r: r['number']), rows_label, n_cols)
+        for r in laid[lib]:
+            key = f'{lib}:{r["np"]}:{r["nw"]}'
+            r['_k'] = key
+            data[key] = {
+                'design': r['design'], 'np': r['np'], 'nw': r['nw'],
+                'status': r['status'], 'slabel': SLABEL[r['status']],
+                'conf': r['confidence'], 'clabel': dict(CONFIDENCE)[r['confidence']],
+                'edit': r['edit'], 'ids': r['ids'], 'oligo': r['oligo'],
+                'sp': r['source_plate'], 'sw': r['source_well'], 'run': r['run'],
+                'mix': r['nanopore_mix'], 'reads': r['reads'], 'junction': r['junction'],
+                'holds': r['holds'], 'insert_match': r['insert_match'],
+                'attempts': r['attempts'], 'runs': r['runs'],
+                'obs': _diffmark(r['designed_insert'], r['observed_insert']),
+            }
+
+    dots = {'high': '&bull;&bull;&bull;', 'medium': '&bull;&bull;', 'low': '&bull;'}
+
+    def plate_html(lib, plate):
+        cells = {(r['nrow'], r['ncol']): r for r in laid[lib] if r['np'] == plate}
+        out = ['<table class="plate"><tr><th></th>' +
+               ''.join(f'<th>{c}</th>' for c in range(1, n_cols + 1)) + '</tr>']
+        for row in rows_label:
+            tds = [f'<th>{row}</th>']
+            for c in range(1, n_cols + 1):
+                r = cells.get((row, c))
+                if not r:
+                    tds.append('<td class="empty"></td>')
+                    continue
+                tds.append(f'<td class="s-{_cls(r["status"])}" data-k="{r["_k"]}" '
+                           f'tabindex="0" title="{r["design"]} &mdash; {r["status"]}">'
+                           f'<span class="n">{r["number"]}</span>'
+                           f'<span class="c">{dots[r["confidence"]]}</span></td>')
+            out.append('<tr>' + ''.join(tds) + '</tr>')
+        return '\n'.join(out) + '</table>'
+
+    TCOLS = ([('np', 'plate'), ('nw', 'well'), ('design', 'design'),
+              ('status', 'status'), ('confidence', 'confidence'), ('edit', 'edit'),
+              ('attempts', 'wells picked'), ('reads', 'best reads'),
+              ('holds', 'actually holds'), ('runs', 'runs tried')]
+             if full else
+             [('np', 'new plate'), ('nw', 'new well'), ('design', 'design'),
+              ('edit', 'edit'), ('ids', 'IDs it serves'), ('reads', 'reads'),
+              ('junction', 'junction'), ('source_plate', 'from plate'),
+              ('source_well', 'from well'), ('nanopore_mix', 'nanopore mix'),
+              ('run', 'run')])
+
+    def transfer_html(lib):
+        tid = f'tsv-{_cls(lib)}'
+        head = ''.join(f'<th>{h}</th>' for _, h in TCOLS) \
+            + ('' if full else '<th>ng/&micro;L</th>')
+        body = ''
+        for r in laid[lib]:
+            cells = ''.join(f'<td>{_html.escape(str(r[k]))}</td>' for k, _ in TCOLS)
+            cls = '' if r['status'].startswith('PASS') else ' class="weak"'
+            body += (f'<tr{cls if full else ""}>' + cells
+                     + ('' if full else '<td></td>') + '</tr>')
+        title = 'Every design' if full else 'Transfer list'
+        return (f'<h3>{title} <button class="tsv" data-for="{tid}">Copy TSV</button></h3>'
+                f'<table class="sortable" id="{tid}"><thead><tr>{head}</tr></thead>'
+                f'<tbody>{body}</tbody></table>')
+
+    seen = {r['status'] for lib in libs for r in laid[lib]}
+    edge = ';box-shadow:inset 0 0 0 1px #d6d1c9'
+    legend = ('<div class="legend">' + ''.join(
+        f'<span><i style="background:{c}{edge if k == "NOT_PICKED" else ""}"></i>{lab}</span>'
+        for k, c, lab in STATUS if k in seen) +
+        '<span class="muted">click any well for its detail</span></div>'
+        '<div class="legend"><span class="muted">confidence:</span>' + ''.join(
+        f'<span><i class="c{3 - i}"></i>{c} &mdash; {lab}</span>'
+        for i, (c, lab) in enumerate(CONFIDENCE)) + '</div>')
+
+    cards = []
+    for lib in libs:
+        mine = [r for r in rows if r['library'] == lib]
+        ok = sum(1 for r in mine if r['status'].startswith('PASS'))
+        cards.append((f'{ok} / {len(mine)}', f'{lib} confirmed', ''))
+    total = sum(1 for r in rows if r['status'].startswith('PASS'))
+    cards.append((str(total), 'confirmed in all', ''))
+    cards.append((' + '.join(str(max((r['np'] for r in laid[lib]), default=0))
+                             for lib in libs),
+                  'plates in this layout' if full else 'new 96-well plates', ''))
+    swaps = [r for r in rows if r['holds']]
+    cards.append((str(len(swaps)), 'wells holding another design', '#7b2d8e' if swaps else ''))
+    cards_html = '<div class="cards">' + ''.join(
+        f'<div class="card"><div class="v"{f" style=color:{c}" if c else ""}>{v}</div>'
+        f'<div class="k">{_html.escape(str(k))}</div></div>' for v, k, c in cards) + '</div>'
+
+    secs = ''
+    for lib in libs:
+        mine = [r for r in rows if r['library'] == lib]
+        ok = len(laid[lib])
+        nplate = max((r['np'] for r in laid[lib]), default=0)
+        plates = ''.join(
+            f'<div><h4>{_html.escape(lib)} plate {pl} '
+            f'<span class="muted">({sum(1 for r in laid[lib] if r["np"] == pl)} wells)'
+            f'</span></h4>{plate_html(lib, pl)}</div>' for pl in range(1, nplate + 1))
+        blurb = (f'all {len(mine)} designs over {nplate} '
+                 f'{"plate" if nplate == 1 else "plates"}, in design-number order, '
+                 f'so a well&rsquo;s position is its number &mdash; '
+                 f'{sum(1 for r in mine if r["status"].startswith("PASS"))} confirmed.'
+                 if full else
+                 f'{ok} of {len(mine)} confirmed, into {nplate} new 96-well '
+                 f'{"plate" if nplate == 1 else "plates"}.')
+        secs += (f'<h2>{_html.escape(lib)}</h2><p>{blurb}</p>'
+                 f'<div class="wrap"><div class="plates">{plates}</div>'
+                 f'<div class="panel" id="panel-{_cls(lib)}">'
+                 '<h4>Click a well</h4><div class="well">Its detail shows here.</div></div></div>'
+                 + transfer_html(lib))
+
+    if swaps:
+        secs += ('<h2>Wells holding a different library member</h2>'
+                 '<p>The plasmid in each of these wells is a real member of its own library, '
+                 'just not the one the well is labelled with. Nothing is wrong with the DNA, '
+                 'so a well here is worth keeping - and where the design it actually holds was '
+                 'never picked anywhere else, this well is the only copy of it.</p>'
+                 '<table class="sortable"><thead><tr><th>labelled</th><th>actually holds</th>'
+                 '<th>offset</th><th>reads</th><th>run</th><th>from plate</th><th>from well</th>'
+                 '<th>is the design it holds confirmed elsewhere?</th></tr></thead><tbody>' +
+                 ''.join(
+                     '<tr>' + ''.join(f'<td>{_html.escape(str(v))}</td>' for v in (
+                         r['design'], r['holds'], r['holds_offset'], r['reads'], r['run'],
+                         r['source_plate'], r['source_well'],
+                         'yes' if any(x['design'] == r['holds']
+                                      and x['status'].startswith('PASS') for x in rows)
+                         else 'NO - this well is the only copy')) + '</tr>'
+                     for r in sorted(swaps, key=lambda r: -r['reads'])) +
+                 '</tbody></table>')
+
+    gaps = [] if full else [r for r in rows if not r['status'].startswith('PASS')]
+    if gaps:
+        secs += (f'<h2>Not yet confirmed ({len(gaps)})</h2>'
+                 '<table class="sortable"><thead><tr><th>design</th><th>library</th>'
+                 '<th>status</th><th>confidence</th><th>attempts</th><th>best reads</th>'
+                 '<th>runs tried</th><th>nearest match</th></tr></thead><tbody>' +
+                 ''.join('<tr>' + ''.join(f'<td>{_html.escape(str(v))}</td>' for v in (
+                     r['design'], r['library'], SLABEL[r['status']], r['confidence'],
+                     r['attempts'], r['reads'], r['runs'], r['holds'] or '')) + '</tr>'
+                     for r in sorted(gaps, key=lambda r: (r['library'], r['number']))) +
+                 '</tbody></table>')
+
+    if full:
+        title = (rep.get('attempted_title')
+                 or f'{cfg.name} &mdash; every design attempted')
+        intro = rep.get('attempted_intro') or (
+            'Every design in the library, laid out in number order with the gaps left '
+            'in place, so a well&rsquo;s position is its design number and the map reads '
+            'as the library itself. Colour is what the best attempt at that design came '
+            'to; the tick is how sure that call is. The companion page shows only the '
+            'confirmed plasmids, with the gaps closed up, as plates to build.')
+    else:
+        title = rep.get('title') or f'{cfg.name} &mdash; plasmids generated'
+        intro = rep.get('intro') or (
+            'Every nanopore run to date, combined. A design counts as confirmed when at '
+            'least one well passed read depth, matched its designed insert, and scored a '
+            'clean cassette &mdash; the same rule each run&rsquo;s own worklist uses. '
+            'Where a design passed more than once the deepest passing well is shown. New '
+            'plates are filled column-major in ascending design number, so the layout matches the oligo '
+            'sheet with the gaps closed up; the ng/&micro;L column is left blank for '
+            'NanoDrop. The companion page lays out every design attempted, gaps included.')
+
+    page = ('<!DOCTYPE html>\n<meta charset="utf-8">\n'
+            f'<title>{_html.escape(re.sub("&[a-z]+;", "-", title))}</title>\n'
+            f'<style>{CSS.replace("/*STATUS*/", css_status())}\n'
+            '.cards{display:flex;gap:18px;flex-wrap:wrap;margin:18px 0}\n'
+            '.card{background:#fff;border:1px solid #e6e2db;border-radius:9px;'
+            'padding:13px 17px;min-width:120px}\n'
+            '.card .v{font-size:23px;font-weight:650}\n'
+            '.card .k{color:#777;font-size:12px;margin-top:2px}\n'
+            'button.tsv{font:inherit;font-size:12px;padding:3px 10px;margin-left:10px;'
+            'border:1px solid #d6d1c9;border-radius:5px;background:#fff;cursor:pointer}\n'
+            '</style>\n'
+            f'<h1>{title}</h1>\n<p>{intro}</p>\n{cards_html}\n{legend}\n{secs}\n'
+            f'<footer>{_html.escape(cfg.name)} &middot; '
+            f'{len(rows)} designs across {len(spec["runs"])} runs</footer>\n'
+            '<script>\n'
+            f'const PLATE_WORD = {json.dumps("plate" if full else "new plate")};\n'
+            f'const DATA = {json.dumps(data)};\n{COMBINE_JS}</script>\n')
+
+    out = cfg.out('_attempted.html' if full else '_generated.html')
+    check_outpath(out)
+    with open(out, 'w', encoding='utf-8') as f:
+        f.write(page)
+    print(f'wrote {out} ({len(page) // 1024} KB), {len(rows)} designs')
+    return out
+
+
 def run(config: str | Path, stages: list[str] | None = None) -> None:
     '''
     run(): every stage in order, from a run configuration
@@ -2288,12 +3309,17 @@ def run(config: str | Path, stages: list[str] | None = None) -> None:
     stages (list[str], optional): only these stages (Default: None -> all of them)
 
     Dependencies: load_config(), qc(), cassette_qc(), artifacts(), empty_backbone(),
-                  rescue(), master(), worklist(), plots(), report()
+                  identify(), rescue(), master(), worklist(), plots(), report()
     '''
     cfg = load_config(config)
     order = [('qc', qc), ('cassette', cassette_qc), ('artifacts', artifacts),
-             ('empty', empty_backbone), ('rescue', rescue), ('master', master),
-             ('worklist', worklist), ('plots', plots), ('report', report)]
+             ('empty', empty_backbone), ('identify', identify), ('rescue', rescue),
+             ('master', master), ('worklist', worklist), ('plots', plots),
+             ('report', report)]
+    # a configuration that names other runs has no results directory of its own,
+    # so it runs combine() and nothing else; a single run has nothing to combine
+    if cfg.combine:
+        order = [('combine', combine)]
     for name, fn in order:
         if stages and name not in stages:
             continue
@@ -2302,9 +3328,6 @@ def run(config: str | Path, stages: list[str] | None = None) -> None:
 
 
 # Staging
-_MIX_TOKEN = re.compile(r'^(?P<lib>[A-Za-z]*?)(?P<n>\d+)(?P<colony>[Cc]\d+)?$')
-
-
 def _stage_libraries(cfg: Config) -> dict:
     '''
     _stage_libraries(): the plasmid source each mix prefix draws from
@@ -2357,6 +3380,7 @@ def _mix_refs(mix: str, pool: str, libs: dict, default_lib: str, aliases: dict) 
                               designs whose sheet position is not their own number
     '''
     refs = []
+    fmts = {k: v['name_format'] for k, v in libs.items()}
     for token in (t.strip() for t in str(mix).strip().strip('[]').split(',')):
         if not token:
             continue
@@ -2369,8 +3393,7 @@ def _mix_refs(mix: str, pool: str, libs: dict, default_lib: str, aliases: dict) 
         if lib not in libs:
             raise ValueError(f'{pool}: {token!r} names library {lib!r}, which stage.libraries '
                              f'does not define (it has {sorted(libs)})')
-        key = f'{lib}{m.group("n")}'
-        name = aliases.get(key, aliases.get(token, libs[lib]['name_format'].format(n=m.group('n'))))
+        name = _design_of(token, fmts, default_lib, aliases)
         refs.append((name, os.path.join(libs[lib]['plasmids'], f'{name}.fasta')))
     return refs
 
@@ -2486,11 +3509,14 @@ def stage(cfg: Config, copy_fastq: bool = True) -> pd.DataFrame:
         where = 'every pool' if held[stem] == len(pools) else f'{held[stem]}/{len(pools)} pools'
         flag = '' if stem in cfg.vectors else '  (not in `vector`: it will be scored as a design)'
         print(f'  {where} also references {stem}{flag}')
-    bb_stem = os.path.basename(cfg.path(cfg.backbone))[:-len('.fasta')] if cfg.backbone else ''
-    if bb_stem and bb_stem not in extra_stems:
-        print(f'  note: {bb_stem}, the bare backbone, is not staged. Self-ligated backbone is '
-              'the failure that survives picking, and with no reference of its own its reads '
-              'attach to the nearest designed plasmid. Add it to stage.extra and to vector.')
+    # one note per library: a pool that holds two libraries can self-ligate either
+    for bb in dict.fromkeys(lib.backbone for lib in cfg.libs if lib.backbone):
+        bb_stem = os.path.basename(cfg.path(bb))[:-len('.fasta')]
+        if bb_stem not in extra_stems:
+            print(f'  note: {bb_stem}, the bare backbone, is not staged. Self-ligated backbone '
+                  'is the failure that survives picking, and with no reference of its own its '
+                  'reads attach to the nearest designed plasmid. Add it to stage.extra and to '
+                  'vector.')
     if missing:
         print(f'MISSING ({len(missing)}): ' + ', '.join(missing[:10]))
     return df
