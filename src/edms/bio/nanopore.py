@@ -2986,7 +2986,9 @@ def combine(cfg: Config) -> pd.DataFrame:
         mine = [r for r in rows if r['library'] == label]
         ok = sum(1 for r in mine if r['status'].startswith('PASS'))
         print(f'{label}: {ok}/{len(mine)} confirmed')
-    _combine_page(cfg, rows)
+    # two pages: the plates to build, and the library as it stands
+    _combine_page(cfg, rows, 'generated')
+    _combine_page(cfg, rows, 'attempted')
     return df
 
 
@@ -3010,13 +3012,14 @@ function show(k){
     esc(d.runs)+'</dd>';
   el.innerHTML =
     '<h4>'+esc(d.design)+'</h4>'+
-    '<div class="well">new plate '+d.np+' well <b>'+d.nw+'</b></div>'+
+    '<div class="well">'+PLATE_WORD+' '+d.np+' well <b>'+d.nw+'</b></div>'+
     '<dl>'+
       '<dt>status</dt><dd><b>'+esc(d.status)+'</b> &mdash; '+esc(d.slabel)+'</dd>'+
       '<dt>confidence</dt><dd>'+esc(d.conf)+' &mdash; '+esc(d.clabel)+'</dd>'+
       '<dt>edit</dt><dd>'+esc(d.edit)+'</dd>'+
       '<dt>serves</dt><dd>'+esc(d.ids||d.oligo)+'</dd>'+
-      '<dt>take from</dt><dd>'+(d.sp?'plate '+esc(d.sp)+' well <b>'+esc(d.sw)+'</b>':'&mdash;')+
+      '<dt>'+(d.status.indexOf('PASS')===0?'take from':'well tried')+'</dt>'+
+      '<dd>'+(d.sp?'plate '+esc(d.sp)+' well <b>'+esc(d.sw)+'</b>':'&mdash;')+
         ' <span class="muted">('+esc(d.run)+', mix '+esc(d.mix)+')</span></dd>'+
       '<dt>reads</dt><dd>'+d.reads+'</dd>'+
       '<dt>cassette</dt><dd>'+esc(d.junction||'not scored')+'</dd>'+
@@ -3077,16 +3080,29 @@ def _new_plates(designs: list, rows_label: str, n_cols: int) -> list:
     return out
 
 
-def _combine_page(cfg: Config, rows: list) -> str:
+def _combine_page(cfg: Config, rows: list, which: str = 'generated') -> str:
     '''
-    _combine_page(): the cross-run page - new plate maps, transfer lists, exceptions
+    _combine_page(): the cross-run page - plate maps, a list, exceptions
+
+    Two shapes, because two different questions are asked of this data.
+
+    'generated' lays out only the designs that are confirmed, in ascending
+    number with the gaps closed up, and is a plan for the bench: these plates
+    are the ones to build, and the transfer list says which well to pipette
+    each one from.
+
+    'attempted' lays out every design in the library, gaps included, so a
+    well's position is its design number and the map reads as the library
+    itself: what is here, what failed and what was never picked, in place.
 
     Parameters:
     cfg (Config, required): the combining configuration
     rows (list, required): one record per design, as combine() built them
+    which (str, optional): 'generated' or 'attempted' (Default: 'generated')
 
     Dependencies: _new_plates(), css_status()
     '''
+    full = which == 'attempted'
     spec = cfg.combine or {}
     rep = cfg.report or {}
     rows_label = spec.get('rows', 'ABCDEFGH')
@@ -3095,7 +3111,8 @@ def _combine_page(cfg: Config, rows: list) -> str:
 
     laid, data = {}, {}
     for lib in libs:
-        ok = [r for r in rows if r['library'] == lib and r['status'].startswith('PASS')]
+        ok = [r for r in rows if r['library'] == lib
+              and (full or r['status'].startswith('PASS'))]
         laid[lib] = _new_plates(sorted(ok, key=lambda r: r['number']), rows_label, n_cols)
         for r in laid[lib]:
             key = f'{lib}:{r["np"]}:{r["nw"]}'
@@ -3132,24 +3149,33 @@ def _combine_page(cfg: Config, rows: list) -> str:
             out.append('<tr>' + ''.join(tds) + '</tr>')
         return '\n'.join(out) + '</table>'
 
-    TCOLS = [('np', 'new plate'), ('nw', 'new well'), ('design', 'design'),
-             ('edit', 'edit'), ('ids', 'IDs it serves'), ('reads', 'reads'),
-             ('junction', 'junction'), ('source_plate', 'from plate'),
-             ('source_well', 'from well'), ('nanopore_mix', 'nanopore mix'),
-             ('run', 'run')]
+    TCOLS = ([('np', 'plate'), ('nw', 'well'), ('design', 'design'),
+              ('status', 'status'), ('confidence', 'confidence'), ('edit', 'edit'),
+              ('attempts', 'wells picked'), ('reads', 'best reads'),
+              ('holds', 'actually holds'), ('runs', 'runs tried')]
+             if full else
+             [('np', 'new plate'), ('nw', 'new well'), ('design', 'design'),
+              ('edit', 'edit'), ('ids', 'IDs it serves'), ('reads', 'reads'),
+              ('junction', 'junction'), ('source_plate', 'from plate'),
+              ('source_well', 'from well'), ('nanopore_mix', 'nanopore mix'),
+              ('run', 'run')])
 
     def transfer_html(lib):
         tid = f'tsv-{_cls(lib)}'
-        head = ''.join(f'<th>{h}</th>' for _, h in TCOLS) + '<th>ng/&micro;L</th>'
+        head = ''.join(f'<th>{h}</th>' for _, h in TCOLS) \
+            + ('' if full else '<th>ng/&micro;L</th>')
         body = ''
         for r in laid[lib]:
-            body += '<tr>' + ''.join(
-                f'<td>{_html.escape(str(r[k]))}</td>' for k, _ in TCOLS) + '<td></td></tr>'
-        return (f'<h3>Transfer list <button class="tsv" data-for="{tid}">Copy TSV</button></h3>'
+            cells = ''.join(f'<td>{_html.escape(str(r[k]))}</td>' for k, _ in TCOLS)
+            cls = '' if r['status'].startswith('PASS') else ' class="weak"'
+            body += (f'<tr{cls if full else ""}>' + cells
+                     + ('' if full else '<td></td>') + '</tr>')
+        title = 'Every design' if full else 'Transfer list'
+        return (f'<h3>{title} <button class="tsv" data-for="{tid}">Copy TSV</button></h3>'
                 f'<table class="sortable" id="{tid}"><thead><tr>{head}</tr></thead>'
                 f'<tbody>{body}</tbody></table>')
 
-    seen = {r['status'] for r in rows}
+    seen = {r['status'] for lib in libs for r in laid[lib]}
     edge = ';box-shadow:inset 0 0 0 1px #d6d1c9'
     legend = ('<div class="legend">' + ''.join(
         f'<span><i style="background:{c}{edge if k == "NOT_PICKED" else ""}"></i>{lab}</span>'
@@ -3167,7 +3193,8 @@ def _combine_page(cfg: Config, rows: list) -> str:
     total = sum(1 for r in rows if r['status'].startswith('PASS'))
     cards.append((str(total), 'confirmed in all', ''))
     cards.append((' + '.join(str(max((r['np'] for r in laid[lib]), default=0))
-                             for lib in libs), 'new 96-well plates', ''))
+                             for lib in libs),
+                  'plates in this layout' if full else 'new 96-well plates', ''))
     swaps = [r for r in rows if r['holds']]
     cards.append((str(len(swaps)), 'wells holding another design', '#7b2d8e' if swaps else ''))
     cards_html = '<div class="cards">' + ''.join(
@@ -3183,9 +3210,14 @@ def _combine_page(cfg: Config, rows: list) -> str:
             f'<div><h4>{_html.escape(lib)} plate {pl} '
             f'<span class="muted">({sum(1 for r in laid[lib] if r["np"] == pl)} wells)'
             f'</span></h4>{plate_html(lib, pl)}</div>' for pl in range(1, nplate + 1))
-        secs += (f'<h2>{_html.escape(lib)}</h2>'
-                 f'<p>{ok} of {len(mine)} confirmed, into {nplate} new 96-well '
-                 f'{"plate" if nplate == 1 else "plates"}.</p>'
+        blurb = (f'all {len(mine)} designs over {nplate} '
+                 f'{"plate" if nplate == 1 else "plates"}, in design-number order, '
+                 f'so a well&rsquo;s position is its number &mdash; '
+                 f'{sum(1 for r in mine if r["status"].startswith("PASS"))} confirmed.'
+                 if full else
+                 f'{ok} of {len(mine)} confirmed, into {nplate} new 96-well '
+                 f'{"plate" if nplate == 1 else "plates"}.')
+        secs += (f'<h2>{_html.escape(lib)}</h2><p>{blurb}</p>'
                  f'<div class="wrap"><div class="plates">{plates}</div>'
                  f'<div class="panel" id="panel-{_cls(lib)}">'
                  '<h4>Click a well</h4><div class="well">Its detail shows here.</div></div></div>'
@@ -3210,7 +3242,7 @@ def _combine_page(cfg: Config, rows: list) -> str:
                      for r in sorted(swaps, key=lambda r: -r['reads'])) +
                  '</tbody></table>')
 
-    gaps = [r for r in rows if not r['status'].startswith('PASS')]
+    gaps = [] if full else [r for r in rows if not r['status'].startswith('PASS')]
     if gaps:
         secs += (f'<h2>Not yet confirmed ({len(gaps)})</h2>'
                  '<table class="sortable"><thead><tr><th>design</th><th>library</th>'
@@ -3222,14 +3254,25 @@ def _combine_page(cfg: Config, rows: list) -> str:
                      for r in sorted(gaps, key=lambda r: (r['library'], r['number']))) +
                  '</tbody></table>')
 
-    title = rep.get('title') or f'{cfg.name} &mdash; plasmids generated'
-    intro = rep.get('intro') or (
-        'Every nanopore run to date, combined. A design counts as confirmed when at least '
-        'one well passed read depth, matched its designed insert, and scored a clean '
-        'cassette &mdash; the same rule each run&rsquo;s own worklist uses. Where a design '
-        'passed more than once the deepest passing well is shown. New plates are filled '
-        'column-major in ascending design number, so the layout matches the oligo sheet '
-        'with the gaps closed up; the ng/&micro;L column is left blank for NanoDrop.')
+    if full:
+        title = (rep.get('attempted_title')
+                 or f'{cfg.name} &mdash; every design attempted')
+        intro = rep.get('attempted_intro') or (
+            'Every design in the library, laid out in number order with the gaps left '
+            'in place, so a well&rsquo;s position is its design number and the map reads '
+            'as the library itself. Colour is what the best attempt at that design came '
+            'to; the tick is how sure that call is. The companion page shows only the '
+            'confirmed plasmids, with the gaps closed up, as plates to build.')
+    else:
+        title = rep.get('title') or f'{cfg.name} &mdash; plasmids generated'
+        intro = rep.get('intro') or (
+            'Every nanopore run to date, combined. A design counts as confirmed when at '
+            'least one well passed read depth, matched its designed insert, and scored a '
+            'clean cassette &mdash; the same rule each run&rsquo;s own worklist uses. '
+            'Where a design passed more than once the deepest passing well is shown. New '
+            'plates are filled column-major in ascending design number, so the layout matches the oligo '
+            'sheet with the gaps closed up; the ng/&micro;L column is left blank for '
+            'NanoDrop. The companion page lays out every design attempted, gaps included.')
 
     page = ('<!DOCTYPE html>\n<meta charset="utf-8">\n'
             f'<title>{_html.escape(re.sub("&[a-z]+;", "-", title))}</title>\n'
@@ -3245,9 +3288,11 @@ def _combine_page(cfg: Config, rows: list) -> str:
             f'<h1>{title}</h1>\n<p>{intro}</p>\n{cards_html}\n{legend}\n{secs}\n'
             f'<footer>{_html.escape(cfg.name)} &middot; '
             f'{len(rows)} designs across {len(spec["runs"])} runs</footer>\n'
-            f'<script>\nconst DATA = {json.dumps(data)};\n{COMBINE_JS}</script>\n')
+            '<script>\n'
+            f'const PLATE_WORD = {json.dumps("plate" if full else "new plate")};\n'
+            f'const DATA = {json.dumps(data)};\n{COMBINE_JS}</script>\n')
 
-    out = cfg.out('_generated.html')
+    out = cfg.out('_attempted.html' if full else '_generated.html')
     check_outpath(out)
     with open(out, 'w', encoding='utf-8') as f:
         f.write(page)

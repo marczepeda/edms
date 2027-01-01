@@ -1370,3 +1370,61 @@ def test_the_worklist_says_to_keep_a_well_that_holds_another_design(run_dir):
     # not "error in spacer": that would send the bench back to the same colony
     assert "holds d1" in row["issue"]
     assert "keep and relabel" in row["issue"]
+
+
+# --------------------------------------------------------------------------- #
+# combine(): several runs, one answer per design
+# --------------------------------------------------------------------------- #
+def _combine_config(tmp_path, **extra):
+    tmp_path = Path(tmp_path)
+    spec = {"name": "test project", "out_dir": "out", "prefix": "proj",
+            "combine": {"runs": [{"config": "config.json", "label": "run one"}],
+                        "rows": "AB", "n_cols": 2, **extra}}
+    path = tmp_path / "combine.json"
+    path.write_text(json.dumps(spec))
+    return str(path)
+
+
+def test_combine_answers_once_per_design_over_the_whole_library(done):
+    cfg, _ = done
+    n.run(_combine_config(cfg.base))
+    out = n.load_config(_combine_config(cfg.base))
+    with open(out.out("_by_design.csv"), newline="") as f:
+        rows = {r["design"]: r for r in csv.DictReader(f)}
+    # the denominator is the oligo sheet, so every design is present
+    assert set(rows) == {"d1", "d2", "d3", "d4"}
+    assert rows["d1"]["status"] == "PASS"
+    assert rows["d4"]["status"] == "NOT_PICKED"
+    assert rows["d1"]["run"] == "run one"
+    assert rows["d1"]["source_well"]            # it says where to pipette from
+
+
+def test_combine_writes_the_plates_to_build_and_the_library_as_it_stands(done):
+    cfg, _ = done
+    n.run(_combine_config(cfg.base))
+    out = n.load_config(_combine_config(cfg.base))
+    built = Path(out.out("_generated.html")).read_text()
+    every = Path(out.out("_attempted.html")).read_text()
+
+    def wells(page):
+        return re.findall(r'<td class="s-(\w+)" data-k="([^"]+)"', page)
+
+    # the plates to build hold only what was confirmed
+    assert {s for s, _ in wells(built)} == {"pass"}
+    assert len(wells(built)) == 1
+    # the other page holds the whole library, failures in place
+    assert len(wells(every)) == 4
+    assert {s for s, _ in wells(every)} > {"pass"}
+    # and each page's key names only the colours that page draws
+    for page in (built, every):
+        drawn = {s for s, _ in wells(page)}
+        for key, _, label in n.STATUS:
+            assert (f"</i>{label}</span>" in page) == (n._cls(key) in drawn)
+
+
+def test_combine_needs_runs_to_combine(tmp_path):
+    (tmp_path / "bare.json").write_text(json.dumps(
+        {"name": "x", "out_dir": "out", "prefix": "x", "combine": {"runs": []},
+         "cassette": {"elements": [{"name": "spacer", "kind": "variable"}]}}))
+    with pytest.raises(ValueError, match="combine.runs"):
+        n.combine(n.load_config(tmp_path / "bare.json"))
