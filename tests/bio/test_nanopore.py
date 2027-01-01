@@ -1347,3 +1347,26 @@ def test_a_well_no_colony_went_into_is_never_called_a_swap(run_dir):
     assert rows["d4"]["kind"] == "pool-mate read into an empty well"
     assert rows["d4"]["holds"] == ""       # nothing is in it to be mislabelled
     assert rows["d4"]["nearest"] == "d1"   # but say where the reads came from
+
+
+def test_an_unknown_verdict_is_never_counted_as_a_pass(run_dir):
+    # a design on the plate sheet that no pool ever staged gets NOT_IN_RUN, and
+    # falling through to PASS would claim a plasmid that was never sequenced
+    cfg = n.load_config(_config(run_dir))
+    row = {"picked": "yes", "verdict": "NOT_IN_RUN", "junction_verdict": "",
+           "pool": "p1-1", "design": "d9"}
+    assert n.bucket(row, cfg.cassette, set()) == "CHECK_MANUALLY"
+    assert n.bucket(dict(row, verdict="PASS"), cfg.cassette, set()) == "PASS"
+
+
+def test_the_worklist_says_to_keep_a_well_that_holds_another_design(run_dir):
+    out = run_dir / "run" / "p1-1" / "p1-1"
+    for which in ("with_prior", "without_prior"):
+        _fastq(out / f"d2.fasta.consensus_{which}.fastq", _insert(1) + BACKBONE)
+    cfg = n.load_config(_config(run_dir))
+    n.run(_config(run_dir))
+    with open(cfg.out("_worklist.csv"), newline="") as f:
+        row = [r for r in csv.DictReader(f) if r["design"] == "d2"][0]
+    # not "error in spacer": that would send the bench back to the same colony
+    assert "holds d1" in row["issue"]
+    assert "keep and relabel" in row["issue"]
