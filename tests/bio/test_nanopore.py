@@ -631,7 +631,7 @@ def test_report_colours_wells_by_status_and_ticks_confidence(done):
     # every one of those carries a colour rule, so no well can render unstyled
     used = set(re.findall(r'<td class="s-(\w+)" data-k=', page))
     assert used
-    assert used <= {n._cls(k) for k, _, _ in n.STATUS}
+    assert used <= {n._cls(k) for k, _, _, _ in n.STATUS}
     for cls in used:
         assert f"td.s-{cls}{{background:" in page
     # and each well says how sure the call is
@@ -644,10 +644,10 @@ def test_report_legend_is_generated_from_the_status_table(done):
     cfg, _ = done
     page = Path(cfg.out("_report.html")).read_text()
     used = set(re.findall(r'<td class="s-(\w+)" data-k=', page))
-    for k, _, label in n.STATUS:
+    for k, _, label, _ in n.STATUS:
         shown = f"</i>{label}</span>" in page
         assert shown == (n._cls(k) in used), f"{k} legend entry out of step"
-    for grade, label in n.CONFIDENCE:
+    for grade, label, _ in n.CONFIDENCE:
         assert f"{grade} &mdash; {label}" in page
 
 
@@ -1325,13 +1325,16 @@ def test_confidence_grades_on_depth_and_whether_a_difference_was_settled(
 
 
 def test_every_status_has_a_colour_a_label_and_a_css_rule():
-    keys = [k for k, _, _ in n.STATUS]
+    keys = [k for k, _, _, _ in n.STATUS]
     assert len(keys) == len(set(keys))
     css = n.css_status()
-    for key, colour, label in n.STATUS:
+    for key, colour, label, rule in n.STATUS:
         assert colour.startswith("#") and label
+        # a colour on a plate map is a claim about a plasmid, so every one of
+        # them carries the rule that put a well there, not just a short label
+        assert len(rule) > len(label) and rule.rstrip().endswith(".")
         assert f"td.s-{n._cls(key)}{{background:{colour}}}" in css
-    assert set(n.CMAP) == set(keys) == set(n.SLABEL)
+    assert set(n.CMAP) == set(keys) == set(n.SLABEL) == set(n.SRULE)
 
 
 def test_a_well_no_colony_went_into_is_never_called_a_swap(run_dir):
@@ -1418,7 +1421,7 @@ def test_combine_writes_the_plates_to_build_and_the_library_as_it_stands(done):
     # and each page's key names only the colours that page draws
     for page in (built, every):
         drawn = {s for s, _ in wells(page)}
-        for key, _, label in n.STATUS:
+        for key, _, label, _ in n.STATUS:
             assert (f"</i>{label}</span>" in page) == (n._cls(key) in drawn)
 
 
@@ -1428,3 +1431,193 @@ def test_combine_needs_runs_to_combine(tmp_path):
          "cassette": {"elements": [{"name": "spacer", "kind": "variable"}]}}))
     with pytest.raises(ValueError, match="combine.runs"):
         n.combine(n.load_config(tmp_path / "bare.json"))
+
+
+# --------------------------------------------------------------------------- #
+# What the colours and the ticks mean, said on the page itself
+# --------------------------------------------------------------------------- #
+def test_definitions_quote_the_run_s_own_cut_offs_not_the_defaults():
+    # a run that moves a threshold has to publish the one it used, or the rule
+    # printed beside a colour is a rule no well was actually judged by
+    d = n.definitions({"min_reads": 4, "good_reads": 40, "amb_frac": 0.25,
+                       "backbone_identity": 0.97}, anchor=25)
+    rules = {k: r for k, _, _, r in d["status"]}
+    assert "40 reads" in rules["PASS"] and "25 bp" in rules["PASS"]
+    assert "25%" in rules["PASS"]
+    assert "4 and 40 reads" in rules["PASS(flagged)"]
+    assert "4 reads" in rules["LOW_READS"]
+    assert "97.0%" in rules["EMPTY_BACKBONE"]
+    # and the confidence grades quote the same numbers
+    conf = {g: r for g, _, r in d["confidence"]}
+    assert "40 reads" in conf["high"] and "4 reads" in conf["low"]
+
+
+def test_every_page_carries_the_rule_behind_each_colour_it_draws(done):
+    cfg, _ = done
+    page = Path(cfg.out("_report.html")).read_text()
+    drawn = set(re.findall(r'<td class="s-(\w+)" data-k=', page))
+    rules = n.definitions(cfg.thresholds, anchor=cfg.cassette.anchor)["status"]
+    for key, _, _, rule in rules:
+        # the rule is on the page exactly when that colour is on the plate map
+        assert (rule in page) == (n._cls(key) in drawn), key
+    # and the tick is explained rather than left as decoration
+    assert "Drawn as three dots." in page
+    assert "how much evidence stands behind" in page
+
+
+def test_the_tick_is_drawn_from_the_confidence_not_hard_coded(done):
+    cfg, _ = done
+    page = Path(cfg.out("_report.html")).read_text()
+    # one CSS rule per grade, drawn as the dots the legend promises: a CSS hex
+    # escape here is also a Python octal escape, and the page renders a digit
+    for grade, dots in (("high", "\u2022" * 3), ("medium", "\u2022" * 2),
+                        ("low", "\u2022")):
+        assert f".dots.d-{grade}::before{{content:'{dots}'}}" in page
+
+
+# --------------------------------------------------------------------------- #
+# How sure we are of the design a swapped well turned out to hold
+# --------------------------------------------------------------------------- #
+def test_two_nearest_reports_the_runner_up_behind_an_exact_hit():
+    pool = {"AAAACCCCGGGG": "d1", "AAAACCCCGGGT": "d2", "TTTTTTTTTTTT": "d3"}
+    hit, dist, margin = n._two_nearest("AAAACCCCGGGG", pool)
+    assert (hit, dist) == ("d1", 0)
+    assert margin == 1          # d2 is one base behind, so the call is not clean
+
+
+def test_two_nearest_says_nothing_sits_behind_a_lone_member():
+    hit, dist, margin = n._two_nearest("AAAACCCCGGGG", {"AAAACCCCGGGG": "d1"})
+    assert (hit, dist, margin) == ("d1", 0, None)
+
+
+@pytest.mark.parametrize("reads,margin,want", [
+    (500, 9, "high"),            # deep, and nothing else comes close
+    (500, None, "high"),         # nothing else in the library to compete
+    (500, 1, "medium"),          # deep, but a second design fits just as well
+    (20, 9, "medium"),           # unambiguous, but thin
+    (3, 9, "low"),               # exact match, too few reads to act on
+])
+def test_a_swap_is_graded_on_depth_and_on_what_else_could_fit(reads, margin, want):
+    th = {"min_reads": 10, "good_reads": 100}
+    assert n.hold_confidence(reads, margin, th) == want
+
+
+def test_identify_grades_the_identity_it_hands_the_bench(run_dir):
+    # d2's well holds d1's plasmid exactly, on the fixture's read depth
+    out = run_dir / "run" / "p1-1" / "p1-1"
+    for which in ("with_prior", "without_prior"):
+        _fastq(out / f"d2.fasta.consensus_{which}.fastq", _insert(1) + BACKBONE)
+    cfg = n.load_config(_config(run_dir))
+    n.run(_config(run_dir), stages=["qc", "identify"])
+    with open(cfg.out("_identity.csv"), newline="") as f:
+        rows = {r["reference"]: r for r in csv.DictReader(f)}
+    assert rows["d2"]["holds"] == "d1"
+    assert rows["d2"]["holds_confidence"] in {"high", "medium", "low"}
+    assert rows["d2"]["runner_up"]          # how far the next design sits
+
+
+def test_a_well_that_holds_nothing_is_graded_not_at_all(run_dir):
+    # the stock fixture's d2 is its own design with one base wrong, not a swap.
+    # Grading that would put a number on an identity nobody claimed.
+    cfg = n.load_config(_config(run_dir))
+    n.run(_config(run_dir), stages=["qc", "identify"])
+    with open(cfg.out("_identity.csv"), newline="") as f:
+        rows = {r["reference"]: r for r in csv.DictReader(f)}
+    assert rows["d2"]["holds"] == ""
+    assert rows["d2"]["holds_confidence"] == ""
+
+
+# --------------------------------------------------------------------------- #
+# The read evidence behind a call, linked from the well
+# --------------------------------------------------------------------------- #
+def _draw_maps(run_dir):
+    '''one alignment map per reference per pool, as savemoney leaves them'''
+    made = []
+    for pool in ("p1-1", "p1-2"):
+        d = Path(run_dir) / "run" / pool / pool
+        for ref in ("d1", "d2", "d3", "d4"):
+            f = d / f"{ref}.fasta.gif"
+            if d.exists():
+                f.write_bytes(b"GIF89a")
+                made.append(f)
+    return made
+
+
+def test_a_map_is_linked_only_where_one_is_actually_on_disk(run_dir):
+    gif = "run/{pool}/{pool}/{design}.fasta.gif"
+    cfg = n.load_config(_config(run_dir, gif=gif))
+    # nothing drawn yet, so nothing to link: a link to a missing file would
+    # claim evidence that cannot be looked at
+    assert n.gif_path(cfg, "p1-1", "d1") == ""
+    _draw_maps(run_dir)
+    assert n.gif_path(cfg, "p1-1", "d1").endswith("run/p1-1/p1-1/d1.fasta.gif")
+    assert n.gif_path(cfg, "p1-1", "nosuch") == ""
+    assert n.gif_path(cfg, "", "d1") == ""
+
+
+def test_the_report_shows_each_well_s_alignment_map(run_dir):
+    _draw_maps(run_dir)
+    cfg_path = _config(run_dir, gif="run/{pool}/{pool}/{design}.fasta.gif")
+    cfg = n.load_config(cfg_path)
+    n.run(cfg_path)
+    page = Path(cfg.out("_report.html")).read_text()
+    # the map is shown, not merely named, and reached relative to the page
+    assert 'class="map"' in page
+    assert "run/p1-1/p1-1/d1.fasta.gif" in page
+    assert "mapsHtml(d)" in page and 'id="lb"' not in page  # built at load time
+    # a well with no map says so rather than showing an empty frame
+    assert "no map found on disk" in page
+
+
+def test_a_run_with_no_maps_still_builds_its_page(done):
+    cfg, _ = done
+    page = Path(cfg.out("_report.html")).read_text()
+    assert "<h1>" in page and "mapsHtml" in page
+    assert ".fasta.gif" not in page
+
+
+def test_the_combined_page_reaches_maps_across_runs(run_dir):
+    _draw_maps(run_dir)
+    cfg_path = _config(run_dir, gif="run/{pool}/{pool}/{design}.fasta.gif")
+    n.run(cfg_path)
+    combo = _combine_config(Path(run_dir))
+    n.run(combo)
+    out = n.load_config(combo)
+    for which in ("_generated.html", "_attempted.html"):
+        page = Path(out.out(which)).read_text()
+        assert 'class="map"' in page
+        # the combined page sits a directory up from the run, and says so
+        assert "../run/p1-1/p1-1/d1.fasta.gif" in page
+    # and each map is labelled with the run it came from and how deep that well
+    # was read, so a design tried twice can be read run against run
+    every = Path(out.out("_attempted.html")).read_text()
+    assert re.search(r'run one \\u00b7 mix p1-\d \\u00b7 \d+ reads \\u00b7 \w+', every)
+
+
+def test_a_path_with_an_ampersand_in_it_is_escaped_not_pasted():
+    # MUZ380 keeps a run under `epegRNAs_&_ngRNAs`; a bare & inside an href
+    # starts an HTML entity and the link silently points somewhere else
+    assert n._urlquote("epegRNAs_&_ngRNAs/out/d1.gif") == \
+        "epegRNAs_%26_ngRNAs/out/d1.gif"
+    assert n._urlquote("plain/path/d1.gif") == "plain/path/d1.gif"
+
+
+@pytest.mark.parametrize("runs,grade,want", [
+    (["a"], "medium", "medium"),        # one run: the grade stands as graded
+    (["a", "b"], "medium", "high"),     # two runs agreeing beat read depth
+    (["a", "b"], "low", "medium"),      # corroboration lifts one step, not two
+    (["a", "b"], "high", "high"),       # and never past the top of the scale
+    (["a", "a"], "medium", "medium"),   # the same run twice is not agreement
+])
+def test_separate_runs_naming_the_same_design_strengthen_a_swap(runs, grade, want):
+    got = [{"run": r, "holds": "d9", "holds_confidence": grade} for r in runs]
+    assert n._agreed_hold(got, got[0]) == want
+
+
+def test_a_well_that_holds_nothing_is_never_lifted():
+    got = [{"run": "a", "holds": "", "holds_confidence": ""}]
+    assert n._agreed_hold(got, got[0]) == ""
+    # nor one the runs disagree about: those are two findings, not one
+    got = [{"run": "a", "holds": "d9", "holds_confidence": "medium"},
+           {"run": "b", "holds": "d7", "holds_confidence": "medium"}]
+    assert n._agreed_hold(got, got[0]) == "medium"

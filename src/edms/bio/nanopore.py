@@ -36,13 +36,25 @@ Usage:
 - cassette_qc(): the cassette scored element by element against background
 - artifacts(): is a flagged difference real, or consensus smoothing
 - empty_backbone(): consensuses that are backbone with no insert
+- identify(): name the design a wrong insert actually holds, and how surely
 - rescue(): every design found in every pool's raw reads
 - platemap(): well <-> design, parsed from the plate sheet
 - master(): one row per well, every analysis joined
 - worklist(): one disposition per well
 - plots(): plate map, by-pool and cassette figures
 - report(): one self-contained HTML page
+- combine(): one answer per design across every run of a project
 - run(): every scoring stage in order (not stage(), which runs before sequencing)
+
+[What a well's colour and tick mean]
+- STATUS / CONFIDENCE / HOLD_CONFIDENCE: the vocabularies, each with the rule
+  that puts a well there, so a page can publish what a colour rests on
+- bucket(): the outcome a well lands in
+- confidence(): how much evidence stands behind that outcome
+- hold_confidence(): how firmly a swapped well's new identity is established
+- definitions() / definitions_html(): those rules, filled from a run's own
+  thresholds and rendered for a page
+- gif_path(): the SAVEMONEY alignment map behind one call, when it is on disk
 '''
 # Import packages
 from __future__ import annotations
@@ -58,6 +70,7 @@ import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
 
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
@@ -1485,6 +1498,65 @@ def designs(cfg: Config) -> dict[str, dict]:
     return out
 
 
+def _two_nearest(obs: str, pool: dict) -> tuple:
+    '''
+    _two_nearest(): the closest member of a library, and how far the next one sits
+
+    The runner-up is what says whether an identification is unambiguous.  An
+    exact hit with the next member 30 bases away names one design and only
+    that design; an exact hit with another member one base behind it names a
+    neighbourhood, and the well has to be read as such.
+
+    Parameters:
+    obs (str, required): the observed insert
+    pool (dict, required): {insert sequence: design name} for one library
+
+    Returns: (nearest name, its distance or None, runner-up distance or None)
+
+    Dependencies: edit_distance()
+    '''
+    best, bd, second = '', None, None
+    for seq, name in pool.items():
+        # edit distance is at least the length difference, so anything further
+        # apart in length than the runner-up can beat neither place
+        bound = second if second is not None else bd
+        if bound is not None and abs(len(seq) - len(obs)) > bound:
+            continue
+        d = edit_distance(obs, seq)
+        if bd is None or d < bd:
+            best, bd, second = name, d, bd
+        elif second is None or d < second:
+            second = d
+    return best, bd, second
+
+
+def hold_confidence(reads: int, margin: int | None, th: dict, margin_cut: int = 2) -> str:
+    '''
+    hold_confidence(): how firmly a swapped well's new identity is established
+
+    A swap is only ever called on an exact match, so this does not grade how
+    close the match is - it is exact - but the evidence behind it: how deep
+    the well was read, and whether any other member of the library sits close
+    enough that the consensus could as easily be that one.
+
+    Parameters:
+    reads (int, required): reads assigned to this reference
+    margin (int|None, required): distance to the next-nearest member, None
+        when the library holds no other member to compete
+    th (dict, required): the run's thresholds
+    margin_cut (int, optional): differences the runner-up must keep for the
+        identification to count as unambiguous (Default: 2)
+
+    Returns: 'high', 'medium' or 'low'
+    '''
+    if reads < th.get('min_reads', 10):
+        return 'low'
+    clear = margin is None or margin >= margin_cut
+    if reads >= th.get('good_reads', 100) and clear:
+        return 'high'
+    return 'medium'
+
+
 def identify(cfg: Config) -> pd.DataFrame:
     '''
     identify(): name the design a wrong insert actually holds
@@ -1509,7 +1581,7 @@ def identify(cfg: Config) -> pd.DataFrame:
     Parameters:
     cfg (Config, required): run configuration
 
-    Dependencies: designs(), edit_distance()
+    Dependencies: designs(), _two_nearest(), hold_confidence()
     '''
     lib = designs(cfg)
     if not lib:
@@ -1538,17 +1610,7 @@ def identify(cfg: Config) -> pd.DataFrame:
         stem = r['reference']
         pool = members.get(cfg.library_of(stem).name, {})
         own = edit_distance(obs, exp) if exp else ''
-        hit, dist = pool.get(obs, ''), 0 if obs in pool else None
-        if not hit:
-            # length alone rules most of the library out before any alignment
-            best, bd = '', None
-            for seq, name in pool.items():
-                if bd is not None and abs(len(seq) - len(obs)) > bd:
-                    continue
-                d = edit_distance(obs, seq)
-                if bd is None or d < bd:
-                    best, bd = name, d
-            hit, dist = best, bd
+        hit, dist, margin = _two_nearest(obs, pool)
         own_n = int(own) if own != '' else None
         if stem in nopick:
             # no colony went into this well, so nothing here is mislabelled
@@ -1568,15 +1630,18 @@ def identify(cfg: Config) -> pd.DataFrame:
             'group_name': r['group_name'], 'reference': stem,
             'verdict': r.get('verdict', ''), 'assigned': r.get('assigned', ''),
             'kind': kind, 'holds': hit if kind == 'swap' else '',
+            'holds_confidence': hold_confidence(int(r.get('assigned') or 0), margin,
+                                                cfg.thresholds) if kind == 'swap' else '',
+            'runner_up': '' if margin is None else margin,
             'nearest': hit, 'nearest_dist': '' if dist is None else dist,
             'own_dist': own, 'offset': (b - a) if (a is not None and b is not None) else '',
             'observed_len': len(obs), 'expected_len': len(exp),
             'observed_insert': obs,
         })
 
-    cols = ['group_name', 'reference', 'kind', 'holds', 'nearest', 'nearest_dist',
-            'own_dist', 'offset', 'verdict', 'assigned', 'observed_len',
-            'expected_len', 'observed_insert']
+    cols = ['group_name', 'reference', 'kind', 'holds', 'holds_confidence', 'runner_up',
+            'nearest', 'nearest_dist', 'own_dist', 'offset', 'verdict', 'assigned',
+            'observed_len', 'expected_len', 'observed_insert']
     df = _write(rows, cfg.out('_identity.csv'), cols)
     tally = Counter(r['kind'] for r in rows)
     print(f'{len(rows)} wells whose insert differs from its design')
@@ -1916,6 +1981,7 @@ def master(cfg: Config) -> pd.DataFrame:
             'junction_verdict': jr.get('junction_verdict', ''),
             'holds': idn.get((pool, design), {}).get('holds', ''),
             'holds_offset': idn.get((pool, design), {}).get('offset', ''),
+            'holds_confidence': idn.get((pool, design), {}).get('holds_confidence', ''),
             'nearest_design': idn.get((pool, design), {}).get('nearest', ''),
             'nearest_dist': idn.get((pool, design), {}).get('nearest_dist', ''),
         }
@@ -2068,37 +2134,201 @@ def worklist(cfg: Config) -> pd.DataFrame:
     return df
 
 
-# One status vocabulary, shared by the figures and the HTML report so the two
-# can never drift: (key, colour, label).  Ordered worst-known-last, which is the
-# order a legend reads in.
+# One status vocabulary, shared by the figures and every HTML page so the two
+# can never drift.  Ordered worst-known-last, which is the order a legend
+# reads in.
+# Every outcome a well can land in: its key, its colour, the short label a
+# legend shows, and the rule that puts a well there.  The rule is written out
+# because a colour on a plate map is a claim about a plasmid, and a reader has
+# to be able to check what the claim rests on.  {min_reads}, {good_reads},
+# {amb}, {identity} and {indel} are filled from the run's own thresholds, so a
+# run that moves a cut-off says so rather than quoting the default back.
 STATUS = [
-    ('PASS',            '#2b7a4b', 'sequence confirmed'),
-    ("PASS(+5'G)",      '#5ba45f', "confirmed, spacer carries an extra 5' G"),
-    ('PASS(flagged)',   '#8bc34a', 'confirmed on few or ambiguous reads'),
-    ('EDIT_ERROR',      '#f2a900', 'error inside the cassette'),
-    ('SWAPPED',         '#7b2d8e', 'holds a different design, identified'),
-    ('WRONG_INSERT',    '#c1403d', 'wrong insert, not identified'),
-    ('EMPTY_BACKBONE',  '#6b4ea3', 'vector self-ligation'),
-    ('CHECK_MANUALLY',  '#5b6bbf', 'consensus would not anchor'),
-    ('LOW_READS',       '#8d9db6', 'too few reads to call'),
-    ('NO_READS',        '#d9d9d9', 'nothing detectable in the pool'),
-    ('NOT_PICKED',      '#ffffff', 'no colony picked'),
+    ('PASS', '#2b7a4b', 'sequence confirmed',
+     'At least {good_reads} reads assigned to this reference; the consensus '
+     'insert matches the designed insert base for base over its whole length, '
+     'anchored on {anchor} bp of backbone either side; every cassette element '
+     'scores clean; and no more than {amb} of the pool&rsquo;s classified reads '
+     'went to no single reference.'),
+    ("PASS(+5'G)", '#5ba45f', "confirmed, spacer carries an extra 5' G",
+     'Everything <i>sequence confirmed</i> requires, except that the spacer is '
+     'the designed one with a single extra G in front and nothing else changed. '
+     'Accepted only when the run sets <code>accept_extra_5g</code>: U6 and 7SK '
+     'both prefer a G at +1, and the extra base sits outside the protospacer '
+     'match. Any other difference still fails.'),
+    ('PASS(flagged)', '#8bc34a', 'confirmed on few or ambiguous reads',
+     'The insert matches base for base and the cassette is clean, but the '
+     'evidence is thinner: between {min_reads} and {good_reads} reads, or more '
+     'than {amb} of the pool&rsquo;s classified reads went to no single '
+     'reference. The sequence is right; how firmly it is established is not.'),
+    ('EDIT_ERROR', '#f2a900', 'error inside the cassette',
+     'Enough reads, and the consensus anchors on the designed insert, but an '
+     'element inside the cassette differs from its design &mdash; the edit '
+     'itself, a scaffold, a linker. The plasmid exists and is wrong in a '
+     'known place, which the panel names.'),
+    ('SWAPPED', '#7b2d8e', 'holds a different design, identified',
+     'The insert is not this design&rsquo;s, and it is an exact match &mdash; '
+     'zero differences &mdash; to a different member of the same library. The '
+     'DNA is good and only the label is wrong, so the well is worth keeping '
+     'and relabelling. Matching is never done across libraries.'),
+    ('WRONG_INSERT', '#c1403d', 'wrong insert, not identified',
+     'At least {min_reads} reads and a consensus that anchors, but the insert '
+     'is neither this design&rsquo;s nor an exact match to any other member of '
+     'the library. Something is in the well; nothing here says what.'),
+    ('EMPTY_BACKBONE', '#6b4ea3', 'vector self-ligation',
+     'The consensus is shorter than the reference by about one insert &mdash; '
+     'within the lesser of 60 bp or half an insert &mdash; and is at least '
+     '{identity} identical to the bare backbone. The vector closed on itself '
+     'and carries no insert at all.'),
+    ('CHECK_MANUALLY', '#5b6bbf', 'consensus would not anchor',
+     'A consensus was built but could not be anchored to both ends of the '
+     'designed insert, and it is not bare backbone either: a rearrangement, a '
+     'chimera, or reads that do not agree with one another. No automatic call '
+     'is possible. Any verdict this table does not recognise lands here too, '
+     'rather than being counted as a pass.'),
+    ('LOW_READS', '#8d9db6', 'too few reads to call',
+     'Fewer than {min_reads} reads assigned, but more than none. A consensus '
+     'from that few nanopore reads is not trustworthy in either direction, so '
+     'the well is left uncalled rather than called wrong.'),
+    ('NO_READS', '#d9d9d9', 'nothing detectable in the pool',
+     'Not one read in the pool was assigned to this reference. Either the '
+     'plasmid was absent from the mix, or it is present and no read could be '
+     'told apart from its pool-mates.'),
+    ('NOT_PICKED', '#ffffff', 'no colony picked',
+     'The planner recorded no colony for this well &mdash; for the epegRNA '
+     'Golden Gate, typically a red colony, which is parental vector. Nothing '
+     'was inoculated, so any reads showing under this reference came from its '
+     'pool-mates, and such a well is never called a swap.'),
 ]
-CMAP = {k: c for k, c, _ in STATUS}
-SLABEL = {k: l for k, _, l in STATUS}
-PALETTE = [(k, c) for k, c, _ in STATUS]
+CMAP = {k: c for k, c, _, _ in STATUS}
+SLABEL = {k: l for k, _, l, _ in STATUS}
+SRULE = {k: r for k, _, _, r in STATUS}
+PALETTE = [(k, c) for k, c, _, _ in STATUS]
 
-# How sure the call is, independent of what the call says.  Read counts alone,
-# except that a difference the artifact check could not settle drops a grade.
-CONFIDENCE = [('high', 'corroborated, deep enough to call'),
-              ('medium', 'callable, but thin'),
-              ('low', 'below the calling floor, or unresolved')]
+# How sure the call is, independent of what the call says: the tick in the
+# corner of a well, three dots down to one.  Read counts alone, except that a
+# difference the artifact check could not settle drops a grade.
+CONFIDENCE = [
+    ('high', 'corroborated, deep enough to call',
+     'At least {good_reads} reads, and no difference the artifact check left '
+     'unsettled. Drawn as three dots.'),
+    ('medium', 'callable, but thin',
+     'Between {min_reads} and {good_reads} reads; or at least {good_reads} '
+     'reads with one difference the artifact check could not settle. Drawn as '
+     'two dots.'),
+    ('low', 'below the calling floor, or unresolved',
+     'Fewer than {min_reads} reads; or fewer than {good_reads} reads with a '
+     'difference the artifact check could not settle. Drawn as one dot.'),
+]
+CLABEL = {k: l for k, l, _ in CONFIDENCE}
+CRULE = {k: r for k, _, r in CONFIDENCE}
+
+# How firmly a swapped well's new identity is established.  A swap is only
+# ever called on an exact match, so this grades the evidence for that match,
+# not how close it is: how deep the well is, and how far the runner-up sits.
+HOLD_CONFIDENCE = [
+    ('high', 'deep, and nothing else comes close',
+     'At least {good_reads} reads, and the next-nearest member of the library '
+     'is at least {margin} differences away, so only one design fits.'),
+    ('medium', 'an exact match, on thinner evidence',
+     'An exact match, but on between {min_reads} and {good_reads} reads, or '
+     'with the runner-up closer than {margin} differences.'),
+    ('low', 'an exact match, but barely read',
+     'Fewer than {min_reads} reads. The match is exact, but there is too '
+     'little depth behind it to rest a relabelling on.'),
+]
+HLABEL = {k: l for k, l, _ in HOLD_CONFIDENCE}
+HRULE = {k: r for k, _, r in HOLD_CONFIDENCE}
+
+
+def definitions(th: dict, anchor: int = 30, margin: int = 2) -> dict:
+    '''
+    definitions(): the status and confidence rules, filled from a run's thresholds
+
+    A colour on a plate map is a claim about a plasmid.  These are the rules
+    behind each colour, written with the run's own cut-offs in them, so a run
+    that moves a threshold publishes what it actually used.
+
+    Parameters:
+    th (dict, required): the run's thresholds
+    anchor (int, optional): backbone bases the insert is framed on (Default: 30)
+    margin (int, optional): differences the runner-up must keep for a swap
+        identification to count as unambiguous (Default: 2)
+
+    Returns: {'status': [(key, colour, label, rule)],
+              'confidence': [(grade, label, rule)],
+              'hold': [(grade, label, rule)]}
+    '''
+    sub = {'min_reads': th.get('min_reads', 10), 'good_reads': th.get('good_reads', 100),
+           'amb': f"{th.get('amb_frac', 0.3):.0%}",
+           'identity': f"{th.get('backbone_identity', 0.99):.1%}",
+           'indel': th.get('artifact_large_indel', 20), 'anchor': anchor, 'margin': margin}
+    return {
+        'status': [(k, c, lab, r.format(**sub)) for k, c, lab, r in STATUS],
+        'confidence': [(g, lab, r.format(**sub)) for g, lab, r in CONFIDENCE],
+        'hold': [(g, lab, r.format(**sub)) for g, lab, r in HOLD_CONFIDENCE],
+    }
+
+
+def definitions_html(th: dict, seen: set | None = None, anchor: int = 30) -> str:
+    '''
+    definitions_html(): the rules behind the colours, as a section for a page
+
+    Every page that colours a well carries this, so the reader never has to
+    take a colour on trust or go to the source to find out what it means.
+
+    Parameters:
+    th (dict, required): the run's thresholds
+    seen (set, optional): statuses the page actually draws; None shows all
+    anchor (int, optional): backbone bases the insert is framed on (Default: 30)
+
+    Dependencies: definitions()
+    '''
+    d = definitions(th, anchor=anchor)
+    rows = ''
+    for key, colour, label, rule in d['status']:
+        if seen is not None and key not in seen:
+            continue
+        edge = ';box-shadow:inset 0 0 0 1px #d6d1c9' if key == 'NOT_PICKED' else ''
+        rows += (f'<tr><td class="defk"><i style="background:{colour}{edge}"></i>'
+                 f'<code>{_html.escape(key)}</code><br>'
+                 f'<span class="muted">{label}</span></td><td>{rule}</td></tr>')
+    conf = ''.join(
+        f'<tr><td class="defk"><span class="dots d-{g}"></span> <b>{g}</b><br>'
+        f'<span class="muted">{lab}</span></td><td>{rule}</td></tr>'
+        for g, lab, rule in d['confidence'])
+    hold = ''.join(
+        f'<tr><td class="defk"><span class="dots d-{g}"></span> <b>{g}</b><br>'
+        f'<span class="muted">{lab}</span></td><td>{rule}</td></tr>'
+        for g, lab, rule in d['hold'])
+    return (
+        '<h2>How to read a well</h2>'
+        '<p>Every well carries two things: a <b>colour</b>, which is what the '
+        'sequencing concluded, and a <b>tick</b> in the bottom-right corner, which '
+        'is how much evidence stands behind that conclusion. They are independent '
+        '&mdash; a well can be confidently wrong, or correct on thin evidence.</p>'
+        '<details open><summary>What each colour means</summary>'
+        f'<table class="defs"><tbody>{rows}</tbody></table></details>'
+        '<details><summary>What the tick means &mdash; '
+        '<span class="dots d-high"></span> three dots down to '
+        '<span class="dots d-low"></span> one</summary>'
+        '<p class="muted">Depth of reads, and whether the artifact check could '
+        'settle every difference it found. This grades the evidence, never the '
+        'outcome: the tick on a failed well says how sure the failure is.</p>'
+        f'<table class="defs"><tbody>{conf}</tbody></table></details>'
+        '<details><summary>What the tick on a swapped well means</summary>'
+        '<p class="muted">A well that holds a different design carries a second '
+        'grade, for the identification itself. A swap is only ever called on an '
+        '<i>exact</i> match, so this is not how close the match is &mdash; it is '
+        'how much depth sits behind it, and whether any other member of the '
+        'library is close enough to be the same consensus.</p>'
+        f'<table class="defs"><tbody>{hold}</tbody></table></details>')
 
 
 def css_status() -> str:
     '''css_status(): the status palette as CSS rules, generated from STATUS'''
     out = []
-    for key, colour, _ in STATUS:
+    for key, colour, _, _ in STATUS:
         cls = _cls(key)
         dark = key in ('NO_READS', 'NOT_PICKED', 'LOW_READS')
         out.append(f'td.s-{cls}{{background:{colour}}}'
@@ -2324,8 +2554,23 @@ td.empty{background:#f7f5f2;cursor:default}
    corroborated and deep, one dot is below the calling floor. */
 table.plate td .c{position:absolute;right:2px;bottom:0;line-height:1;font-size:9px;
  letter-spacing:-1.5px;font-weight:700;opacity:.75;pointer-events:none;color:rgba(0,0,0,.55)}
-.legend i.c1,.legend i.c2,.legend i.c3{background:#8d9db6;border-radius:2px}
-.legend i.c2{opacity:.72} .legend i.c1{opacity:.42}
+.legend i.c1,.legend i.c2,.legend i.c3{background:none;width:auto;height:auto;
+ font-weight:700;letter-spacing:-1.5px;color:#555;margin-right:6px}
+.legend i.c3::before{content:'•••'}
+.legend i.c2::before{content:'••'}
+.legend i.c1::before{content:'•'}
+.dots{font-weight:700;letter-spacing:-1.5px;color:#555}
+table.defs{width:100%;margin:8px 0 4px;font-size:12.5px}
+table.defs td{vertical-align:top;padding:7px 10px}
+table.defs td.defk{width:210px;white-space:nowrap}
+table.defs td.defk i{display:inline-block;width:13px;height:13px;border-radius:3px;
+ margin-right:7px;vertical-align:-2px}
+table.defs code{font-size:12px}
+details{margin:10px 0}
+summary{cursor:pointer;font-weight:600;font-size:13.5px;padding:3px 0}
+.dots.d-high::before{content:'•••'}
+.dots.d-medium::before{content:'••'}
+.dots.d-low::before{content:'•'}
 .legend{display:flex;gap:15px;flex-wrap:wrap;margin:10px 0 18px;font-size:12.5px;align-items:center}
 .legend i{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:6px;vertical-align:-2px}
 .wrap{display:flex;gap:28px;align-items:flex-start;flex-wrap:wrap}
@@ -2355,7 +2600,70 @@ a{color:#2a5db0}
 figure{margin:18px 0}
 figure img{max-width:100%;border:1px solid #e6e2db;border-radius:6px;background:#fff}
 footer{margin-top:46px;color:#888;font-size:12px;border-top:1px solid #e6e2db;padding-top:14px}
-@media print{.panel{position:static}}
+/* the read evidence behind a call: SAVEMONEY draws one alignment map per
+   reference per pool, every position coloured match / mismatch / indel /
+   not covered.  The panel shows it scaled to fit, which is enough to see
+   coverage gaps; clicking opens it at full size, where bases are legible. */
+.maps{margin-top:11px;border-top:1px solid #efebe5;padding-top:10px}
+.maps>b{font-size:12px;color:#777;font-weight:600}
+a.map{display:block;margin-top:7px;border:1px solid #e6e2db;border-radius:6px;
+ overflow:hidden;background:#fff;text-decoration:none;color:inherit;cursor:zoom-in}
+a.map:hover{border-color:#2a5db0}
+a.map img{display:block;width:100%;max-height:250px;object-fit:contain;
+ object-position:center top;background:#fff}
+a.map span{display:block;padding:4px 8px;font-size:11px;color:#666;
+ border-top:1px solid #f0ece6;background:#fcfbf9}
+.maps .none{font-size:12px;color:#999;margin-top:5px}
+#lb{position:fixed;inset:0;background:rgba(22,20,18,.94);z-index:99;display:none;
+ overflow:auto;padding:46px 12px 24px}
+#lb.on{display:block}
+#lb img{display:block;margin:0 auto;background:#fff;max-width:none;border-radius:3px}
+#lb .bar{position:fixed;top:0;left:0;right:0;height:38px;background:#16140f;
+ color:#f2efe9;display:flex;align-items:center;gap:15px;padding:0 15px;font-size:13px}
+#lb .bar a{color:#9ec1ff}
+#lb .bar .sp{flex:1}
+#lb .bar button{font:inherit;font-size:12px;background:#35312b;color:#f2efe9;border:0;
+ border-radius:5px;padding:4px 11px;cursor:pointer}
+@media print{.panel{position:static}#lb{display:none!important}}
+'''
+
+# the alignment-map viewer, shared by the per-run report and the combined
+# pages so a map opens the same way wherever it is clicked.  Declared with
+# `function` so both panels can call it whatever order the parts land in.
+MAPJS = '''
+function mapsHtml(d){
+  const ms = d.maps || [];
+  if(!ms.length) return '<div class="maps"><b>alignment map</b>'+
+    '<div class="none">no map found on disk for this well</div></div>';
+  return '<div class="maps"><b>alignment map'+(ms.length>1?'s':'')+'</b>' + ms.map(m =>
+    '<a class="map" href="'+m.src+'" data-lab="'+esc(m.lab)+'" data-name="'+esc(d.design)+'">'+
+    '<img loading="lazy" src="'+m.src+'" alt="alignment map for '+esc(d.design)+'">'+
+    '<span>'+esc(m.lab)+'</span></a>').join('') + '</div>';
+}
+(function(){
+  const lb = document.createElement('div');
+  lb.id = 'lb';
+  lb.innerHTML = '<div class="bar"><b id="lb-t"></b><span id="lb-s"></span>'+
+    '<span class="sp"></span><a id="lb-a" href="#" target="_blank">open the file &rarr;</a>'+
+    '<button type="button" id="lb-x">close (Esc)</button></div><img id="lb-i" alt="">';
+  document.body.appendChild(lb);
+  const img = lb.querySelector('#lb-i');
+  function close(){ lb.classList.remove('on'); img.removeAttribute('src'); }
+  lb.querySelector('#lb-x').addEventListener('click', close);
+  lb.addEventListener('click', e => { if(e.target === lb || e.target === img) close(); });
+  document.addEventListener('keydown', e => { if(e.key === 'Escape') close(); });
+  document.addEventListener('click', e => {
+    const a = e.target.closest('a.map');
+    if(!a) return;
+    e.preventDefault();
+    lb.querySelector('#lb-t').textContent = a.dataset.name || '';
+    lb.querySelector('#lb-s').textContent = a.dataset.lab || '';
+    lb.querySelector('#lb-a').href = a.getAttribute('href');
+    img.src = a.getAttribute('href');
+    lb.classList.add('on');
+    lb.scrollTop = 0;
+  });
+})();
 '''
 
 JS = '''
@@ -2381,7 +2689,9 @@ function show(k){
   if(d.holds) extra += '<dt>actually holds</dt><dd><b>'+esc(d.holds)+'</b>'+
     (d.holds_offset?' ('+esc(d.holds_offset)+' from this design)':'')+
     ' &mdash; an exact match to another member of the library, so the plasmid is '+
-    'good, only mislabelled.</dd>';
+    'good, only mislabelled.'+
+    (d.hconf?'<br><span class="dots d-'+esc(d.hconf)+'"></span> <b>'+esc(d.hconf)+
+      '</b> confidence in that identification &mdash; '+esc(d.hlabel):'')+'</dd>';
   else if(d.nearest_design) extra += '<dt>nearest member</dt><dd>'+esc(d.nearest_design)+
     ' at '+esc(d.nearest_dist)+' differences &mdash; too far to call it that design.</dd>';
   if(d.insert_match==='extra_5g') extra += "<dt>spacer</dt><dd>carries one extra 5' G, "+
@@ -2395,7 +2705,8 @@ function show(k){
       '<dt>oligo</dt><dd>'+esc(d.oligo)+'</dd>'+
       '<dt>edit</dt><dd>'+esc(d.edit)+'</dd>'+
       '<dt>status</dt><dd><b>'+esc(d.status)+'</b> &mdash; '+esc(d.slabel)+'</dd>'+
-      '<dt>confidence</dt><dd>'+esc(d.conf)+' &mdash; '+esc(d.clabel)+'</dd>'+
+      '<dt>confidence</dt><dd><span class="dots d-'+esc(d.conf)+'"></span> '+
+        esc(d.conf)+' &mdash; '+esc(d.clabel)+'</dd>'+
       '<dt>verdict</dt><dd>'+esc(d.verdict)+'</dd>'+
       '<dt>cassette</dt><dd>'+esc(d.jverdict||'not scored')+'</dd>'+
       '<dt>action</dt><dd><b>'+esc(d.action)+'</b>'+(d.issue?' &mdash; '+esc(d.issue):'')+'</dd>'+
@@ -2407,7 +2718,7 @@ function show(k){
     t +
     (d.exp_insert?'<div><b>designed insert</b><div class="seq">'+esc(d.exp_insert)+'</div></div>':'')+
     (d.obs_html?'<div><b>observed insert</b><div class="seq">'+d.obs_html+'</div></div>':'')+
-    (d.gif?'<div><a href="'+d.gif+'" target="_blank">open the alignment GIF &rarr;</a></div>':'');
+    mapsHtml(d);
 }
 document.addEventListener('click',e=>{const td=e.target.closest('td[data-k]'); if(td) show(td.dataset.k);});
 document.addEventListener('keydown',e=>{
@@ -2486,6 +2797,10 @@ def report(cfg: Config) -> str:
         probe_found[r['group_name']].add(r['design'])
     target = cas.by_name(rep.get('artifact_element') or cas.critical[-1].name)
 
+    # alignment maps are linked where the run left them rather than copied, so
+    # the page stays one file and shows the map the run actually produced
+    here = os.path.dirname(os.path.abspath(cfg.out('_report.html')))
+
     # one entry per well for the detail panel
     detail, status, conf, grid = {}, {}, {}, defaultdict(dict)
     empty_keys = {k for k, v in empty.items() if v.get('empty_backbone') == 'yes'}
@@ -2499,6 +2814,7 @@ def report(cfg: Config) -> str:
         grid[int(plate)][(r['row'], int(r['col']))] = key
 
         j = junc.get((pool, design), {})
+        amap = gif_path(cfg, pool, design)
         elems = []
         if j.get('status') == 'scored':
             for region in cas.regions:
@@ -2511,8 +2827,10 @@ def report(cfg: Config) -> str:
             'oligo': r['oligo_id'], 'edit': r['edit'],
             'verdict': r['verdict'], 'jverdict': r['junction_verdict'],
             'status': status[key], 'slabel': SLABEL[status[key]],
-            'conf': conf[key], 'clabel': dict(CONFIDENCE)[conf[key]],
+            'conf': conf[key], 'clabel': CLABEL[conf[key]],
             'holds': r.get('holds', ''), 'holds_offset': r.get('holds_offset', ''),
+            'hconf': r.get('holds_confidence', ''),
+            'hlabel': HLABEL.get(r.get('holds_confidence', ''), ''),
             'nearest_design': r.get('nearest_design', ''),
             'nearest_dist': r.get('nearest_dist', ''),
             'insert_match': r.get('insert_match', ''),
@@ -2527,7 +2845,9 @@ def report(cfg: Config) -> str:
             'exp_insert': r['expected_insert'],
             'obs_html': _diffmark(r['expected_insert'], r['observed_insert']),
             'elems': elems,
-            'gif': cfg.gif.format(pool=pool, design=design) if cfg.gif else '',
+            'maps': _maps_for([{'path': amap, 'run': cfg.name, 'pool': pool,
+                                'reads': r['assigned'], 'status': status[key]}]
+                              if amap else [], here),
         }
 
     n_cols = max(int(r['col']) for r in master_rows)
@@ -2705,11 +3025,11 @@ def report(cfg: Config) -> str:
     legend = ('<div class="legend">' + ''.join(
         f'<span><i style="background:{c}'
         f'{edge if k == "NOT_PICKED" else ""}"></i>{lab}</span>'
-        for k, c, lab in STATUS if k in seen) +
+        for k, c, lab, _ in STATUS if k in seen) +
         '<span class="muted">click any well for its detail</span></div>'
         '<div class="legend"><span class="muted">confidence:</span>' + ''.join(
         f'<span><i class="c{3 - i}"></i>{c} &mdash; {lab}</span>'
-        for i, (c, lab) in enumerate(CONFIDENCE)) + '</div>')
+        for i, (c, lab, _) in enumerate(CONFIDENCE)) + '</div>')
 
     plates_html = ''.join(
         f'<div><h3>Plate {plate} &nbsp;<span class="muted">'
@@ -2749,6 +3069,7 @@ def report(cfg: Config) -> str:
         + '<h2>What the plates look like</h2>' + legend
         + f'<div class="wrap"><div class="plates">{plates_html}</div>'
         + '<div class="panel" id="panel"></div></div>'
+        + definitions_html(th, seen, cas.anchor)
         + '<h2>Reading the cassette element by element</h2>' + slot('cassette')
         + f'<figure><img src="{cfg.prefix}_cassette.png" alt="errors by cassette element"></figure>'
         + ('<h3>Every clone whose cassette is not clean</h3>' + t_cassette
@@ -2774,7 +3095,7 @@ def report(cfg: Config) -> str:
            if t_notpicked and 'table_notpicked' not in used else '')
         + slot('end') + files_html
         + (f'<footer>{footer}</footer>' if footer else '')
-        + f'\n<script>const DATA = {json.dumps(detail)};{JS}</script>\n'
+        + f'\n<script>const DATA = {json.dumps(detail)};{MAPJS}{JS}</script>\n'
     )
 
     out = cfg.out('_report.html')
@@ -2828,8 +3149,35 @@ def _attempts(run: dict, base: str) -> list:
         cas = sub.library_of(r['design']).cassette
         out.append({**r, 'run': label, 'status': bucket(r, cas, empty),
                     'confidence': confidence(r, sub.thresholds),
-                    'reads': int(r.get('assigned') or 0)})
+                    'reads': int(r.get('assigned') or 0),
+                    'gif': gif_path(sub, r.get('pool', ''), r['design'])})
     return out
+
+
+def gif_path(cfg: Config, pool: str, design: str) -> str:
+    '''
+    gif_path(): where this run keeps the alignment map for one reference
+
+    SAVEMONEY draws one map per reference per pool - the whole plasmid in
+    rows, every position coloured match, mismatch, indel or not covered.  It
+    is the read evidence behind the call, so the pages link to it.
+
+    The path is returned only when the file is actually there: a run whose
+    results have been moved, or a reference the pool never carried, has no
+    map, and a link to one that is missing would claim evidence that cannot
+    be looked at.
+
+    Parameters:
+    cfg (Config, required): the run's own configuration
+    pool (str, required): the pool the reference was sequenced in
+    design (str, required): the reference name
+
+    Returns: absolute path, or '' when there is no map to show
+    '''
+    if not cfg.gif or not pool or not design:
+        return ''
+    path = cfg.path(cfg.gif.format(pool=pool, design=design))
+    return path if os.path.exists(path) else ''
 
 
 def _qc_as_wells(sub: Config) -> list:
@@ -2854,7 +3202,8 @@ def _qc_as_wells(sub: Config) -> list:
                      'junction_verdict': junc.get(k, {}).get('junction_verdict', ''),
                      'junction_status': junc.get(k, {}).get('status', ''),
                      'holds': idn.get(k, {}).get('holds', ''),
-                     'holds_offset': idn.get(k, {}).get('offset', '')})
+                     'holds_offset': idn.get(k, {}).get('offset', ''),
+                     'holds_confidence': idn.get(k, {}).get('holds_confidence', '')})
     return rows
 
 
@@ -2947,7 +3296,7 @@ def combine(cfg: Config) -> pd.DataFrame:
         print(f'{len(phantom)} plate slot(s) with no oligo and no reads left out: '
               + ', '.join(sorted(phantom)[:6]) + ('...' if len(phantom) > 6 else ''))
 
-    rank = {k: i for i, (k, _, _) in enumerate(STATUS)}
+    rank = {k: i for i, (k, _, _, _) in enumerate(STATUS)}
 
     def best_first(a):
         # a confirmed well beats any failure however deep, and among equals the
@@ -2970,15 +3319,24 @@ def combine(cfg: Config) -> pd.DataFrame:
             'nanopore_mix': b.get('pool', ''), 'reads': b['reads'],
             'verdict': b.get('verdict', ''), 'junction': b.get('junction_verdict', ''),
             'holds': b.get('holds', ''), 'holds_offset': b.get('holds_offset', ''),
+            'holds_confidence': _agreed_hold(got, b), 'holds_runs': len(
+                {a['run'] for a in got if a.get('holds') and a['holds'] == b.get('holds')}),
             'insert_match': b.get('insert_match', ''),
             'designed_insert': b.get('expected_insert', ''),
             'observed_insert': b.get('observed_insert', ''),
+            # every attempt's alignment map, best first, so a design tried in
+            # more than one run can be read run against run rather than only
+            # through whichever well happened to win
+            '_maps': [{'path': a['gif'], 'run': a['run'], 'pool': a.get('pool', ''),
+                       'reads': a['reads'], 'status': a['status']}
+                      for a in got if a.get('gif')],
         })
     rows.sort(key=lambda r: (r['library'], r['number']))
 
     cols = ['library', 'design', 'number', 'status', 'confidence', 'edit', 'oligo', 'ids',
             'attempts', 'runs', 'run', 'source_plate', 'source_well', 'nanopore_mix',
-            'reads', 'verdict', 'junction', 'holds', 'holds_offset', 'insert_match',
+            'reads', 'verdict', 'junction', 'holds', 'holds_offset', 'holds_confidence',
+            'holds_runs', 'insert_match',
             'designed_insert', 'observed_insert']
     df = _write(rows, cfg.out('_by_design.csv'), cols)
 
@@ -2986,6 +3344,9 @@ def combine(cfg: Config) -> pd.DataFrame:
         mine = [r for r in rows if r['library'] == label]
         ok = sum(1 for r in mine if r['status'].startswith('PASS'))
         print(f'{label}: {ok}/{len(mine)} confirmed')
+    withmap = sum(1 for r in rows if r['_maps'])
+    print(f'alignment maps found for {withmap}/{len(rows)} designs '
+          f'({sum(len(r["_maps"]) for r in rows)} in all)')
     # two pages: the plates to build, and the library as it stands
     _combine_page(cfg, rows, 'generated')
     _combine_page(cfg, rows, 'attempted')
@@ -3003,8 +3364,12 @@ function show(k){
   const el = td ? td.closest('.wrap').querySelector('.panel') : null;
   if(!el) return;
   let extra = '';
-  if(d.holds) extra += '<dt>actually holds</dt><dd><b>'+esc(d.holds)+'</b> &mdash; an exact '+
-    'match to another member of this library, so the plasmid is good, only mislabelled.</dd>';
+  if(d.holds) extra += '<dt>actually holds</dt><dd><b>'+esc(d.holds)+'</b>'+
+    (d.holds_offset?' ('+esc(d.holds_offset)+' from this design)':'')+' &mdash; an exact '+
+    'match to another member of this library, so the plasmid is good, only mislabelled.'+
+    (d.hconf?'<br><span class="dots d-'+esc(d.hconf)+'"></span> <b>'+esc(d.hconf)+
+      '</b> confidence in that identification &mdash; '+esc(d.hlabel)+
+      (d.hruns>1?', and '+d.hruns+' separate runs named the same design':''):'')+'</dd>';
   if(d.insert_match==='extra_5g') extra += "<dt>spacer</dt><dd>carries one extra 5' G, "+
     'accepted here: U6 and 7SK both prefer a G there and the base sits outside the '+
     'protospacer match.</dd>';
@@ -3015,7 +3380,8 @@ function show(k){
     '<div class="well">'+PLATE_WORD+' '+d.np+' well <b>'+d.nw+'</b></div>'+
     '<dl>'+
       '<dt>status</dt><dd><b>'+esc(d.status)+'</b> &mdash; '+esc(d.slabel)+'</dd>'+
-      '<dt>confidence</dt><dd>'+esc(d.conf)+' &mdash; '+esc(d.clabel)+'</dd>'+
+      '<dt>confidence</dt><dd><span class="dots d-'+esc(d.conf)+'"></span> '+
+        esc(d.conf)+' &mdash; '+esc(d.clabel)+'</dd>'+
       '<dt>edit</dt><dd>'+esc(d.edit)+'</dd>'+
       '<dt>serves</dt><dd>'+esc(d.ids||d.oligo)+'</dd>'+
       '<dt>'+(d.status.indexOf('PASS')===0?'take from':'well tried')+'</dt>'+
@@ -3025,7 +3391,8 @@ function show(k){
       '<dt>cassette</dt><dd>'+esc(d.junction||'not scored')+'</dd>'+
       extra +
     '</dl>'+
-    (d.obs?'<div><b>observed insert</b><div class="seq">'+d.obs+'</div></div>':'');
+    (d.obs?'<div><b>observed insert</b><div class="seq">'+d.obs+'</div></div>':'')+
+    mapsHtml(d);
 }
 document.addEventListener('click',e=>{const td=e.target.closest('td[data-k]'); if(td) show(td.dataset.k);});
 document.addEventListener('keydown',e=>{
@@ -3056,6 +3423,81 @@ document.querySelectorAll('table.sortable th').forEach((th,i)=>{
   });
 });
 '''
+
+
+def _agreed_hold(got: list, best: dict) -> str:
+    """
+    _agreed_hold(): a swap's grade, lifted when separate runs agree on it
+
+    Two runs that independently read the same well and name the same design
+    are better evidence than either alone: a basecall error deep enough to
+    invent an exact match would have to happen twice, the same way.  That is
+    worth more than read depth, so it lifts the grade one step - never past
+    the grades the vocabulary defines, and never for a well only read once.
+
+    Parameters:
+    got (list, required): every attempt at this design
+    best (dict, required): the attempt the page reports
+
+    Returns: 'high', 'medium', 'low', or '' when nothing is held
+    """
+    grade = best.get('holds_confidence', '')
+    holds = best.get('holds', '')
+    if not grade or not holds:
+        return ''
+    agree = {a['run'] for a in got if a.get('holds') == holds}
+    if len(agree) < 2:
+        return grade
+    order = [g for g, _, _ in HOLD_CONFIDENCE]       # high, medium, low
+    return order[max(0, order.index(grade) - 1)]
+
+
+def _maps_for(maps: list, here: str) -> list:
+    '''
+    _maps_for(): alignment maps as the page can reach them, best attempt first
+
+    Parameters:
+    maps (list, required): records as combine() collected them, best first
+    here (str, required): directory the page is written into
+
+    Returns: list of {src, lab}, src relative to the page
+    '''
+    out = []
+    for m in maps:
+        lab = f'{m["run"]} \u00b7 mix {m["pool"]} \u00b7 {m["reads"]} reads \u00b7 {m["status"]}'
+        out.append({'src': _rel_url(m['path'], here), 'lab': lab})
+    return out
+
+
+def _rel_url(path: str, here: str) -> str:
+    '''
+    _rel_url(): a file path as a link from a page sitting in `here`
+
+    Parameters:
+    path (str, required): absolute path to the file
+    here (str, required): directory the page is written into
+    '''
+    if not path:
+        return ''
+    try:
+        rel = os.path.relpath(path, here)
+    except ValueError:                      # different drive on Windows
+        rel = path
+    return _urlquote(rel.replace(os.sep, '/'))
+
+
+def _urlquote(rel: str) -> str:
+    '''
+    _urlquote(): escape a relative path for an href, leaving the slashes alone
+
+    Run directories carry characters a browser reads as syntax - MUZ380 keeps
+    one under `epegRNAs_&_ngRNAs`, and a bare `&` inside an HTML attribute
+    starts an entity - so the path has to be quoted, not pasted.
+
+    Parameters:
+    rel (str, required): a relative path, already using forward slashes
+    '''
+    return quote(rel, safe='/')
 
 
 def _new_plates(designs: list, rows_label: str, n_cols: int) -> list:
@@ -3109,6 +3551,12 @@ def _combine_page(cfg: Config, rows: list, which: str = 'generated') -> str:
     n_cols = int(spec.get('n_cols', 12))
     libs = list(dict.fromkeys(r['library'] for r in rows))
 
+    # the maps sit where each run left them, so the page links across to them
+    # rather than copying 90-odd MB of image next to itself.  That keeps the
+    # page one file, and keeps it honest: it shows the map the run produced.
+    here = os.path.dirname(os.path.abspath(
+        cfg.out('_attempted.html' if full else '_generated.html')))
+
     laid, data = {}, {}
     for lib in libs:
         ok = [r for r in rows if r['library'] == lib
@@ -3120,13 +3568,18 @@ def _combine_page(cfg: Config, rows: list, which: str = 'generated') -> str:
             data[key] = {
                 'design': r['design'], 'np': r['np'], 'nw': r['nw'],
                 'status': r['status'], 'slabel': SLABEL[r['status']],
-                'conf': r['confidence'], 'clabel': dict(CONFIDENCE)[r['confidence']],
+                'conf': r['confidence'], 'clabel': CLABEL[r['confidence']],
                 'edit': r['edit'], 'ids': r['ids'], 'oligo': r['oligo'],
                 'sp': r['source_plate'], 'sw': r['source_well'], 'run': r['run'],
                 'mix': r['nanopore_mix'], 'reads': r['reads'], 'junction': r['junction'],
-                'holds': r['holds'], 'insert_match': r['insert_match'],
+                'holds': r['holds'], 'holds_offset': r['holds_offset'],
+                'hconf': r['holds_confidence'],
+                'hlabel': HLABEL.get(r['holds_confidence'], ''),
+                'hruns': r['holds_runs'],
+                'insert_match': r['insert_match'],
                 'attempts': r['attempts'], 'runs': r['runs'],
                 'obs': _diffmark(r['designed_insert'], r['observed_insert']),
+                'maps': _maps_for(r['_maps'], here),
             }
 
     dots = {'high': '&bull;&bull;&bull;', 'medium': '&bull;&bull;', 'low': '&bull;'}
@@ -3179,11 +3632,11 @@ def _combine_page(cfg: Config, rows: list, which: str = 'generated') -> str:
     edge = ';box-shadow:inset 0 0 0 1px #d6d1c9'
     legend = ('<div class="legend">' + ''.join(
         f'<span><i style="background:{c}{edge if k == "NOT_PICKED" else ""}"></i>{lab}</span>'
-        for k, c, lab in STATUS if k in seen) +
+        for k, c, lab, _ in STATUS if k in seen) +
         '<span class="muted">click any well for its detail</span></div>'
         '<div class="legend"><span class="muted">confidence:</span>' + ''.join(
         f'<span><i class="c{3 - i}"></i>{c} &mdash; {lab}</span>'
-        for i, (c, lab) in enumerate(CONFIDENCE)) + '</div>')
+        for i, (c, lab, _) in enumerate(CONFIDENCE)) + '</div>')
 
     cards = []
     for lib in libs:
@@ -3230,11 +3683,13 @@ def _combine_page(cfg: Config, rows: list, which: str = 'generated') -> str:
                  'so a well here is worth keeping - and where the design it actually holds was '
                  'never picked anywhere else, this well is the only copy of it.</p>'
                  '<table class="sortable"><thead><tr><th>labelled</th><th>actually holds</th>'
+                 '<th>how sure</th><th>runs agreeing</th>'
                  '<th>offset</th><th>reads</th><th>run</th><th>from plate</th><th>from well</th>'
                  '<th>is the design it holds confirmed elsewhere?</th></tr></thead><tbody>' +
                  ''.join(
                      '<tr>' + ''.join(f'<td>{_html.escape(str(v))}</td>' for v in (
-                         r['design'], r['holds'], r['holds_offset'], r['reads'], r['run'],
+                         r['design'], r['holds'], r['holds_confidence'], r['holds_runs'],
+                         r['holds_offset'], r['reads'], r['run'],
                          r['source_plate'], r['source_well'],
                          'yes' if any(x['design'] == r['holds']
                                       and x['status'].startswith('PASS') for x in rows)
@@ -3286,11 +3741,12 @@ def _combine_page(cfg: Config, rows: list, which: str = 'generated') -> str:
             'border:1px solid #d6d1c9;border-radius:5px;background:#fff;cursor:pointer}\n'
             '</style>\n'
             f'<h1>{title}</h1>\n<p>{intro}</p>\n{cards_html}\n{legend}\n{secs}\n'
+            f'{definitions_html(cfg.thresholds, seen, cfg.cassette.anchor)}\n'
             f'<footer>{_html.escape(cfg.name)} &middot; '
             f'{len(rows)} designs across {len(spec["runs"])} runs</footer>\n'
             '<script>\n'
             f'const PLATE_WORD = {json.dumps("plate" if full else "new plate")};\n'
-            f'const DATA = {json.dumps(data)};\n{COMBINE_JS}</script>\n')
+            f'const DATA = {json.dumps(data)};\n{MAPJS}\n{COMBINE_JS}</script>\n')
 
     out = cfg.out('_attempted.html' if full else '_generated.html')
     check_outpath(out)
