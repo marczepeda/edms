@@ -1322,8 +1322,14 @@ def empty_backbone(cfg: Config) -> pd.DataFrame:
                 continue
             ilen = len(ref) - len(bb)
             delta = len(seq) - len(ref)
-            # only worth testing when the consensus is short by about an insert
-            if not (-(ilen + 60) <= delta <= -(ilen - 60)):
+            # Only worth testing when the consensus is short by about an insert.
+            # The tolerance can never reach half an insert, or the window would
+            # span zero and a full-length plasmid would answer to it: a 21 nt
+            # spacer is inside a flat +/-60 bp of its own backbone, and the
+            # identity test cannot separate them either, since 21 bases in 8.8 kb
+            # leave a correct plasmid 99.8% identical to the bare backbone.
+            tol = min(60, ilen // 2)
+            if not (-(ilen + tol) <= delta <= -(ilen - tol)):
                 continue
             rate = _match_rate(bb, seq)
             cut_off = cfg.thresholds['backbone_identity']
@@ -1588,9 +1594,14 @@ def rescue(cfg: Config) -> pd.DataFrame:
                          'reads_with_probe': c, 'pool_reads': n_reads,
                          'expected_here': name in expected,
                          'home_pool': next((g for g, v in pool_refs.items() if name in v), '')})
+        # only a design with a probe of its own can be looked for, so say how
+        # many those are: a pool whose designs share an identifying element is
+        # thinly covered, not empty
         found = set(hits)
-        print(f'  {pool}: {n_reads} reads | expected {len(expected)} | '
-              f'found {len(found & expected)} expected, {len(found - expected)} foreign')
+        askable = expected & set(probes.values())
+        print(f'  {pool}: {n_reads} reads | expected {len(expected)}, '
+              f'{len(askable)} with a probe | found {len(found & askable)}, '
+              f'{len(found - expected)} foreign')
 
     return _write(rows, cfg.out('_rescue.csv'),
                   ['group_name', 'design', 'reads_with_probe', 'pool_reads',

@@ -1182,3 +1182,19 @@ def test_pool_lookup_does_not_split_a_colony_suffix_into_two_designs(run_dir):
              "pools": {"sheet": "repick.csv"}}
     cfg = n.load_config(_config(run_dir, plate=plate))
     assert n.pool_lookup(cfg) == {"d1": "gathered"}
+
+
+def test_empty_backbone_does_not_call_a_full_length_short_insert(two_lib):
+    """A 20 nt spacer is inside a flat +/-60 bp of its own backbone."""
+    cfg = _two_lib_cfg(two_lib)
+    rows = n.empty_backbone(cfg).to_dict("records")
+    assert not [r for r in rows if r["reference"].startswith("n")]
+
+
+def test_empty_backbone_still_calls_a_self_ligated_short_insert(two_lib):
+    """n2's consensus is its backbone and nothing else."""
+    out = two_lib / "run" / "p1-1" / "p1-1"
+    for which in ("with_prior", "without_prior"):
+        _fastq(out / f"n2.fasta.consensus_{which}.fastq", BACKBONE2)
+    row = _row(n.empty_backbone(_two_lib_cfg(two_lib)).to_dict("records"), "n2")
+    assert row["empty_backbone"] == "yes" and row["len_delta"] == -len(NSPACERS[2])
