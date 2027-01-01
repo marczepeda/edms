@@ -620,8 +620,35 @@ def test_report_is_one_self_contained_page(done):
     assert page.startswith("<!DOCTYPE html>")
     assert page.count("<table") == page.count("</table>")
     # one clickable cell per well, and a data entry behind each
-    assert len(re.findall(r'<td class="\w+" data-k=', page)) == len(out["master"])
+    assert len(re.findall(r'<td class="s-\w+" data-k=', page)) == len(out["master"])
     assert "const DATA = {" in page
+
+
+def test_report_colours_wells_by_status_and_ticks_confidence(done):
+    cfg, out = done
+    page = Path(cfg.out("_report.html")).read_text()
+    # every class the plate map uses is one the shared vocabulary defines, and
+    # every one of those carries a colour rule, so no well can render unstyled
+    used = set(re.findall(r'<td class="s-(\w+)" data-k=', page))
+    assert used
+    assert used <= {n._cls(k) for k, _, _ in n.STATUS}
+    for cls in used:
+        assert f"td.s-{cls}{{background:" in page
+    # and each well says how sure the call is
+    assert len(re.findall(r'<span class="c">', page)) == len(out["master"])
+    for key in used:
+        assert key in page  # the title attribute names the status in words
+
+
+def test_report_legend_is_generated_from_the_status_table(done):
+    cfg, _ = done
+    page = Path(cfg.out("_report.html")).read_text()
+    used = set(re.findall(r'<td class="s-(\w+)" data-k=', page))
+    for k, _, label in n.STATUS:
+        shown = f"</i>{label}</span>" in page
+        assert shown == (n._cls(k) in used), f"{k} legend entry out of step"
+    for grade, label in n.CONFIDENCE:
+        assert f"{grade} &mdash; {label}" in page
 
 
 def test_report_carries_the_configured_title(done):
@@ -1209,3 +1236,99 @@ def test_well_label_keeps_the_library_letter_on_a_mixed_run(two_lib):
     cfg = _two_lib_cfg(two_lib)
     assert n.well_label(cfg, "nMUZ380_199") == "n199"
     assert n.well_label(cfg, "eMUZ380_199") == "e199"
+
+
+# --------------------------------------------------------------------------- #
+# An extra 5' G, the identity of a swapped well, and how sure a call is
+# --------------------------------------------------------------------------- #
+def test_an_extra_5g_is_a_mismatch_until_the_run_accepts_it():
+    ref = _insert(1) + BACKBONE
+    con = "G" + ref                      # the insert cloned one G longer
+    strict = n._compare(ref, con, len(_insert(1)), 30)
+    assert strict["insert_match"] == "no"
+    assert strict["insert_diffs"] == "indel(+1)"
+    loose = n._compare(ref, con, len(_insert(1)), 30, accept_extra_5g=True)
+    assert loose["insert_match"] == "extra_5g"
+    assert loose["insert_diffs"] == "extra 5' G"
+    assert loose["observed_insert"] == "G" + _insert(1)
+
+
+def test_accepting_an_extra_5g_does_not_excuse_any_other_difference():
+    ref = _insert(1) + BACKBONE
+    # a G at the 5' end and a substitution further in is still a failure
+    bad = "G" + _insert(1)[:-3] + "AAA" + BACKBONE
+    out = n._compare(ref, bad, len(_insert(1)), 30, accept_extra_5g=True)
+    assert out["insert_match"] == "no"
+
+
+def test_an_accepted_extra_5g_reads_as_confirmed_through_the_run(run_dir):
+    out = run_dir / "run" / "p1-1" / "p1-1"
+    for which in ("with_prior", "without_prior"):
+        _fastq(out / f"d1.fasta.consensus_{which}.fastq", "G" + _insert(1) + BACKBONE)
+    cfg = n.load_config(_config(run_dir, accept_extra_5g=True))
+    n.run(_config(run_dir, accept_extra_5g=True), stages=["qc"])
+    with open(cfg.out("_qc.csv"), newline="") as f:
+        row = {r["reference"]: r for r in csv.DictReader(f)}["d1"]
+    assert row["insert_match"] == "extra_5g"
+    assert row["verdict"].startswith("PASS")
+    assert row["verdict"] == "PASS(EXTRA_5G)"   # flagged, never silently lost
+    assert n.bucket(dict(row, picked="yes", junction_verdict="clean",
+                         pool="p1-1", design="d1"), cfg.cassette, set()) == "PASS(+5'G)"
+
+
+def test_identify_names_the_design_a_swapped_well_actually_holds(run_dir):
+    # d2's well holds d1's plasmid, exactly: a swap, not a sequencing error
+    out = run_dir / "run" / "p1-1" / "p1-1"
+    for which in ("with_prior", "without_prior"):
+        _fastq(out / f"d2.fasta.consensus_{which}.fastq", _insert(1) + BACKBONE)
+    cfg = n.load_config(_config(run_dir))
+    n.run(_config(run_dir), stages=["qc", "identify"])
+    with open(cfg.out("_identity.csv"), newline="") as f:
+        rows = {r["reference"]: r for r in csv.DictReader(f)}
+    assert rows["d2"]["kind"] == "swap"
+    assert rows["d2"]["holds"] == "d1"
+    assert rows["d2"]["nearest_dist"] == "0"
+    assert rows["d2"]["offset"] == "-1"       # the design one below it on the plate
+
+
+def test_identify_calls_a_point_error_its_own_design_not_a_swap(run_dir):
+    # the stock fixture's d2 differs from its design by one base
+    cfg = n.load_config(_config(run_dir))
+    n.run(_config(run_dir), stages=["qc", "identify"])
+    with open(cfg.out("_identity.csv"), newline="") as f:
+        rows = {r["reference"]: r for r in csv.DictReader(f)}
+    assert rows["d2"]["kind"] == "own design, with errors"
+    assert rows["d2"]["holds"] == ""
+    assert rows["d2"]["own_dist"] == "1"
+
+
+def test_a_named_swap_and_an_unnamed_one_are_different_statuses(run_dir):
+    cfg = n.load_config(_config(run_dir))
+    row = {"picked": "yes", "verdict": "FAIL_WRONG_INSERT", "junction_verdict": "spacer",
+           "pool": "p1-1", "design": "d2"}
+    assert n.bucket(row, cfg.cassette, set()) == "WRONG_INSERT"
+    assert n.bucket(dict(row, holds="d1"), cfg.cassette, set()) == "SWAPPED"
+
+
+@pytest.mark.parametrize("assigned,artifact,want", [
+    (120, "", "high"),          # deep and uncontested
+    (30, "", "medium"),         # callable, but thin
+    (5, "", "low"),             # below the calling floor
+    (120, "uncertain", "medium"),   # deep, but the artifact check would not settle it
+    (30, "uncertain", "low"),       # thin and unsettled
+])
+def test_confidence_grades_on_depth_and_whether_a_difference_was_settled(
+        run_dir, assigned, artifact, want):
+    cfg = n.load_config(_config(run_dir))
+    assert n.confidence({"assigned": assigned, "artifact_call": artifact},
+                        cfg.thresholds) == want
+
+
+def test_every_status_has_a_colour_a_label_and_a_css_rule():
+    keys = [k for k, _, _ in n.STATUS]
+    assert len(keys) == len(set(keys))
+    css = n.css_status()
+    for key, colour, label in n.STATUS:
+        assert colour.startswith("#") and label
+        assert f"td.s-{n._cls(key)}{{background:{colour}}}" in css
+    assert set(n.CMAP) == set(keys) == set(n.SLABEL)
